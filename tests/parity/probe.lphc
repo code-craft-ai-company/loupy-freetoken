@@ -371,7 +371,7 @@ func generate(directory: string, file: string, threads: int, slots: int, chunk: 
         safe {
             # as a server between two requests
             engine.loadAhead();
-            engine.start(prompt, params);
+            engine.start(prompt, params, -1);
             out.push(engine.cachedTokens);
             while (true) {
                 let t = engine.next();

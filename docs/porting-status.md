@@ -62,8 +62,8 @@ of 4,500 and of 13,000 tokens it found three planted functions, at the start, in
   `prism.hadamard` tensors.
 - **Other models**: DeepSeek, GLM, gpt-oss, MiniMax, Gemma, Llama, Mistral, Qwen2, Qwen3.5, the vision models and the
   rest of upstream's `models`. An unknown architecture is refused when it is loaded.
-- **Batching**: requests are served one after another. A client that leaves is noticed while tokens are generated, not
-  while its prompt is read, which can take minutes.
+- **Batching**: requests are served one after another. When a client leaves, its request ends
+  within a layer of the model; what the finished passes read of its prompt stays for the next request.
 - **Tool calls of other models**: upstream's other parsers, `--tool-call-parser`, and the older `functions`.
 - **Protocols**: Anthropic Messages and OpenAI Responses.
 - **Speculative decoding, structured output, log probabilities, several choices.**

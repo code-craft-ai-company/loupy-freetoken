@@ -230,7 +230,9 @@ pub class Qwen3Model {
 
     ## Run `count` tokens (int words at `ids`) at positions `first`, `first` + 1, ...; `pageTable` holds the KV page of
     ## every `pageSize` positions of the sequence. With `wantLogits` the last token's logits are computed.
-    pub func forward(ids: int, count: int, first: int, pageTable: int, wantLogits: bool): void {
+    ## False when the peer of the socket `client` left, which ends the pass; -1 for none. A pass can take a minute, so every
+    ## layer looks.
+    pub func forward(ids: int, count: int, first: int, pageTable: int, wantLogits: bool, client: int): bool {
         let g: ModelConfig = this.config;
         let stride = alignedWidth(g.hidden);
         var t = 0;
@@ -240,6 +242,9 @@ pub class Qwen3Model {
         }
         var i = 0;
         while (i < g.layers) {
+            if (client >= 0 and sys.socketGone(client)) {
+                return false;
+            }
             let layer: DecoderLayer = this.layers[i];
             this.normalized(count, layer.inputNorm);
             this.attention(layer, i, count, first, pageTable);
@@ -259,6 +264,7 @@ pub class Qwen3Model {
             let head: PackedMatrix = this.head;
             head.apply(this.pool, 1, last, stride, this.logits, alignedWidth(g.vocab));
         }
+        return true;
     }
 
     ## normed = the RMS norm of x
