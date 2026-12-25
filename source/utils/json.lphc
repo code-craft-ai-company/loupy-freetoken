@@ -341,7 +341,7 @@ pub class JsonDoc {
 
     ## The value after `n` in its parent: the next element, the value of a key, the key after a value.
     pub func nextOf(n: int): int {
-        return sys.getI64(this.nodes + n * NODE + 24);
+        return if (n >= 0) { sys.getI64(this.nodes + n * NODE + 24) } else { -1 };
     }
 
     pub func sizeOf(n: int): int {
@@ -384,6 +384,20 @@ pub class JsonDoc {
             throw JsonError("expected a string");
         }
         return sys.stringLoad(this.bytesAt(n), this.bytesLength(n));
+    }
+
+    ## Whether a number is written without a fraction or exponent.
+    pub func isWhole(n: int): bool {
+        let a = this.bytesAt(n);
+        var i = 0;
+        while (i < this.bytesLength(n)) {
+            let c = sys.getU8(a + i);
+            if (c == 46 or c == 69 or c == 101) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
     }
 
     pub func intOf(n: int): int {

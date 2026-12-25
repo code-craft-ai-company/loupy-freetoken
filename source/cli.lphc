@@ -12,7 +12,7 @@ from platform.threads import (processorCount);
 from server.api_server import (ApiServer);
 from server.requests import (SamplingDefaults, samplingDefaults);
 from tokenizer.bpe import (Tokenizer, TokenizerError);
-from tokenizer.chat import (ChatError, Message, renderChat, templateOf);
+from tokenizer.chat import (ChatError, ChatTemplate);
 from tokenizer.text_stream import (TextStream);
 from utils.json import (JsonError);
 
@@ -226,6 +226,17 @@ func openTokenizer(directory: string): Tokenizer {
     return t;
 }
 
+func openTemplate(directory: string): ChatTemplate {
+    let t = ChatTemplate();
+    safe {
+        t.load(directory);
+    }
+    if (t.problem() != "") {
+        printErr("no chat with this checkpoint: " + t.problem());
+    }
+    return t;
+}
+
 func commonOptions(): list[string] {
     return ["--model", "--threads", "--max-seq-len-override", "--max-prefill-length", "--moe-cache-size",
         "--moe-cache-rate", "--moe-cache-mem"];
@@ -266,7 +277,7 @@ func serve(args: list[string]): void {
     let listener = sys.socketListen(address[0], address[1], address[2], address[3], port);
     let tokenizer = openTokenizer(directory);
     let engine = openEngine(o, directory);
-    let server = ApiServer(engine, tokenizer, directory, o.text("--served-model-name", directory));
+    let server = ApiServer(engine, tokenizer, openTemplate(directory), directory, o.text("--served-model-name", directory));
     printErr(i"API server is ready to serve on {$ host $}:{$ port $}");
     safe {
         server.serve(listener);
@@ -291,12 +302,7 @@ func generate(args: list[string]): void {
         p.seed = o.number("--seed", sys.randomInt(), 0, 999999999999999999);
     }
     if (not o.has("--raw")) {
-        let message = Message();
-        safe {
-            message.role = "user";
-            message.content = prompt;
-        }
-        prompt = renderChat(templateOf(directory), [message], not o.has("--no-think"));
+        prompt = openTemplate(directory).renderOne(prompt, not o.has("--no-think"));
     }
     let tokenizer = openTokenizer(directory);
     let engine = openEngine(o, directory);

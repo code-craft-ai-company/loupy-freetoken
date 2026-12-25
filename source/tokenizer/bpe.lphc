@@ -3,13 +3,11 @@
 # The byte-level BPE tokenizer of a tokenizer.json file (GPT-2's scheme with Qwen's splitting rule).
 # Upstream: python/freetoken/tokenizer/{tokenize,detokenize}.py, which call Hugging Face's `tokenizers`; this follows
 # that library's behaviour, checked against it by tests/parity.
-#
-# Not done: the NFC normalisation that Qwen's file asks for. Text that is not in NFC (rare: decomposed accents) gets
-# the tokens of its own bytes.
 
 import platform.sys as sys;
+from tokenizer.nfc import (Normalizer);
 from tokenizer.unicode_data import (LETTER_RANGES, NUMBER_RANGES);
-from utils.json import (JsonDoc, jsonFile, JSON_STRING);
+from utils.json import (JsonDoc, jsonFile, JSON_NULL, JSON_STRING);
 
 pub class TokenizerError : Exception {}
 
@@ -36,6 +34,8 @@ pub class Tokenizer {
     var byteIds: int = 0;
     # the class of each code point, a byte each
     var classes: int = 0;
+    let normalizer: Normalizer = Normalizer();
+    var normalizes: bool = false;
     # tokens that are found in the text before anything else
     var added: list[int] = [];
 
@@ -46,6 +46,17 @@ pub class Tokenizer {
             throw TokenizerError(i"{$ path $}: only BPE tokenizers are ported");
         }
         this.checkSplit(path, doc);
+        let normalizer = doc.member(0, "normalizer");
+        if (doc.kindOf(normalizer) != JSON_NULL) {
+            let kind = doc.textMember(normalizer, "type", "");
+            if (kind != "NFC") {
+                throw TokenizerError(i"{$ path $}: the normalizer {$ kind $} is not ported");
+            }
+            safe {
+                this.normalizer.load();
+            }
+            this.normalizes = true;
+        }
         this.loadClasses();
         this.loadVocabulary(doc, model);
         this.loadMerges(doc, model);
@@ -298,7 +309,7 @@ pub class Tokenizer {
         while (at <= size) {
             let found = if (at < size) { this.addedAt(text + at, size - at) } else { -1 };
             if (found >= 0 or at == size) {
-                let pieces: list[int] = this.encodePlain(text + start, at - start, scalars, offsets, work);
+                let pieces: list[int] = this.encodeNormal(text + start, at - start, scalars, offsets, work);
                 for (id in pieces) {
                     out.push(id);
                 }
@@ -337,7 +348,35 @@ pub class Tokenizer {
         return best;
     }
 
-    ## Text without added tokens: split by the rule, then merge each piece.
+    ## Text without added tokens: normalise it first if the tokenizer does.
+    func encodeNormal(text: int, size: int, scalars: int, offsets: int, work: int): list[int] {
+        if (this.normalizes) {
+            let count = decodeScalars(text, size, scalars, offsets);
+            if (not this.normalizer.isNormal(scalars, count)) {
+                let room = 16 * count;
+                let normal = sys.pagesAlloc(room);
+                let n = this.normalizer.normalize(scalars, count, normal);
+                let ids: list[int] = this.encodeAlone(normal, n);
+                sys.pagesFree(normal, room);
+                return ids;
+            }
+        }
+        return this.encodePlain(text, size, scalars, offsets, work);
+    }
+
+    ## encodePlain with room of its own, for text that normalisation may have made longer.
+    func encodeAlone(text: int, size: int): list[int] {
+        let work = sys.pagesAlloc(48 * (size + 1));
+        let scalars = sys.pagesAlloc(8 * (size + 2));
+        let offsets = sys.pagesAlloc(8 * (size + 2));
+        let ids: list[int] = this.encodePlain(text, size, scalars, offsets, work);
+        sys.pagesFree(work, 48 * (size + 1));
+        sys.pagesFree(scalars, 8 * (size + 2));
+        sys.pagesFree(offsets, 8 * (size + 2));
+        return ids;
+    }
+
+    ## Normalised text without added tokens: split by the rule, then merge each piece.
     func encodePlain(text: int, size: int, scalars: int, offsets: int, work: int): list[int] {
         var out: list[int] = [];
         let count = decodeScalars(text, size, scalars, offsets);

@@ -98,13 +98,26 @@ def run(pid: int) -> None:
     two = post(text, prompt="Once", max_tokens=8, temperature=1, seed=4)[1]["choices"][0]["text"]
     check("seed repeats", one == two, (one, two))
 
+    s, a = post(chat, max_tokens=20, thinking={"type": "disabled"}, messages=[
+        {"role": "user", "content": [{"type": "text", "text": "Weather in Paris?"}]},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "1", "type": "function", "function": {"name": "weather", "arguments": '{"city": "Paris"}'}}]},
+        {"role": "tool", "tool_call_id": "1", "content": "17 degrees, rain"}])
+    check("tool result in the history", s == 200 and "17" in a["choices"][0]["message"]["content"], a)
+
     refused = {
         "tools": dict(messages=ask, tools=[{"type": "function", "function": {"name": "f"}}]),
         "n": dict(messages=ask, n=2),
         "json format": dict(messages=ask, response_format={"type": "json_object"}),
         "no messages": dict(messages=[]),
         "messages of a wrong type": dict(messages=[1]),
-        "tool role": dict(messages=[{"role": "tool", "content": "x"}]),
+        "tool calls of a wrong shape": dict(messages=[{"role": "assistant", "tool_calls": {"id": ""}}]),
+        "tool call without a function": dict(messages=[{"role": "assistant", "tool_calls": ["x"]}]),
+        "content object": dict(messages=[{"role": "user", "content": {"a": 1}}]),
+        "template arguments of a wrong shape": dict(messages=ask, chat_template_kwargs=["x"]),
+        "unknown role": dict(messages=[{"role": "robot", "content": "x"}]),
+        "template override": dict(messages=ask, chat_template_kwargs={"chat_template": "x"}),
+        "thinking type": dict(messages=ask, thinking={"type": "maybe"}),
         "image": dict(messages=[{"role": "user", "content": [{"type": "image_url"}]}]),
         "max_tokens 0": dict(messages=ask, max_tokens=0),
         "max_tokens text": dict(messages=ask, max_tokens="9"),

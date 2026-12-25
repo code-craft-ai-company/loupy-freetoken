@@ -1,0 +1,1854 @@
+@mode(host.native)
+
+# Runs a template. A port of what chat templates use of jinja2/{runtime,filters,tests,sandbox}.py and of the functions
+# that transformers adds (tojson, raise_exception, strftime_now).
+#
+# A value is a number: the place of its kind, text and parts in the lists of the renderer. A renderer serves one
+# prompt; its values go when it goes. Text follows Python: str(), repr() and json.dumps(ensure_ascii=False).
+
+import system.time as clock;
+from jinja.parser import (JinjaError, Template, N_AND, N_ATTR, N_BINARY, N_BODY, N_BOOL, N_BREAK, N_CALL, N_CAPTURE,
+    N_CHOICE, N_COMPARE, N_CONTINUE, N_DATA, N_DICT, N_FILTER, N_FLOAT, N_FOR, N_FUNCTION, N_IF, N_INT, N_ITEM,
+    N_KEYWORD, N_LIST, N_NAME, N_NONE, N_NOT, N_OR, N_OUTPUT, N_SET, N_SLICE, N_STRING, N_TEST, N_UNARY);
+from utils.json import (JsonDoc, JSON_ARRAY, JSON_FALSE, JSON_NULL, JSON_NUMBER, JSON_OBJECT, JSON_STRING, JSON_TRUE);
+
+pub const V_UNDEFINED: int = 0;
+pub const V_NONE: int = 1;
+pub const V_BOOL: int = 2;
+pub const V_INT: int = 3;
+pub const V_FLOAT: int = 4;
+pub const V_STRING: int = 5;
+pub const V_LIST: int = 6;
+pub const V_DICT: int = 7;
+const V_NAMESPACE: int = 8;
+const V_FUNCTION: int = 9;
+const V_BUILTIN: int = 10;
+const V_METHOD: int = 11;
+const V_LOOP: int = 12;
+
+const BUILTINS: string = " namespace range dict raise_exception strftime_now ";
+const TEXT_METHODS: string = " strip lstrip rstrip split splitlines startswith endswith upper lower replace title capitalize find count join isdigit ";
+const DICT_METHODS: string = " items keys values get ";
+
+const NORMAL: int = 0;
+const BROKEN: int = 1;
+const CONTINUED: int = 2;
+
+const MAX_CALLS: int = 100;
+const MAX_RANGE: int = 100000;
+
+class Arguments {
+    pub var given: list[int] = [];
+    pub var names: list[string] = [];
+    pub var values: list[int] = [];
+
+    ## The argument at a place or with a name, or -1. The place -1: only by name.
+    func at(place: int, name: string): int {
+        if (place >= 0 and place < this.given.len()) {
+            return this.given[place];
+        }
+        var i = 0;
+        while (i < this.names.len()) {
+            if (this.names[i] == name) {
+                return this.values[i];
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    modifier func addNamed(name: string, value: int): void {
+        this.names.push(name);
+        this.values.push(value);
+    }
+
+    modifier func add(value: int): void {
+        this.given.push(value);
+    }
+}
+
+pub class Renderer {
+    let tree: Template;
+    # values: kind, text, number; the parts of lists and dicts (key, value, key, value) are ranges of `pool`
+    var kinds: list[int] = [];
+    var texts: list[string] = [];
+    var numbers: list[int] = [];
+    var reals: list[float] = [];
+    var firsts: list[int] = [];
+    var counts: list[int] = [];
+    var pool: list[int] = [];
+    # variables: a stack of names; a scope is where it begins
+    var names: list[string] = [];
+    var bound: list[int] = [];
+    var top: int = 0;
+    var globals: int = 0;
+    ## Where the visible scopes begin: a macro does not see the loops around its call.
+    var base: int = 0;
+    var out: list[string] = [];
+    var outTop: int = 0;
+    var calls: int = 0;
+
+    new(tree: Template) {
+        this.tree = tree;
+        # the values 0 to 3
+        this.make(V_UNDEFINED, "", 0);
+        this.make(V_NONE, "", 0);
+        this.make(V_BOOL, "", 0);
+        this.make(V_BOOL, "", 1);
+    }
+
+    # --- making values ---
+
+    modifier func make(kind: int, text: string, number: int): int {
+        this.kinds.push(kind);
+        this.texts.push(text);
+        this.numbers.push(number);
+        this.reals.push(0.0);
+        this.firsts.push(0);
+        this.counts.push(0);
+        return this.kinds.len() - 1;
+    }
+
+    pub func none(): int {
+        return 1;
+    }
+
+    pub func boolean(v: bool): int {
+        return if (v) { 3 } else { 2 };
+    }
+
+    pub modifier func integer(v: int): int {
+        return this.make(V_INT, "", v);
+    }
+
+    pub modifier func real(v: float): int {
+        let n = this.make(V_FLOAT, "", 0);
+        this.reals[n] = v;
+        return n;
+    }
+
+    pub modifier func string(s: string): int {
+        return this.make(V_STRING, s, 0);
+    }
+
+    pub modifier func listOf(items: list[int]): int {
+        return this.group(V_LIST, "[", items);
+    }
+
+    ## Keys and values in turn. A key that comes again replaces the value of the first.
+    pub modifier func dictOf(items: list[int]): int {
+        var kept: list[int] = [];
+        var i = 0;
+        while (i < items.len()) {
+            var k = 0;
+            while (k < kept.len() and not this.same(kept[k], items[i])) {
+                k = k + 2;
+            }
+            if (k < kept.len()) {
+                kept[k + 1] = items[i + 1];
+            } else {
+                kept.push(items[i]);
+                kept.push(items[i + 1]);
+            }
+            i = i + 2;
+        }
+        return this.group(V_DICT, "", kept);
+    }
+
+    modifier func group(kind: int, text: string, items: list[int]): int {
+        let n = this.make(kind, text, 0);
+        this.fill(n, items);
+        return n;
+    }
+
+    modifier func fill(n: int, items: list[int]): void {
+        this.firsts[n] = this.pool.len();
+        this.counts[n] = items.len();
+        for (v in items) {
+            this.pool.push(v);
+        }
+    }
+
+    pub modifier func ofJson(doc: JsonDoc, node: int): int {
+        let kind = doc.kindOf(node);
+        if (kind == JSON_NULL) {
+            return this.none();
+        }
+        if (kind == JSON_TRUE or kind == JSON_FALSE) {
+            return this.boolean(kind == JSON_TRUE);
+        }
+        if (kind == JSON_STRING) {
+            return this.string(doc.textOf(node));
+        }
+        if (kind == JSON_NUMBER) {
+            return if (doc.isWhole(node)) { this.integer(doc.intOf(node)) } else { this.real(doc.floatOf(node)) };
+        }
+        var items: list[int] = [];
+        var v = doc.firstOf(node);
+        while (v >= 0) {
+            items.push(this.ofJson(doc, v));
+            v = doc.nextOf(v);
+        }
+        return if (kind == JSON_ARRAY) { this.listOf(items) } else { this.dictOf(items) };
+    }
+
+    # --- looking at values ---
+
+    func size(v: int): int {
+        return this.counts[v];
+    }
+
+    func item(v: int, i: int): int {
+        return this.pool[this.firsts[v] + i];
+    }
+
+    ## The value of a text key, or -1. The place -1: only by name.
+    func entry(v: int, key: string): int {
+        var i = 0;
+        while (i < this.size(v)) {
+            let k = this.item(v, i);
+            if (this.kinds[k] == V_STRING and this.texts[k] == key) {
+                return this.item(v, i + 1);
+            }
+            i = i + 2;
+        }
+        return -1;
+    }
+
+    func isNumber(v: int): bool {
+        return this.kinds[v] == V_BOOL or this.kinds[v] == V_INT or this.kinds[v] == V_FLOAT;
+    }
+
+    func realOf(v: int): float {
+        return if (this.kinds[v] == V_FLOAT) { this.reals[v] } else { this.numbers[v] as float };
+    }
+
+    func truth(v: int): bool {
+        let kind = this.kinds[v];
+        if (kind == V_UNDEFINED or kind == V_NONE) {
+            return false;
+        }
+        if (kind == V_BOOL or kind == V_INT) {
+            return this.numbers[v] != 0;
+        }
+        if (kind == V_FLOAT) {
+            return this.reals[v] != 0.0;
+        }
+        if (kind == V_STRING) {
+            return this.texts[v] != "";
+        }
+        return if (kind == V_LIST or kind == V_DICT) { this.size(v) > 0 } else { true };
+    }
+
+    func same(a: int, b: int): bool {
+        if (a == b) {
+            return true;
+        }
+        if (this.isNumber(a) and this.isNumber(b)) {
+            if (this.kinds[a] != V_FLOAT and this.kinds[b] != V_FLOAT) {
+                return this.numbers[a] == this.numbers[b];
+            }
+            return this.realOf(a) == this.realOf(b);
+        }
+        let kind = this.kinds[a];
+        if (kind != this.kinds[b]) {
+            return false;
+        }
+        if (kind == V_STRING) {
+            return this.texts[a] == this.texts[b];
+        }
+        if (kind == V_LIST) {
+            # a tuple is not equal to a list
+            if (this.size(a) != this.size(b) or this.texts[a] != this.texts[b]) {
+                return false;
+            }
+            var i = 0;
+            while (i < this.size(a)) {
+                if (not this.same(this.item(a, i), this.item(b, i))) {
+                    return false;
+                }
+                i = i + 1;
+            }
+            return true;
+        }
+        if (kind == V_DICT) {
+            if (this.size(a) != this.size(b)) {
+                return false;
+            }
+            var i = 0;
+            while (i < this.size(a)) {
+                let other = this.lookup(b, this.item(a, i));
+                if (other < 0 or not this.same(this.item(a, i + 1), other)) {
+                    return false;
+                }
+                i = i + 2;
+            }
+            return true;
+        }
+        return kind == V_UNDEFINED or kind == V_NONE;
+    }
+
+    func lookup(v: int, key: int): int {
+        var i = 0;
+        while (i < this.size(v)) {
+            if (this.same(this.item(v, i), key)) {
+                return this.item(v, i + 1);
+            }
+            i = i + 2;
+        }
+        return -1;
+    }
+
+    func less(a: int, b: int): bool {
+        if (this.isNumber(a) and this.isNumber(b)) {
+            return this.realOf(a) < this.realOf(b);
+        }
+        if (this.kinds[a] == V_STRING and this.kinds[b] == V_STRING) {
+            return this.texts[a] < this.texts[b];
+        }
+        throw JinjaError("the template orders a " + this.kindName(a) + " and a " + this.kindName(b));
+        return false;
+    }
+
+    func kindName(v: int): string {
+        return match (this.kinds[v]) {
+            0 => "undefined value",
+            1 => "none",
+            2 => "boolean",
+            3 => "number",
+            4 => "number",
+            5 => "string",
+            6 => "list",
+            7 => "mapping",
+            _ => "function or namespace"
+        };
+    }
+
+    ## Python's str(); the undefined value is "".
+    func show(v: int): string {
+        let kind = this.kinds[v];
+        if (kind == V_STRING) {
+            return this.texts[v];
+        }
+        if (kind == V_UNDEFINED) {
+            return "";
+        }
+        return this.represent(v);
+    }
+
+    func represent(v: int): string {
+        let kind = this.kinds[v];
+        if (kind == V_NONE) {
+            return "None";
+        }
+        if (kind == V_BOOL) {
+            return if (this.numbers[v] != 0) { "True" } else { "False" };
+        }
+        if (kind == V_INT) {
+            return numberText(this.numbers[v]);
+        }
+        if (kind == V_FLOAT) {
+            return floatText(this.reals[v]);
+        }
+        if (kind == V_STRING) {
+            return quoteRepr(this.texts[v]);
+        }
+        if (kind == V_UNDEFINED) {
+            return "Undefined";
+        }
+        var parts: list[string] = [];
+        if (kind == V_LIST) {
+            var i = 0;
+            while (i < this.size(v)) {
+                parts.push(this.represent(this.item(v, i)));
+                i = i + 1;
+            }
+            let inner: string = parts.join(", ");
+            if (this.texts[v] == "(") {
+                return "(" + inner + (if (this.size(v) == 1) { ",)" } else { ")" });
+            }
+            return "[" + inner + "]";
+        }
+        if (kind == V_DICT) {
+            var i = 0;
+            while (i < this.size(v)) {
+                parts.push(this.represent(this.item(v, i)) + ": " + this.represent(this.item(v, i + 1)));
+                i = i + 2;
+            }
+            return "{" + parts.join(", ") + "}";
+        }
+        throw JinjaError("the template prints a " + this.kindName(v));
+        return "";
+    }
+
+    ## json.dumps(v, ensure_ascii=False, indent=indent, separators=(comma, colon)); no indent when it is negative.
+    func json(v: int, indent: int, comma: string, colon: string, level: int): string {
+        let kind = this.kinds[v];
+        if (kind == V_NONE) {
+            return "null";
+        }
+        if (kind == V_BOOL) {
+            return if (this.numbers[v] != 0) { "true" } else { "false" };
+        }
+        if (kind == V_STRING) {
+            return quoteJson(this.texts[v]);
+        }
+        if (kind == V_INT or kind == V_FLOAT) {
+            return this.represent(v);
+        }
+        if (kind != V_LIST and kind != V_DICT) {
+            throw JinjaError("tojson of a " + this.kindName(v));
+        }
+        let open = if (kind == V_LIST) { "[" } else { "{" };
+        let close = if (kind == V_LIST) { "]" } else { "}" };
+        if (this.size(v) == 0) {
+            return open + close;
+        }
+        var parts: list[string] = [];
+        var i = 0;
+        while (i < this.size(v)) {
+            if (kind == V_LIST) {
+                parts.push(this.json(this.item(v, i), indent, comma, colon, level + 1));
+                i = i + 1;
+            } else {
+                let key = this.item(v, i);
+                let name = if (this.kinds[key] == V_STRING) { this.texts[key] } else { this.json(key, -1, comma, colon, 0) };
+                parts.push(quoteJson(name) + colon + this.json(this.item(v, i + 1), indent, comma, colon, level + 1));
+                i = i + 2;
+            }
+        }
+        if (indent < 0) {
+            return open + parts.join(comma) + close;
+        }
+        let inner = "\n" + " ".repeat(indent * (level + 1));
+        return open + inner + parts.join(comma + inner) + "\n" + " ".repeat(indent * level) + close;
+    }
+
+    # --- variables and output ---
+
+    pub modifier func define(name: string, v: int): void {
+        this.bindFrom(this.globals, name, v);
+        this.globals = this.top;
+    }
+
+    ## Set a variable of the innermost scope, which begins at `scope`.
+    modifier func bindFrom(scope: int, name: string, v: int): void {
+        var i = scope;
+        while (i < this.top) {
+            if (this.names[i] == name) {
+                this.bound[i] = v;
+                return;
+            }
+            i = i + 1;
+        }
+        if (this.top < this.names.len()) {
+            this.names[this.top] = name;
+            this.bound[this.top] = v;
+        } else {
+            this.names.push(name);
+            this.bound.push(v);
+        }
+        this.top = this.top + 1;
+    }
+
+    modifier func find(name: string): int {
+        var i = this.top - 1;
+        while (i >= this.base) {
+            if (this.names[i] == name) {
+                return this.bound[i];
+            }
+            i = i - 1;
+        }
+        i = (if (this.base < this.globals) { this.base } else { this.globals }) - 1;
+        while (i >= 0) {
+            if (this.names[i] == name) {
+                return this.bound[i];
+            }
+            i = i - 1;
+        }
+        if (BUILTINS.contains(" " + name + " ")) {
+            return this.make(V_BUILTIN, name, 0);
+        }
+        return this.make(V_UNDEFINED, name, 0);
+    }
+
+    modifier func write(s: string): void {
+        if (this.outTop < this.out.len()) {
+            this.out[this.outTop] = s;
+        } else {
+            this.out.push(s);
+        }
+        this.outTop = this.outTop + 1;
+    }
+
+    ## Take back what was written since `start`.
+    modifier func captured(start: int): string {
+        var parts: list[string] = [];
+        var i = start;
+        while (i < this.outTop) {
+            parts.push(this.out[i]);
+            i = i + 1;
+        }
+        this.outTop = start;
+        return parts.join("");
+    }
+
+    pub modifier func render(): string {
+        this.run(this.tree.root, 0);
+        return this.captured(0);
+    }
+
+    # --- statements ---
+
+    ## Run a statement. `scope` is where its innermost scope begins.
+    modifier func run(n: int, scope: int): int {
+        let t = this.tree;
+        let kind = t.kind(n);
+        if (kind == N_BODY) {
+            var i = 0;
+            while (i < t.count(n)) {
+                let how = this.run(t.kid(n, i), scope);
+                if (how != NORMAL) {
+                    return how;
+                }
+                i = i + 1;
+            }
+        } else if (kind == N_DATA) {
+            this.write(t.text(n));
+        } else if (kind == N_OUTPUT) {
+            let v = this.value(t.a(n));
+            this.write(this.show(v));
+        } else if (kind == N_IF) {
+            let v = this.value(t.a(n));
+            if (this.truth(v)) {
+                return this.run(t.b(n), scope);
+            }
+            if (t.c(n) >= 0) {
+                return this.run(t.c(n), scope);
+            }
+        } else if (kind == N_FOR) {
+            this.loop(n, scope);
+        } else if (kind == N_SET) {
+            let v = this.value(t.b(n));
+            this.assign(t.a(n), v, scope);
+        } else if (kind == N_CAPTURE) {
+            let start = this.outTop;
+            let how = this.run(t.b(n), scope);
+            let text = this.captured(start);
+            this.assign(t.a(n), this.string(text), scope);
+            return how;
+        } else if (kind == N_FUNCTION) {
+            let f = this.make(V_FUNCTION, t.text(n), n);
+            this.bindFrom(scope, t.text(n), f);
+            this.keepGlobals(scope);
+        } else if (kind == N_BREAK) {
+            return BROKEN;
+        } else if (kind == N_CONTINUE) {
+            return CONTINUED;
+        }
+        return NORMAL;
+    }
+
+    modifier func keepGlobals(scope: int): void {
+        if (scope == 0 and this.base == 0) {
+            this.globals = this.top;
+        }
+    }
+
+    modifier func assign(target: int, v: int, scope: int): void {
+        let t = this.tree;
+        if (t.kind(target) == N_LIST) {
+            let items: list[int] = this.elements(v);
+            if (items.len() != t.count(target)) {
+                throw JinjaError("the template unpacks a value into a different number of names");
+            }
+            var i = 0;
+            while (i < items.len()) {
+                this.assign(t.kid(target, i), items[i], scope);
+                i = i + 1;
+            }
+        } else if (t.kind(target) == N_ATTR) {
+            let space = this.value(t.a(target));
+            if (this.kinds[space] != V_NAMESPACE) {
+                throw JinjaError("cannot assign attribute on non-namespace object");
+            }
+            this.setEntry(space, t.text(target), v);
+        } else {
+            this.bindFrom(scope, t.text(target), v);
+            this.keepGlobals(scope);
+        }
+    }
+
+    modifier func setEntry(space: int, name: string, v: int): void {
+        var items: list[int] = [];
+        var i = 0;
+        while (i < this.size(space)) {
+            if (this.texts[this.item(space, i)] == name) {
+                this.pool[this.firsts[space] + i + 1] = v;
+                return;
+            }
+            items.push(this.item(space, i));
+            items.push(this.item(space, i + 1));
+            i = i + 2;
+        }
+        items.push(this.string(name));
+        items.push(v);
+        this.fill(space, items);
+    }
+
+    modifier func loop(n: int, scope: int): void {
+        let t = this.tree;
+        let source = this.value(t.b(n));
+        var items: list[int] = this.elements(source);
+        let before = this.top;
+        if (t.kid(n, 0) >= 0) {
+            var kept: list[int] = [];
+            for (v in items) {
+                this.assign(t.a(n), v, before);
+                let test = this.value(t.kid(n, 0));
+                if (this.truth(test)) {
+                    kept.push(v);
+                }
+                this.top = before;
+            }
+            items = kept;
+        }
+        if (items.len() == 0) {
+            if (t.kid(n, 1) >= 0) {
+                this.run(t.kid(n, 1), scope);
+            }
+            return;
+        }
+        let all = this.listOf(items);
+        var i = 0;
+        while (i < items.len()) {
+            let state = this.make(V_LOOP, "", i);
+            this.firsts[state] = all;
+            this.top = before;
+            # a new scope, also when it begins at 0: the loop is a variable already
+            this.push("loop", state);
+            this.assign(t.a(n), items[i], before);
+            let how = this.run(t.c(n), before);
+            if (how == BROKEN) {
+                break;
+            }
+            i = i + 1;
+        }
+        this.top = before;
+    }
+
+    modifier func push(name: string, v: int): void {
+        this.bindFrom(this.top, name, v);
+    }
+
+    ## What a loop over a value visits.
+    modifier func elements(v: int): list[int] {
+        let kind = this.kinds[v];
+        var items: list[int] = [];
+        if (kind == V_LIST or kind == V_DICT) {
+            let step = if (kind == V_LIST) { 1 } else { 2 };
+            var i = 0;
+            while (i < this.size(v)) {
+                items.push(this.item(v, i));
+                i = i + step;
+            }
+        } else if (kind == V_STRING) {
+            for (c in this.texts[v].chars()) {
+                items.push(this.string(c));
+            }
+        } else if (kind != V_UNDEFINED) {
+            throw JinjaError("the template loops over a " + this.kindName(v));
+        }
+        return items;
+    }
+
+    # --- expressions ---
+
+    modifier func value(n: int): int {
+        let t = this.tree;
+        let kind = t.kind(n);
+        if (kind == N_NAME) {
+            return this.find(t.text(n));
+        }
+        if (kind == N_STRING) {
+            return this.string(t.text(n));
+        }
+        if (kind == N_ATTR) {
+            let v = this.value(t.a(n));
+            return this.attribute(v, t.text(n), false);
+        }
+        if (kind == N_ITEM) {
+            let v = this.value(t.a(n));
+            let i = this.value(t.b(n));
+            return this.subscript(v, i);
+        }
+        if (kind == N_FILTER) {
+            let v = this.value(t.a(n));
+            let args = this.argumentsOf(n);
+            return this.filter(t.text(n), v, args);
+        }
+        if (kind == N_TEST) {
+            let v = this.value(t.a(n));
+            let args = this.argumentsOf(n);
+            return this.boolean(this.test(t.text(n), v, args));
+        }
+        if (kind == N_CALL) {
+            let f = this.value(t.a(n));
+            let args = this.argumentsOf(n);
+            return this.call(f, args);
+        }
+        if (kind == N_AND or kind == N_OR) {
+            let left = this.value(t.a(n));
+            return if (this.truth(left) == (kind == N_OR)) { left } else { this.value(t.b(n)) };
+        }
+        if (kind == N_NOT) {
+            let v = this.value(t.a(n));
+            return this.boolean(not this.truth(v));
+        }
+        if (kind == N_COMPARE) {
+            return this.comparison(n);
+        }
+        if (kind == N_CHOICE) {
+            let v = this.value(t.a(n));
+            if (this.truth(v)) {
+                return this.value(t.b(n));
+            }
+            return if (t.c(n) >= 0) { this.value(t.c(n)) } else { 0 };
+        }
+        if (kind == N_BINARY) {
+            let left = this.value(t.a(n));
+            let right = this.value(t.b(n));
+            return this.binary(t.text(n), left, right);
+        }
+        if (kind == N_UNARY) {
+            let v = this.value(t.a(n));
+            if (not this.isNumber(v)) {
+                throw JinjaError("the template negates a " + this.kindName(v));
+            }
+            if (t.text(n) == "+") {
+                return v;
+            }
+            return if (this.kinds[v] == V_FLOAT) { this.real(0.0 - this.reals[v]) } else { this.integer(0 - this.numbers[v]) };
+        }
+        if (kind == N_INT) {
+            return this.integer(t.a(n));
+        }
+        if (kind == N_BOOL) {
+            return this.boolean(t.a(n) != 0);
+        }
+        if (kind == N_NONE) {
+            return this.none();
+        }
+        if (kind == N_FLOAT) {
+            return this.real(t.real(n));
+        }
+        if (kind == N_SLICE) {
+            return this.slice(n);
+        }
+        # N_LIST, N_DICT
+        var items: list[int] = [];
+        var i = 0;
+        while (i < t.count(n)) {
+            items.push(this.value(t.kid(n, i)));
+            i = i + 1;
+        }
+        return if (kind == N_DICT) { this.dictOf(items) } else { this.group(V_LIST, t.text(n), items) };
+    }
+
+    modifier func argumentsOf(n: int): Arguments {
+        let t = this.tree;
+        let args = Arguments();
+        var i = 0;
+        while (i < t.count(n)) {
+            let k = t.kid(n, i);
+            if (t.kind(k) == N_KEYWORD) {
+                let v = this.value(t.a(k));
+                safe {
+                    args.addNamed(t.text(k), v);
+                }
+            } else {
+                let v = this.value(k);
+                safe {
+                    args.add(v);
+                }
+            }
+            i = i + 1;
+        }
+        return args;
+    }
+
+    modifier func comparison(n: int): int {
+        let t = this.tree;
+        var left = this.value(t.a(n));
+        var i = 0;
+        while (i < t.count(n)) {
+            let op = t.text(t.kid(n, i));
+            let right = this.value(t.kid(n, i + 1));
+            let good = match (op) {
+                "==" => this.same(left, right),
+                "!=" => not this.same(left, right),
+                "<" => this.less(left, right),
+                ">" => this.less(right, left),
+                "<=" => this.less(left, right) or this.same(left, right),
+                ">=" => this.less(right, left) or this.same(left, right),
+                "in" => this.contains(right, left),
+                _ => not this.contains(right, left)
+            };
+            if (not good) {
+                return this.boolean(false);
+            }
+            left = right;
+            i = i + 2;
+        }
+        return this.boolean(true);
+    }
+
+    func contains(whole: int, part: int): bool {
+        let kind = this.kinds[whole];
+        if (kind == V_STRING) {
+            if (this.kinds[part] != V_STRING) {
+                throw JinjaError("the template looks for a " + this.kindName(part) + " in a string");
+            }
+            return this.texts[whole].contains(this.texts[part]);
+        }
+        if (kind == V_UNDEFINED) {
+            return false;
+        }
+        if (kind == V_DICT) {
+            return this.lookup(whole, part) >= 0;
+        }
+        if (kind != V_LIST) {
+            throw JinjaError("the template looks into a " + this.kindName(whole));
+        }
+        var i = 0;
+        while (i < this.size(whole)) {
+            if (this.same(this.item(whole, i), part)) {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    modifier func binary(op: string, a: int, b: int): int {
+        if (op == "~") {
+            return this.string(this.show(a) + this.show(b));
+        }
+        let ka = this.kinds[a];
+        let kb = this.kinds[b];
+        if (op == "+" and ka == V_STRING and kb == V_STRING) {
+            return this.string(this.texts[a] + this.texts[b]);
+        }
+        if (op == "+" and ka == V_LIST and kb == V_LIST and this.texts[a] == this.texts[b]) {
+            var items: list[int] = this.elements(a);
+            for (v in this.elements(b)) {
+                items.push(v);
+            }
+            return this.group(V_LIST, this.texts[a], items);
+        }
+        if (op == "*" and ka == V_STRING and kb == V_INT) {
+            if (this.numbers[b] * this.texts[a].len() > 1048576) {
+                throw JinjaError("the template repeats a string too often");
+            }
+            return this.string(if (this.numbers[b] > 0) { this.texts[a].repeat(this.numbers[b]) } else { "" });
+        }
+        if (op == "%" and ka == V_STRING or op == "*" and (ka == V_LIST or kb == V_LIST or kb == V_STRING)) {
+            throw JinjaError("the operator " + op + " of a " + this.kindName(a) + " and a " + this.kindName(b) + " is not ported");
+        }
+        if (not this.isNumber(a) or not this.isNumber(b)) {
+            throw JinjaError("unsupported operand types for " + op + ": " + this.kindName(a) + " and " + this.kindName(b));
+        }
+        if (ka == V_FLOAT or kb == V_FLOAT or op == "/") {
+            let x = this.realOf(a);
+            let y = this.realOf(b);
+            if (op == "+") {
+                return this.real(x + y);
+            }
+            if (op == "-") {
+                return this.real(x - y);
+            }
+            if (op == "*") {
+                return this.real(x * y);
+            }
+            if (op == "/" and y != 0.0) {
+                return this.real(x / y);
+            }
+            throw JinjaError("division by zero, or " + op + " of fractions, which is not ported");
+        }
+        let x = this.numbers[a];
+        let y = this.numbers[b];
+        if (op == "+") {
+            return this.integer(x + y);
+        }
+        if (op == "-") {
+            return this.integer(x - y);
+        }
+        if (op == "*") {
+            return this.integer(x * y);
+        }
+        if (y == 0) {
+            throw JinjaError("division by zero");
+        }
+        # as Python: the quotient rounds down and the rest has the sign of the divisor
+        var q = x / y;
+        if (x % y != 0 and (x < 0) != (y < 0)) {
+            q = q - 1;
+        }
+        return this.integer(if (op == "//") { q } else { x - q * y });
+    }
+
+    ## `v.name`; `itemOnly` for v["name"], which prefers entries to methods.
+    modifier func attribute(v: int, name: string, itemOnly: bool): int {
+        let kind = this.kinds[v];
+        if (kind == V_UNDEFINED) {
+            throw JinjaError(if (this.texts[v] == "") { "a value that the template uses" } else { "'" + this.texts[v] + "'" }
+                + " is undefined");
+        }
+        if (kind == V_LOOP) {
+            return this.loopAttribute(v, name);
+        }
+        let methods = if (kind == V_STRING) { TEXT_METHODS } else if (kind == V_DICT) { DICT_METHODS } else { " " };
+        let method = methods.contains(" " + name + " ");
+        if (method and not itemOnly) {
+            return this.methodOf(v, name);
+        }
+        if (kind == V_DICT or kind == V_NAMESPACE) {
+            let found = this.entry(v, name);
+            if (found >= 0) {
+                return found;
+            }
+        }
+        return if (method) { this.methodOf(v, name) } else { this.make(V_UNDEFINED, name, 0) };
+    }
+
+    modifier func methodOf(v: int, name: string): int {
+        return this.make(V_METHOD, name, v);
+    }
+
+    modifier func loopAttribute(v: int, name: string): int {
+        let i = this.numbers[v];
+        let all = this.firsts[v];
+        let n = this.size(all);
+        if (name == "first") {
+            return this.boolean(i == 0);
+        }
+        if (name == "last") {
+            return this.boolean(i == n - 1);
+        }
+        if (name == "previtem") {
+            return if (i > 0) { this.item(all, i - 1) } else { 0 };
+        }
+        if (name == "nextitem") {
+            return if (i + 1 < n) { this.item(all, i + 1) } else { 0 };
+        }
+        if (name == "cycle") {
+            return this.methodOf(v, name);
+        }
+        return this.integer(match (name) {
+            "index0" => i,
+            "index" => i + 1,
+            "revindex" => n - i,
+            "revindex0" => n - i - 1,
+            "length" => n,
+            _ => throw JinjaError("loop." + name + " is not ported")
+        });
+    }
+
+    modifier func subscript(v: int, i: int): int {
+        let kind = this.kinds[v];
+        if (kind == V_DICT) {
+            let found = this.lookup(v, i);
+            if (found >= 0) {
+                return found;
+            }
+        }
+        if (this.kinds[i] == V_STRING) {
+            return this.attribute(v, this.texts[i], true);
+        }
+        if (kind == V_UNDEFINED) {
+            return this.attribute(v, "", true);
+        }
+        if (this.kinds[i] == V_INT and (kind == V_LIST or kind == V_STRING)) {
+            let n = if (kind == V_LIST) { this.size(v) } else { this.texts[v].len() };
+            let place = if (this.numbers[i] < 0) { this.numbers[i] + n } else { this.numbers[i] };
+            if (place >= 0 and place < n) {
+                return if (kind == V_LIST) { this.item(v, place) } else { this.string(this.texts[v].slice(place, place + 1)) };
+            }
+        }
+        return 0;
+    }
+
+    ## A bound of a slice, or `otherwise`.
+    modifier func limit(n: int, otherwise: int): int {
+        if (n < 0) {
+            return otherwise;
+        }
+        let v = this.value(n);
+        if (this.kinds[v] == V_NONE) {
+            return otherwise;
+        }
+        if (this.kinds[v] != V_INT) {
+            throw JinjaError("a slice needs whole numbers");
+        }
+        return this.numbers[v];
+    }
+
+    modifier func slice(n: int): int {
+        let t = this.tree;
+        let v = this.value(t.a(n));
+        let kind = this.kinds[v];
+        if (kind == V_UNDEFINED) {
+            return this.attribute(v, "", true);
+        }
+        if (kind != V_LIST and kind != V_STRING) {
+            throw JinjaError("the template slices a " + this.kindName(v));
+        }
+        let size = if (kind == V_LIST) { this.size(v) } else { this.texts[v].len() };
+        let step = this.limit(t.kid(n, 2), 1);
+        if (step == 0) {
+            throw JinjaError("slice step cannot be zero");
+        }
+        var first = this.limit(t.kid(n, 0), if (step > 0) { 0 } else { size - 1 });
+        var end = this.limit(t.kid(n, 1), if (step > 0) { size } else { -1 - size });
+        let low = if (step > 0) { 0 } else { -1 };
+        let high = if (step > 0) { size } else { size - 1 };
+        first = clamped(if (first < 0) { first + size } else { first }, low, high);
+        end = clamped(if (end < 0) { end + size } else { end }, low, high);
+        if (kind == V_STRING and step == 1) {
+            return this.string(if (first < end) { this.texts[v].slice(first, end) } else { "" });
+        }
+        let all: list[int] = this.elements(v);
+        var items: list[int] = [];
+        while (if (step > 0) { first < end } else { first > end }) {
+            items.push(all[first]);
+            first = first + step;
+        }
+        return if (kind == V_LIST) { this.group(V_LIST, this.texts[v], items) } else { this.string(this.joinItems(items, "")) };
+    }
+
+    func joinItems(items: list[int], separator: string): string {
+        var parts: list[string] = [];
+        for (v in items) {
+            parts.push(this.show(v));
+        }
+        return parts.join(separator);
+    }
+
+    # --- calls ---
+
+    modifier func call(f: int, args: Arguments): int {
+        let kind = this.kinds[f];
+        let name = this.texts[f];
+        if (kind == V_FUNCTION) {
+            return this.callFunction(this.numbers[f], args);
+        }
+        if (kind == V_METHOD) {
+            let owner = this.numbers[f];
+            if (this.kinds[owner] == V_LOOP) {
+                if (args.given.len() == 0) {
+                    throw JinjaError("no items for cycling given");
+                }
+                return args.given[this.numbers[owner] % args.given.len()];
+            }
+            return if (this.kinds[owner] == V_DICT) { this.dictMethod(owner, name, args) } else { this.textMethod(owner, name, args) };
+        }
+        if (kind != V_BUILTIN) {
+            throw JinjaError(if (kind == V_UNDEFINED and name != "") { "'" + name + "' is undefined" } else { "the template calls a " + this.kindName(f) });
+        }
+        if (name == "raise_exception") {
+            throw JinjaError(if (args.given.len() > 0) { this.show(args.given[0]) } else { "" });
+        }
+        if (name == "strftime_now") {
+            return this.string(formatTime(this.textAt(args, 0, "format"), clock.realtimeNs() / 1000000000));
+        }
+        if (name == "range") {
+            return this.rangeOf(args);
+        }
+        var items: list[int] = [];
+        if (args.given.len() == 1 and this.kinds[args.given[0]] == V_DICT) {
+            var i = 0;
+            while (i < this.size(args.given[0])) {
+                items.push(this.item(args.given[0], i));
+                i = i + 1;
+            }
+        } else if (args.given.len() > 0) {
+            throw JinjaError(name + " of this argument is not ported");
+        }
+        var i = 0;
+        while (i < args.names.len()) {
+            items.push(this.string(args.names[i]));
+            items.push(args.values[i]);
+            i = i + 1;
+        }
+        let made = this.dictOf(items);
+        if (name == "namespace") {
+            this.kinds[made] = V_NAMESPACE;
+        }
+        return made;
+    }
+
+    modifier func rangeOf(args: Arguments): int {
+        var numbers: list[int] = [];
+        for (v in args.given) {
+            if (this.kinds[v] != V_INT) {
+                throw JinjaError("range needs whole numbers");
+            }
+            numbers.push(this.numbers[v]);
+        }
+        if (numbers.len() == 0 or numbers.len() > 3) {
+            throw JinjaError("range needs one to three numbers");
+        }
+        let step = if (numbers.len() == 3) { numbers[2] } else { 1 };
+        var v = if (numbers.len() > 1) { numbers[0] } else { 0 };
+        let end = if (numbers.len() > 1) { numbers[1] } else { numbers[0] };
+        if (step == 0 or (end - v) / step > MAX_RANGE) {
+            throw JinjaError("range is too long");
+        }
+        var items: list[int] = [];
+        while (if (step > 0) { v < end } else { v > end }) {
+            items.push(this.integer(v));
+            v = v + step;
+        }
+        return this.listOf(items);
+    }
+
+    modifier func callFunction(n: int, args: Arguments): int {
+        let t = this.tree;
+        if (this.calls == MAX_CALLS) {
+            throw JinjaError("the macros of the template call each other too deeply");
+        }
+        if (args.given.len() > t.count(n)) {
+            throw JinjaError("macro '" + t.text(n) + "' takes not more than " + numberText(t.count(n)) + " argument(s)");
+        }
+        let before = this.top;
+        let outer = this.base;
+        this.base = before;
+        this.calls = this.calls + 1;
+        var i = 0;
+        while (i < t.count(n)) {
+            let param = t.kid(n, i);
+            var v = args.at(i, t.text(param));
+            if (v < 0) {
+                v = if (t.a(param) >= 0) { this.value(t.a(param)) } else { this.make(V_UNDEFINED, t.text(param), 0) };
+            }
+            this.bindFrom(before, t.text(param), v);
+            i = i + 1;
+        }
+        let start = this.outTop;
+        this.run(t.a(n), before);
+        let text = this.captured(start);
+        this.calls = this.calls - 1;
+        this.base = outer;
+        this.top = before;
+        return this.string(text);
+    }
+
+    ## A text argument, which has to be there.
+    func textAt(args: Arguments, place: int, name: string): string {
+        let v = args.at(place, name);
+        if (v < 0 or this.kinds[v] != V_STRING) {
+            throw JinjaError("expected a string as argument " + numberText(place + 1));
+        }
+        return this.texts[v];
+    }
+
+    func intAt(args: Arguments, place: int, name: string, otherwise: int): int {
+        let v = args.at(place, name);
+        if (v < 0 or this.kinds[v] == V_NONE) {
+            return otherwise;
+        }
+        if (not this.isNumber(v) or this.kinds[v] == V_FLOAT) {
+            throw JinjaError("expected a whole number as argument " + numberText(place + 1));
+        }
+        return this.numbers[v];
+    }
+
+    modifier func dictMethod(owner: int, name: string, args: Arguments): int {
+        if (name == "get") {
+            if (args.given.len() == 0) {
+                throw JinjaError("get needs a key");
+            }
+            let found = this.lookup(owner, args.given[0]);
+            if (found >= 0) {
+                return found;
+            }
+            return if (args.given.len() > 1) { args.given[1] } else { this.none() };
+        }
+        return this.listOf(this.dictParts(owner, name));
+    }
+
+    modifier func dictParts(v: int, name: string): list[int] {
+        var items: list[int] = [];
+        var i = 0;
+        while (i < this.size(v)) {
+            if (name == "keys") {
+                items.push(this.item(v, i));
+            } else if (name == "values") {
+                items.push(this.item(v, i + 1));
+            } else {
+                items.push(this.group(V_LIST, "(", [this.item(v, i), this.item(v, i + 1)]));
+            }
+            i = i + 2;
+        }
+        return items;
+    }
+
+    modifier func textMethod(owner: int, name: string, args: Arguments): int {
+        let s = this.texts[owner];
+        let given = args.given.len() > 0 and this.kinds[args.given[0]] != V_NONE;
+        if (name == "strip" or name == "lstrip" or name == "rstrip") {
+            return this.string(stripped(s, if (given) { this.textAt(args, 0, "chars") } else { "" }, name != "rstrip", name != "lstrip"));
+        }
+        if (name == "split") {
+            let most = this.intAt(args, 1, "maxsplit", -1);
+            var pieces: list[string] = [];
+            if (given or args.at(0, "sep") >= 0) {
+                let separator = this.textAt(args, 0, "sep");
+                if (separator == "") {
+                    throw JinjaError("empty separator");
+                }
+                pieces = splitText(s, separator, most);
+            } else if (most >= 0) {
+                throw JinjaError("split at white space with a limit is not ported");
+            } else {
+                pieces = splitSpaces(s);
+            }
+            return this.textList(pieces);
+        }
+        if (name == "splitlines") {
+            var pieces: list[string] = s.replace("\r\n", "\n").replace("\r", "\n").split("\n");
+            if (s == "" or s.endsWith("\n") or s.endsWith("\r")) {
+                pieces.pop();
+            }
+            return this.textList(pieces);
+        }
+        if (name == "startswith" or name == "endswith") {
+            var tries: list[int] = [];
+            if (given and this.kinds[args.given[0]] == V_LIST) {
+                tries = this.elements(args.given[0]);
+            } else {
+                this.textAt(args, 0, "prefix");
+                tries.push(args.given[0]);
+            }
+            for (v in tries) {
+                let part = this.texts[v];
+                if (if (name == "startswith") { s.startsWith(part) } else { s.endsWith(part) }) {
+                    return this.boolean(true);
+                }
+            }
+            return this.boolean(false);
+        }
+        if (name == "replace") {
+            let old = this.textAt(args, 0, "old");
+            let most = this.intAt(args, 2, "count", -1);
+            return this.string(replaced(s, old, this.textAt(args, 1, "new"), most));
+        }
+        if (name == "find") {
+            return this.integer(s.indexOf(this.textAt(args, 0, "sub")));
+        }
+        if (name == "count") {
+            let part = this.textAt(args, 0, "sub");
+            return this.integer(if (part == "") { s.len() + 1 } else { splitText(s, part, -1).len() - 1 });
+        }
+        if (name == "join") {
+            if (args.given.len() == 0) {
+                throw JinjaError("join needs a list");
+            }
+            return this.string(this.joinItems(this.elements(args.given[0]), s));
+        }
+        if (name == "isdigit") {
+            return this.boolean(s != "" and stripped(s, "0123456789", true, false) == "");
+        }
+        return this.string(cased(s, name));
+    }
+
+    modifier func textList(pieces: list[string]): int {
+        var items: list[int] = [];
+        for (p in pieces) {
+            items.push(this.string(p));
+        }
+        return this.listOf(items);
+    }
+
+    # --- filters and tests ---
+
+    modifier func filter(name: string, v: int, args: Arguments): int {
+        let kind = this.kinds[v];
+        if (name == "tojson") {
+            return this.dumped(v, args);
+        }
+        if (name == "trim") {
+            let chars = args.at(0, "chars");
+            return this.string(stripped(this.show(v), if (chars >= 0) { this.show(chars) } else { "" }, true, true));
+        }
+        if (name == "default" or name == "d") {
+            let flag = args.at(1, "boolean");
+            if (kind == V_UNDEFINED or flag >= 0 and this.truth(flag) and not this.truth(v)) {
+                let other = args.at(0, "default_value");
+                return if (other >= 0) { other } else { this.string("") };
+            }
+            return v;
+        }
+        if (name == "string" or name == "safe") {
+            return if (kind == V_STRING) { v } else { this.string(this.show(v)) };
+        }
+        if (name == "length" or name == "count") {
+            if (kind == V_STRING) {
+                return this.integer(this.texts[v].len());
+            }
+            if (kind != V_LIST and kind != V_DICT and kind != V_UNDEFINED) {
+                throw JinjaError("length of a " + this.kindName(v));
+            }
+            return this.integer(if (kind == V_DICT) { this.size(v) / 2 } else { this.size(v) });
+        }
+        if (name == "upper" or name == "lower" or name == "title" or name == "capitalize") {
+            return this.string(cased(this.show(v), if (name == "title") { "words" } else { name }));
+        }
+        if (name == "replace") {
+            return this.string(replaced(this.show(v), this.textAt(args, 0, "old"), this.textAt(args, 1, "new"), this.intAt(args, 2, "count", -1)));
+        }
+        if (name == "items") {
+            if (kind == V_UNDEFINED) {
+                return this.listOf([]);
+            }
+            if (kind != V_DICT) {
+                throw JinjaError("Can only get item pairs from a mapping.");
+            }
+            return this.listOf(this.dictParts(v, "items"));
+        }
+        if (name == "int" or name == "float") {
+            return this.numberOf(name, v, args);
+        }
+        if (name == "abs") {
+            if (not this.isNumber(v)) {
+                throw JinjaError("abs of a " + this.kindName(v));
+            }
+            return if (this.realOf(v) < 0.0) { this.binary("-", this.integer(0), v) } else { this.binary("+", v, this.integer(0)) };
+        }
+        return this.listFilter(name, v, args);
+    }
+
+    modifier func dumped(v: int, args: Arguments): int {
+        for (place in [0, 3]) {
+            let flag = args.at(place, if (place == 0) { "ensure_ascii" } else { "sort_keys" });
+            if (flag >= 0 and this.truth(flag)) {
+                throw JinjaError("tojson with ensure_ascii or sort_keys is not ported");
+            }
+        }
+        let indent = this.intAt(args, 1, "indent", -1);
+        var comma = if (indent < 0) { ", " } else { "," };
+        var colon = ": ";
+        let given = args.at(2, "separators");
+        if (given >= 0 and this.kinds[given] != V_NONE) {
+            let pair: list[int] = this.elements(given);
+            if (pair.len() != 2) {
+                throw JinjaError("tojson needs two separators");
+            }
+            comma = this.show(pair[0]);
+            colon = this.show(pair[1]);
+        }
+        return this.string(this.json(v, indent, comma, colon, 0));
+    }
+
+    modifier func numberOf(name: string, v: int, args: Arguments): int {
+        let whole = name == "int";
+        if (this.kinds[v] == V_UNDEFINED) {
+            return this.attribute(v, "", true);
+        }
+        if (this.isNumber(v)) {
+            if (whole) {
+                return this.integer(if (this.kinds[v] == V_FLOAT) { this.reals[v] as int } else { this.numbers[v] });
+            }
+            return this.real(this.realOf(v));
+        }
+        if (this.kinds[v] == V_STRING) {
+            let s = this.texts[v].trim();
+            let digits = if (s.startsWith("-") or s.startsWith("+")) { s.slice(1) } else { s };
+            let parts: list[string] = digits.split(".");
+            var good = parts.len() <= 2 and digits.len() < 18;
+            for (p in parts) {
+                good = good and p != "" and stripped(p, "0123456789", true, false) == "";
+            }
+            if (good) {
+                let x = float.parse(digits);
+                let signed = if (s.startsWith("-")) { 0.0 - x } else { x };
+                if (not whole) {
+                    return this.real(signed);
+                }
+                let n = parts[0].toInt();
+                return this.integer(if (s.startsWith("-")) { 0 - n } else { n });
+            }
+        }
+        let other = args.at(0, "default");
+        if (other >= 0) {
+            return other;
+        }
+        return if (whole) { this.integer(0) } else { this.real(0.0) };
+    }
+
+    ## The arguments after the first `skip`.
+    modifier func rest(args: Arguments, skip: int): Arguments {
+        let out = Arguments();
+        var i = skip;
+        safe {
+            while (i < args.given.len()) {
+                out.add(args.given[i]);
+                i = i + 1;
+            }
+            i = 0;
+            while (i < args.names.len()) {
+                out.addNamed(args.names[i], args.values[i]);
+                i = i + 1;
+            }
+        }
+        return out;
+    }
+
+    ## `path` is a name, or several with dots between.
+    modifier func attributePath(v: int, path: string): int {
+        var now = v;
+        for (name in path.split(".")) {
+            now = if (stripped(name, "0123456789", true, false) == "" and name != "") { this.subscript(now, this.integer(name.toInt())) }
+                else { this.subscript(now, this.string(name)) };
+        }
+        return now;
+    }
+
+    modifier func listFilter(name: string, v: int, args: Arguments): int {
+        let items: list[int] = this.elements(v);
+        var out: list[int] = [];
+        if (name == "list") {
+            return this.listOf(items);
+        }
+        if (name == "first" or name == "last") {
+            if (items.len() == 0) {
+                return 0;
+            }
+            return items[if (name == "first") { 0 } else { items.len() - 1 }];
+        }
+        if (name == "join") {
+            let separator = args.at(0, "d");
+            let path = args.at(1, "attribute");
+            for (item in items) {
+                out.push(if (path >= 0) { this.attributePath(item, this.show(path)) } else { item });
+            }
+            return this.string(this.joinItems(out, if (separator >= 0) { this.show(separator) } else { "" }));
+        }
+        if (name == "reverse") {
+            var i = items.len() - 1;
+            while (i >= 0) {
+                out.push(items[i]);
+                i = i - 1;
+            }
+            if (this.kinds[v] == V_STRING) {
+                return this.string(this.joinItems(out, ""));
+            }
+            return this.listOf(out);
+        }
+        if (name == "map") {
+            let path = args.at(-1, "attribute");
+            let other = args.at(-1, "default");
+            for (item in items) {
+                if (path >= 0) {
+                    let found = this.attributePath(item, this.show(path));
+                    out.push(if (this.kinds[found] == V_UNDEFINED and other >= 0) { other } else { found });
+                } else {
+                    out.push(this.filter(this.textAt(args, 0, "filter"), item, this.rest(args, 1)));
+                }
+            }
+            return this.listOf(out);
+        }
+        if (name == "select" or name == "reject" or name == "selectattr" or name == "rejectattr") {
+            let onAttribute = name.endsWith("attr");
+            let wanted = name.startsWith("select");
+            let place = if (onAttribute) { 1 } else { 0 };
+            for (item in items) {
+                let subject = if (onAttribute) { this.attributePath(item, this.textAt(args, 0, "attribute")) } else { item };
+                let good = if (args.given.len() > place) { this.test(this.textAt(args, place, "test"), subject, this.rest(args, place + 1)) }
+                    else { this.truth(subject) };
+                if (good == wanted) {
+                    out.push(item);
+                }
+            }
+            return this.listOf(out);
+        }
+        if (name == "sum") {
+            if (args.names.len() + args.given.len() > 0) {
+                throw JinjaError("sum with arguments is not ported");
+            }
+            var total = this.integer(0);
+            for (item in items) {
+                total = this.binary("+", total, item);
+            }
+            return total;
+        }
+        if (name == "unique") {
+            for (item in items) {
+                var seen = false;
+                for (o in out) {
+                    seen = seen or this.same(this.folded(o, false), this.folded(item, false));
+                }
+                if (not seen) {
+                    out.push(item);
+                }
+            }
+            return this.listOf(out);
+        }
+        # dictsort, sort, min, max
+        let path = args.at(-1, "attribute");
+        let cased = args.at(-1, "case_sensitive");
+        if (args.given.len() > 0 or args.at(-1, "by") >= 0) {
+            throw JinjaError("these arguments of " + name + " are not ported");
+        }
+        let exact = cased >= 0 and this.truth(cased);
+        let down = args.at(-1, "reverse");
+        let source = if (name == "dictsort") { this.dictParts(v, "items") } else { items };
+        var keys: list[int] = [];
+        for (item in source) {
+            let key = if (name == "dictsort") { this.item(item, 0) } else if (path >= 0) { this.attributePath(item, this.show(path)) } else { item };
+            let folded = this.folded(key, exact);
+            # insertion keeps equal ones in order; the lists of a template are short
+            var i = out.len();
+            while (i > 0 and (if (down >= 0 and this.truth(down)) { this.less(keys[i - 1], folded) } else { this.less(folded, keys[i - 1]) })) {
+                i = i - 1;
+            }
+            keys = inserted(keys, i, folded);
+            out = inserted(out, i, item);
+        }
+        if (name == "min" or name == "max") {
+            if (out.len() == 0) {
+                return 0;
+            }
+            if (name == "min") {
+                return out[0];
+            }
+            # the first of the largest
+            var i = out.len() - 1;
+            while (i > 0 and this.same(keys[i - 1], keys[i])) {
+                i = i - 1;
+            }
+            return out[i];
+        }
+        return this.listOf(out);
+    }
+
+    modifier func folded(v: int, exact: bool): int {
+        return if (this.kinds[v] == V_STRING and not exact) { this.string(this.texts[v].toLowerCase()) } else { v };
+    }
+
+    func test(name: string, v: int, args: Arguments): bool {
+        let kind = this.kinds[v];
+        let whole = kind == V_INT or kind == V_BOOL;
+        if (name == "divisibleby") {
+            let by = this.intAt(args, 0, "num", 0);
+            if (not whole or by == 0) {
+                throw JinjaError("divisibleby needs whole numbers");
+            }
+            return this.numbers[v] % by == 0;
+        }
+        if (name == "even" or name == "odd") {
+            if (not whole) {
+                throw JinjaError(name + " needs a whole number");
+            }
+            return (this.numbers[v] & 1 == 0) == (name == "even");
+        }
+        if (isBinaryTest(name)) {
+            if (args.given.len() != 1) {
+                throw JinjaError("the test '" + name + "' needs one argument");
+            }
+            let other = args.given[0];
+            return match (name) {
+                "in" => this.contains(other, v),
+                "ne" => not this.same(v, other),
+                "lt" => this.less(v, other),
+                "gt" => this.less(other, v),
+                "le" => this.less(v, other) or this.same(v, other),
+                "ge" => this.less(other, v) or this.same(v, other),
+                _ => this.same(v, other)
+            };
+        }
+        return match (name) {
+            "defined" => kind != V_UNDEFINED,
+            "undefined" => kind == V_UNDEFINED,
+            "none" => kind == V_NONE,
+            "boolean" => kind == V_BOOL,
+            "true" => kind == V_BOOL and this.numbers[v] == 1,
+            "false" => kind == V_BOOL and this.numbers[v] == 0,
+            "integer" => kind == V_INT,
+            "float" => kind == V_FLOAT,
+            "number" => this.isNumber(v),
+            "string" => kind == V_STRING,
+            "mapping" => kind == V_DICT,
+            "sequence" => kind == V_STRING or kind == V_LIST or kind == V_DICT or kind == V_UNDEFINED,
+            _ => kind == V_STRING or kind == V_LIST or kind == V_DICT or kind == V_UNDEFINED
+        };
+    }
+}
+
+func isBinaryTest(name: string): bool {
+    return " in eq equalto ne lt gt le ge ".contains(" " + name + " ");
+}
+
+func clamped(v: int, low: int, high: int): int {
+    return if (v < low) { low } else if (v > high) { high } else { v };
+}
+
+func inserted(items: list[int], place: int, v: int): list[int] {
+    var out: list[int] = [];
+    var i = 0;
+    while (i <= items.len()) {
+        if (i == place) {
+            out.push(v);
+        }
+        if (i < items.len()) {
+            out.push(items[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+# --- text as Python has it ---
+
+func numberText(v: int): string {
+    let rest = if (v < 0) { 0 - v } else { v };
+    let digit = HEX.slice(rest % 10, rest % 10 + 1);
+    return (if (v < 0) { "-" } else { "" }) + (if (rest >= 10) { numberText(rest / 10) } else { "" }) + digit;
+}
+
+## Without the given characters at its ends; "" means white space.
+func stripped(s: string, chars: string, left: bool, right: bool): string {
+    if (chars == "") {
+        return if (left and right) { s.trim() } else if (left) { s.trimStart() } else { s.trimEnd() };
+    }
+    let all: list[string] = s.chars();
+    var first = 0;
+    var end = all.len();
+    while (left and first < end and chars.contains(all[first])) {
+        first = first + 1;
+    }
+    while (right and end > first and chars.contains(all[end - 1])) {
+        end = end - 1;
+    }
+    return s.slice(first, end);
+}
+
+func splitText(s: string, separator: string, most: int): list[string] {
+    let all: list[string] = s.split(separator);
+    if (most < 0 or all.len() <= most + 1) {
+        return all;
+    }
+    var out: list[string] = [];
+    var rest: list[string] = [];
+    var i = 0;
+    while (i < all.len()) {
+        if (i < most) {
+            out.push(all[i]);
+        } else {
+            rest.push(all[i]);
+        }
+        i = i + 1;
+    }
+    out.push(rest.join(separator));
+    return out;
+}
+
+func splitSpaces(s: string): list[string] {
+    var out: list[string] = [];
+    var word: list[string] = [];
+    for (c in s.chars()) {
+        if (c.trim() == "") {
+            if (word.len() > 0) {
+                out.push(word.join(""));
+                word = [];
+            }
+        } else {
+            word.push(c);
+        }
+    }
+    if (word.len() > 0) {
+        out.push(word.join(""));
+    }
+    return out;
+}
+
+func replaced(s: string, old: string, other: string, most: int): string {
+    if (old == "") {
+        throw JinjaError("replace of an empty string is not ported");
+    }
+    let pieces: list[string] = splitText(s, old, most);
+    return pieces.join(other);
+}
+
+func cased(s: string, how: string): string {
+    if (how == "upper") {
+        return s.toUpperCase();
+    }
+    if (how == "lower") {
+        return s.toLowerCase();
+    }
+    var out: list[string] = [];
+    var inside = false;
+    for (c in s.chars()) {
+        let letter = c.toUpperCase() != c.toLowerCase();
+        out.push(if (inside) { c.toLowerCase() } else { c.toUpperCase() });
+        # "title" is the method, "words" the filter, which begins words elsewhere
+        inside = if (how == "title") { letter } else if (how == "words") { c.trim() != "" and not "-({[<".contains(c) } else { true };
+    }
+    return out.join("");
+}
+
+## repr() of a float.
+func floatText(v: float): string {
+    if (v != v) {
+        return "nan";
+    }
+    if (v < 0.0) {
+        return "-" + floatText(0.0 - v);
+    }
+    let plain: string = i"{$ v $}";
+    if (plain == "inf" or plain == "Infinity") {
+        return "inf";
+    }
+    if (v == 0.0) {
+        return "0.0";
+    }
+    let parts: list[string] = plain.split(".");
+    let fraction = if (parts.len() > 1 and parts[1] != "0") { parts[1] } else { "" };
+    if (v >= 0.0001 and v < 10000000000000000.0) {
+        return parts[0] + "." + (if (fraction == "") { "0" } else { fraction });
+    }
+    # the digits from the first that is not 0, and the power of ten of that one
+    let digits = parts[0] + fraction;
+    let significant = stripped(digits, "0", true, false);
+    let power = parts[0].len() - 1 - (digits.len() - significant.len());
+    let kept = stripped(significant, "0", false, true);
+    let tail = if (kept.len() > 1) { "." + kept.slice(1) } else { "" };
+    let size = if (power < 0) { 0 - power } else { power };
+    return kept.slice(0, 1) + tail + (if (power < 0) { "e-" } else { "e+" }) + (if (size < 10) { "0" } else { "" }) + numberText(size);
+}
+
+const HEX: string = "0123456789abcdef";
+
+func controlText(c: string, before: string): string {
+    let v = c.byteAt(0) as int;
+    return before + HEX.slice(v >> 4, (v >> 4) + 1) + HEX.slice(v & 15, (v & 15) + 1);
+}
+
+func isControl(c: string): bool {
+    return c.byteLength() == 1 and (c.byteAt(0) as int) < 32;
+}
+
+func quoteJson(s: string): string {
+    var plain = true;
+    var i = 0;
+    while (i < s.byteLength()) {
+        let c = s.byteAt(i) as int;
+        plain = plain and c >= 32 and c != 34 and c != 92;
+        i = i + 1;
+    }
+    if (plain) {
+        return "\"" + s + "\"";
+    }
+    var out: list[string] = ["\""];
+    for (c in s.chars()) {
+        if (c == "\"" or c == "\\") {
+            out.push("\\" + c);
+        } else if (c == "\n") {
+            out.push("\\n");
+        } else if (c == "\r") {
+            out.push("\\r");
+        } else if (c == "\t") {
+            out.push("\\t");
+        } else if (isControl(c)) {
+            let v = c.byteAt(0) as int;
+            out.push(if (v == 8) { "\\b" } else if (v == 12) { "\\f" } else { controlText(c, "\\u00") });
+        } else {
+            out.push(c);
+        }
+    }
+    out.push("\"");
+    return out.join("");
+}
+
+## repr() of a string. Characters that Python finds unprintable outside ASCII are kept as they are.
+func quoteRepr(s: string): string {
+    let quote = if (s.contains("'") and not s.contains("\"")) { "\"" } else { "'" };
+    var out: list[string] = [quote];
+    for (c in s.chars()) {
+        if (c == quote or c == "\\") {
+            out.push("\\" + c);
+        } else if (c == "\n") {
+            out.push("\\n");
+        } else if (c == "\r") {
+            out.push("\\r");
+        } else if (c == "\t") {
+            out.push("\\t");
+        } else if (isControl(c) or c == "\x7f") {
+            out.push(controlText(c, "\\x"));
+        } else {
+            out.push(c);
+        }
+    }
+    out.push(quote);
+    return out.join("");
+}
+
+# --- strftime ---
+
+const MONTHS: string = "January February March April May June July August September October November December";
+const DAYS: string = "Thursday Friday Saturday Sunday Monday Tuesday Wednesday";
+
+func padded(v: int): string {
+    return (if (v < 10) { "0" } else { "" }) + numberText(v);
+}
+
+## strftime of a time in UTC (transformers uses the local time zone).
+func formatTime(format: string, seconds: int): string {
+    let days = seconds / 86400;
+    let second = seconds % 86400;
+    # civil date from the days since 1970, by the 400-year cycle that begins on 1 March
+    let z = days + 719468;
+    let era = z / 146097;
+    let doe = z % 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if (mp < 10) { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + (if (month <= 2) { 1 } else { 0 });
+    let monthName: string = MONTHS.split(" ")[month - 1];
+    let dayName: string = DAYS.split(" ")[days % 7];
+    let hour = second / 3600;
+    let half = if (hour % 12 == 0) { 12 } else { hour % 12 };
+    var out: list[string] = [];
+    var marked = false;
+    for (c in format.chars()) {
+        if (not marked) {
+            marked = c == "%";
+            if (not marked) {
+                out.push(c);
+            }
+            continue;
+        }
+        marked = false;
+        out.push(match (c) {
+            "d" => padded(day),
+            "m" => padded(month),
+            "Y" => numberText(year),
+            "y" => padded(year % 100),
+            "B" => monthName,
+            "b" => monthName.slice(0, 3),
+            "A" => dayName,
+            "a" => dayName.slice(0, 3),
+            "H" => padded(hour),
+            "I" => padded(half),
+            "p" => if (hour < 12) { "AM" } else { "PM" },
+            "M" => padded(second / 60 % 60),
+            "S" => padded(second % 60),
+            "%" => "%",
+            _ => throw JinjaError("strftime_now: %" + c + " is not ported")
+        });
+    }
+    return out.join("");
+}

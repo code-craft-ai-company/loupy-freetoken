@@ -1,0 +1,1017 @@
+@mode(host.native)
+
+# Jinja2 templates to a syntax tree.
+# A port of what chat templates use of jinja2/{lexer,parser}.py, with the settings of transformers'
+# apply_chat_template: trim_blocks, lstrip_blocks, the loop controls and the `generation` block. A construct that is
+# not ported is an error when the template is read, not when a request needs it.
+
+pub class JinjaError : Exception {}
+
+# tokens
+const T_DATA: int = 0;
+const T_VAR: int = 1;
+const T_VAR_END: int = 2;
+const T_BLOCK: int = 3;
+const T_BLOCK_END: int = 4;
+const T_NAME: int = 5;
+const T_STRING: int = 6;
+const T_INT: int = 7;
+const T_FLOAT: int = 8;
+const T_OP: int = 9;
+const T_END: int = 10;
+
+# expressions
+pub const N_STRING: int = 1;
+pub const N_INT: int = 2;
+pub const N_FLOAT: int = 3;
+pub const N_BOOL: int = 4;
+pub const N_NONE: int = 5;
+pub const N_NAME: int = 6;
+pub const N_LIST: int = 7;
+pub const N_DICT: int = 8;
+pub const N_ATTR: int = 9;
+pub const N_ITEM: int = 10;
+pub const N_SLICE: int = 11;
+pub const N_CALL: int = 12;
+pub const N_FILTER: int = 13;
+pub const N_TEST: int = 14;
+pub const N_UNARY: int = 15;
+pub const N_BINARY: int = 16;
+pub const N_AND: int = 17;
+pub const N_OR: int = 18;
+pub const N_NOT: int = 19;
+pub const N_COMPARE: int = 20;
+pub const N_CHOICE: int = 21;
+pub const N_KEYWORD: int = 22;
+# statements
+pub const N_DATA: int = 30;
+pub const N_OUTPUT: int = 31;
+pub const N_IF: int = 32;
+pub const N_FOR: int = 33;
+pub const N_SET: int = 34;
+pub const N_CAPTURE: int = 35;
+pub const N_FUNCTION: int = 36;
+pub const N_BODY: int = 37;
+pub const N_BREAK: int = 38;
+pub const N_CONTINUE: int = 39;
+
+const MAX_DEPTH: int = 200;
+
+const FILTERS: string = " abs capitalize count d default dictsort first float int items join last length list lower map max min reject rejectattr replace reverse safe select selectattr sort string sum title tojson trim unique upper ";
+const TESTS: string = " boolean defined divisibleby eq equalto even false float ge gt in integer iterable le lt mapping ne none number odd sequence string true undefined ";
+
+pub func isKnown(names: string, name: string): bool {
+    return names.contains(" " + name + " ");
+}
+
+## A template that was read. A node is a number; `a`, `b`, `c` are its parts, `kidsOf` its list of parts.
+pub class Template {
+    pub var root: int = 0;
+    var kinds: list[int] = [];
+    var texts: list[string] = [];
+    var floats: list[float] = [];
+    var parts: list[int] = [];
+    var kids: list[int] = [];
+
+    pub func kind(n: int): int {
+        return this.kinds[n];
+    }
+
+    pub func text(n: int): string {
+        return this.texts[n];
+    }
+
+    pub func real(n: int): float {
+        return this.floats[n];
+    }
+
+    pub func a(n: int): int {
+        return this.parts[5 * n];
+    }
+
+    pub func b(n: int): int {
+        return this.parts[5 * n + 1];
+    }
+
+    pub func c(n: int): int {
+        return this.parts[5 * n + 2];
+    }
+
+    pub func count(n: int): int {
+        return this.parts[5 * n + 4];
+    }
+
+    pub func kid(n: int, i: int): int {
+        return this.kids[this.parts[5 * n + 3] + i];
+    }
+
+    modifier func add(kind: int, text: string, a: int, b: int, c: int, kids: list[int]): int {
+        this.kinds.push(kind);
+        this.texts.push(text);
+        this.floats.push(0.0);
+        this.parts.push(a);
+        this.parts.push(b);
+        this.parts.push(c);
+        this.parts.push(this.kids.len());
+        this.parts.push(kids.len());
+        for (k in kids) {
+            this.kids.push(k);
+        }
+        return this.kinds.len() - 1;
+    }
+
+    modifier func setReal(n: int, v: float): void {
+        this.floats[n] = v;
+    }
+
+    modifier func setRoot(n: int): void {
+        this.root = n;
+    }
+}
+
+pub func parseTemplate(source: string): Template {
+    let p = Parser();
+    safe {
+        p.lex(source);
+        p.parse();
+    }
+    return p.tree;
+}
+
+func isSpace(c: string): bool {
+    return c == " " or c == "\n" or c == "\t" or c == "\r";
+}
+
+func isDigit(c: string): bool {
+    return c >= "0" and c <= "9" and c.byteLength() == 1;
+}
+
+func isWord(c: string): bool {
+    return isDigit(c) or c == "_" or c >= "a" and c <= "z" or c >= "A" and c <= "Z";
+}
+
+class Parser {
+    pub var tree: Template = Template();
+    var kinds: list[int] = [];
+    var texts: list[string] = [];
+    var lines: list[int] = [];
+    var at: int = 0;
+    var depth: int = 0;
+    var loops: int = 0;
+    var chars: list[string] = [];
+    var line: int = 1;
+
+    # --- the lexer ---
+
+    modifier func token(kind: int, text: string): void {
+        this.kinds.push(kind);
+        this.texts.push(text);
+        this.lines.push(this.line);
+    }
+
+    func charAt(i: int): string {
+        return if (i < this.chars.len()) { this.chars[i] } else { "" };
+    }
+
+    func piece(first: int, end: int): string {
+        var out: list[string] = [];
+        var i = first;
+        while (i < end) {
+            out.push(this.chars[i]);
+            i = i + 1;
+        }
+        return out.join("");
+    }
+
+    modifier func lex(source: string): void {
+        var text = source.replace("\r\n", "\n");
+        if (text.endsWith("\n")) {
+            text = text.slice(0, text.len() - 1);
+        }
+        this.chars = text.chars();
+        let n = this.chars.len();
+        var start = 0;
+        var i = 0;
+        var fresh = true;
+        while (i <= n) {
+            let c = this.charAt(i);
+            let d = this.charAt(i + 1);
+            if (i < n and not (c == "{" and (d == "{" or d == "%" or d == "#"))) {
+                i = i + 1;
+                continue;
+            }
+            # data ends here
+            var end = i;
+            let sign = this.charAt(i + 2);
+            if (i < n and sign == "-") {
+                while (end > start and isSpace(this.chars[end - 1])) {
+                    end = end - 1;
+                }
+            } else if (i < n and d != "{" and sign != "+") {
+                var k = end;
+                while (k > start and this.chars[k - 1] != "\n" and isSpace(this.chars[k - 1])) {
+                    k = k - 1;
+                }
+                if (k == start and fresh or k > start and this.chars[k - 1] == "\n") {
+                    end = k;
+                }
+            }
+            if (end > start) {
+                this.token(T_DATA, this.piece(start, end));
+            }
+            if (i == n) {
+                break;
+            }
+            this.countLines(start, i);
+            var after = i + 2;
+            if (sign == "-" or sign == "+" and d != "{") {
+                after = after + 1;
+            }
+            let begin = i;
+            if (d == "#") {
+                while (after < n and not (this.charAt(after) == "#" and this.charAt(after + 1) == "}")) {
+                    after = after + 1;
+                }
+                if (after >= n) {
+                    this.fail("a comment is not closed");
+                }
+                let mark = this.charAt(after - 1);
+                i = this.skipAfter(after + 2, mark, true);
+            } else {
+                this.token(if (d == "{") { T_VAR } else { T_BLOCK }, "");
+                i = this.lexInside(after, d == "{");
+            }
+            this.countLines(begin, i);
+            fresh = this.charAt(i - 1) == "\n";
+            start = i;
+        }
+        this.token(T_END, "");
+        this.chars = [];
+    }
+
+    modifier func countLines(first: int, end: int): void {
+        var i = first;
+        while (i < end) {
+            if (this.chars[i] == "\n") {
+                this.line = this.line + 1;
+            }
+            i = i + 1;
+        }
+    }
+
+    ## What a tag that ends before `i` takes of the text after it; `mark` is the "-" or "+" in its end.
+    func skipAfter(i: int, mark: string, block: bool): int {
+        var at = i;
+        if (mark == "-") {
+            while (at < this.chars.len() and isSpace(this.chars[at])) {
+                at = at + 1;
+            }
+        } else if (block and mark != "+" and this.charAt(at) == "\n") {
+            at = at + 1;
+        }
+        return at;
+    }
+
+    modifier func lexInside(first: int, output: bool): int {
+        let close = if (output) { "}" } else { "%" };
+        let endKind = if (output) { T_VAR_END } else { T_BLOCK_END };
+        var brackets = 0;
+        var i = first;
+        while (i < this.chars.len()) {
+            let c = this.charAt(i);
+            let d = this.charAt(i + 1);
+            if (isSpace(c)) {
+                i = i + 1;
+            } else if (brackets == 0 and (c == "-" or c == "+" and not output) and d == close and this.charAt(i + 2) == "}") {
+                this.token(endKind, "");
+                return this.skipAfter(i + 3, c, not output);
+            } else if (brackets == 0 and c == close and d == "}") {
+                this.token(endKind, "");
+                return this.skipAfter(i + 2, "", not output);
+            } else if (c == "'" or c == "\"") {
+                i = this.lexString(i);
+            } else if (isDigit(c)) {
+                var k = i;
+                while (isDigit(this.charAt(k)) or this.charAt(k) == "_") {
+                    k = k + 1;
+                }
+                var real = false;
+                if (this.charAt(k) == "." and isDigit(this.charAt(k + 1))) {
+                    real = true;
+                    k = k + 1;
+                    while (isDigit(this.charAt(k))) {
+                        k = k + 1;
+                    }
+                }
+                var e = k;
+                if (this.charAt(k).toLowerCase() == "e") {
+                    e = if (this.charAt(k + 1) == "-" or this.charAt(k + 1) == "+") { k + 2 } else { k + 1 };
+                }
+                if (e > k and isDigit(this.charAt(e))) {
+                    real = true;
+                    k = e;
+                    while (isDigit(this.charAt(k))) {
+                        k = k + 1;
+                    }
+                }
+                this.token(if (real) { T_FLOAT } else { T_INT }, this.piece(i, k).replace("_", ""));
+                i = k;
+            } else if (isWord(c)) {
+                var k = i;
+                while (k < this.chars.len() and isWord(this.chars[k])) {
+                    k = k + 1;
+                }
+                this.token(T_NAME, this.piece(i, k));
+                i = k;
+            } else {
+                let two = c + d;
+                if (" == != <= >= // ** ".contains(" " + two + " ")) {
+                    this.token(T_OP, two);
+                    i = i + 2;
+                } else if ("()[]{}<>=+-*/%~|.,:".contains(c)) {
+                    if ("([{".contains(c)) {
+                        brackets = brackets + 1;
+                    } else if (")]}".contains(c)) {
+                        brackets = brackets - 1;
+                    }
+                    this.token(T_OP, c);
+                    i = i + 1;
+                } else {
+                    this.fail("unexpected character " + c);
+                }
+            }
+        }
+        this.fail("a tag is not closed");
+        return i;
+    }
+
+    modifier func lexString(first: int): int {
+        let quote = this.chars[first];
+        var out: list[string] = [];
+        var i = first + 1;
+        while (i < this.chars.len()) {
+            let c = this.chars[i];
+            i = i + 1;
+            if (c == quote) {
+                this.token(T_STRING, out.join(""));
+                return i;
+            }
+            if (c != "\\") {
+                out.push(c);
+                continue;
+            }
+            let e = this.charAt(i);
+            i = i + 1;
+            if (e == "n") {
+                out.push("\n");
+            } else if (e == "t") {
+                out.push("\t");
+            } else if (e == "r") {
+                out.push("\r");
+            } else if (e == "\\" or e == "'" or e == "\"") {
+                out.push(e);
+            } else if (e == "\n") {
+                continue;
+            } else if (e == "x" or e == "u") {
+                let digits = if (e == "x") { 2 } else { 4 };
+                var v = 0;
+                var k = 0;
+                while (k < digits) {
+                    let place = if (this.charAt(i) == "") { -1 } else { "0123456789abcdef".indexOf(this.charAt(i).toLowerCase()) };
+                    if (place < 0) {
+                        this.fail("malformed escape in a string");
+                    }
+                    v = v * 16 + place;
+                    i = i + 1;
+                    k = k + 1;
+                }
+                if (v >= 55296 and v < 57344) {
+                    this.fail("surrogate escapes are not ported");
+                }
+                out.push(textOfScalar(v));
+            } else if ("abfvUN01234567".contains(e)) {
+                this.fail("the escape \\" + e + " is not ported");
+            } else {
+                out.push("\\");
+                out.push(e);
+            }
+        }
+        this.fail("a string is not closed");
+        return i;
+    }
+
+    # --- the parser ---
+
+    func fail(message: string): void {
+        let line = if (this.at < this.lines.len() and this.chars.len() == 0) { this.lines[this.at] } else { this.line };
+        throw JinjaError(i"chat template, line {$ line $}: {$ message $}");
+    }
+
+    func isOp(text: string): bool {
+        return this.kinds[this.at] == T_OP and this.texts[this.at] == text;
+    }
+
+    func isName(text: string): bool {
+        return this.kinds[this.at] == T_NAME and this.texts[this.at] == text;
+    }
+
+    modifier func takeOp(text: string): bool {
+        if (this.isOp(text)) {
+            this.at = this.at + 1;
+            return true;
+        }
+        return false;
+    }
+
+    modifier func takeName(text: string): bool {
+        if (this.isName(text)) {
+            this.at = this.at + 1;
+            return true;
+        }
+        return false;
+    }
+
+    modifier func needOp(text: string): void {
+        if (not this.takeOp(text)) {
+            this.fail("expected " + text);
+        }
+    }
+
+    modifier func needName(): string {
+        if (this.kinds[this.at] != T_NAME) {
+            this.fail("expected a name");
+        }
+        this.at = this.at + 1;
+        return this.texts[this.at - 1];
+    }
+
+    modifier func need(kind: int, what: string): void {
+        if (this.kinds[this.at] != kind) {
+            this.fail("expected " + what);
+        }
+        this.at = this.at + 1;
+    }
+
+    modifier func node(kind: int, text: string, a: int, b: int, c: int, kids: list[int]): int {
+        var n = 0;
+        safe {
+            n = this.tree.add(kind, text, a, b, c, kids);
+        }
+        return n;
+    }
+
+    modifier func enter(): void {
+        this.depth = this.depth + 1;
+        if (this.depth > MAX_DEPTH) {
+            this.fail("the template nests too deeply");
+        }
+    }
+
+    modifier func parse(): void {
+        let root = this.body("");
+        safe {
+            this.tree.setRoot(root);
+        }
+    }
+
+    ## Statements up to a block tag whose name is in `ends` (" endif else "); that tag's name is the next token.
+    modifier func body(ends: string): int {
+        this.enter();
+        var out: list[int] = [];
+        while (true) {
+            let kind = this.kinds[this.at];
+            if (kind == T_END) {
+                if (ends != "") {
+                    this.fail("the template ends before" + ends);
+                }
+                break;
+            }
+            this.at = this.at + 1;
+            if (kind == T_DATA) {
+                out.push(this.node(N_DATA, this.texts[this.at - 1], -1, -1, -1, []));
+            } else if (kind == T_VAR) {
+                let e = this.tupleOr();
+                this.need(T_VAR_END, "}}");
+                out.push(this.node(N_OUTPUT, "", e, -1, -1, []));
+            } else {
+                if (this.kinds[this.at] == T_NAME and isKnown(ends, this.texts[this.at])) {
+                    break;
+                }
+                out.push(this.statement());
+            }
+        }
+        this.depth = this.depth - 1;
+        return this.node(N_BODY, "", -1, -1, -1, out);
+    }
+
+    modifier func endTag(): void {
+        this.need(T_BLOCK_END, "%}");
+    }
+
+    modifier func statement(): int {
+        let name = this.needName();
+        if (name == "if") {
+            return this.condition();
+        }
+        if (name == "for") {
+            return this.loop();
+        }
+        if (name == "set") {
+            let target = this.targets(true);
+            if (this.takeOp("=")) {
+                let value = this.tupleOr();
+                this.endTag();
+                return this.node(N_SET, "", target, value, -1, []);
+            }
+            this.endTag();
+            let inner = this.body(" endset ");
+            this.at = this.at + 1;
+            this.endTag();
+            return this.node(N_CAPTURE, "", target, inner, -1, []);
+        }
+        if (name == "macro") {
+            return this.definition();
+        }
+        if (name == "generation") {
+            # marks what the assistant wrote, for training; the text is the same
+            this.endTag();
+            let inner = this.body(" endgeneration ");
+            this.at = this.at + 1;
+            this.endTag();
+            return inner;
+        }
+        if (name == "break" or name == "continue") {
+            if (this.loops == 0) {
+                this.fail(name + " outside a loop");
+            }
+            this.endTag();
+            return this.node(if (name == "break") { N_BREAK } else { N_CONTINUE }, "", -1, -1, -1, []);
+        }
+        this.fail("the tag '" + name + "' is unknown or not ported");
+        return -1;
+    }
+
+    ## After `if` or `elif`.
+    modifier func condition(): int {
+        let test = this.tupleOr();
+        this.endTag();
+        let yes = this.body(" elif else endif ");
+        var no = -1;
+        if (this.takeName("elif")) {
+            this.enter();
+            no = this.condition();
+            this.depth = this.depth - 1;
+            return this.node(N_IF, "", test, yes, no, []);
+        }
+        if (this.takeName("else")) {
+            this.endTag();
+            no = this.body(" endif ");
+        }
+        this.at = this.at + 1;
+        this.endTag();
+        return this.node(N_IF, "", test, yes, no, []);
+    }
+
+    modifier func loop(): int {
+        let target = this.targets(false);
+        if (not this.takeName("in")) {
+            this.fail("expected in");
+        }
+        let items = this.tupleOf(false);
+        let test = if (this.takeName("if")) { this.expression() } else { -1 };
+        if (this.isName("recursive")) {
+            this.fail("recursive loops are not ported");
+        }
+        this.endTag();
+        this.loops = this.loops + 1;
+        let inner = this.body(" else endfor ");
+        this.loops = this.loops - 1;
+        var otherwise = -1;
+        if (this.takeName("else")) {
+            this.endTag();
+            otherwise = this.body(" endfor ");
+        }
+        this.at = this.at + 1;
+        this.endTag();
+        return this.node(N_FOR, "", target, items, inner, [test, otherwise]);
+    }
+
+    modifier func definition(): int {
+        let name = this.needName();
+        this.needOp("(");
+        var params: list[int] = [];
+        while (not this.takeOp(")")) {
+            if (params.len() > 0) {
+                this.needOp(",");
+            }
+            let param = this.needName();
+            let value = if (this.takeOp("=")) { this.expression() } else { -1 };
+            params.push(this.node(N_KEYWORD, param, value, -1, -1, []));
+        }
+        this.endTag();
+        let outer = this.loops;
+        this.loops = 0;
+        let inner = this.body(" endmacro ");
+        this.loops = outer;
+        this.at = this.at + 1;
+        this.takeName(name);
+        this.endTag();
+        return this.node(N_FUNCTION, name, inner, -1, -1, params);
+    }
+
+    ## What `for` and `set` assign to: a name, several, or with `attribute` also namespace.name.
+    modifier func targets(attribute: bool): int {
+        let inside = this.takeOp("(");
+        var out: list[int] = [];
+        var several = false;
+        while (true) {
+            let name = this.needName();
+            var n = this.node(N_NAME, name, -1, -1, -1, []);
+            if (attribute and this.takeOp(".")) {
+                n = this.node(N_ATTR, this.needName(), n, -1, -1, []);
+            }
+            out.push(n);
+            if (not this.takeOp(",")) {
+                break;
+            }
+            several = true;
+            if (this.kinds[this.at] != T_NAME or this.isName("in")) {
+                break;
+            }
+        }
+        if (inside) {
+            this.needOp(")");
+        }
+        return if (several) { this.node(N_LIST, "", -1, -1, -1, out) } else { out[0] };
+    }
+
+    modifier func tupleOr(): int {
+        return this.tupleOf(true);
+    }
+
+    ## An expression, or several with commas, which make a tuple. `choice`: `a if b else c` may follow.
+    modifier func tupleOf(choice: bool): int {
+        let first = if (choice) { this.expression() } else { this.either() };
+        if (not this.isOp(",")) {
+            return first;
+        }
+        var out: list[int] = [first];
+        while (this.takeOp(",")) {
+            let kind = this.kinds[this.at];
+            if (kind == T_VAR_END or kind == T_BLOCK_END or this.isOp(")")) {
+                break;
+            }
+            out.push(if (choice) { this.expression() } else { this.either() });
+        }
+        return this.node(N_LIST, "(", -1, -1, -1, out);
+    }
+
+    modifier func expression(): int {
+        this.enter();
+        var e = this.either();
+        while (this.takeName("if")) {
+            let test = this.either();
+            let otherwise = if (this.takeName("else")) { this.expression() } else { -1 };
+            e = this.node(N_CHOICE, "", test, e, otherwise, []);
+        }
+        this.depth = this.depth - 1;
+        return e;
+    }
+
+    modifier func either(): int {
+        var e = this.both();
+        while (this.takeName("or")) {
+            let right = this.both();
+            e = this.node(N_OR, "", e, right, -1, []);
+        }
+        return e;
+    }
+
+    modifier func both(): int {
+        var e = this.negation();
+        while (this.takeName("and")) {
+            let right = this.negation();
+            e = this.node(N_AND, "", e, right, -1, []);
+        }
+        return e;
+    }
+
+    modifier func negation(): int {
+        if (this.takeName("not")) {
+            this.enter();
+            let e = this.negation();
+            this.depth = this.depth - 1;
+            return this.node(N_NOT, "", e, -1, -1, []);
+        }
+        return this.comparison();
+    }
+
+    modifier func comparison(): int {
+        let first = this.sum();
+        # kids: the operator as a string node, then its right side
+        var out: list[int] = [];
+        while (true) {
+            var op = "";
+            if (this.kinds[this.at] == T_OP and isKnown(" == != < <= > >= ", this.texts[this.at])) {
+                op = this.texts[this.at];
+                this.at = this.at + 1;
+            } else if (this.takeName("in")) {
+                op = "in";
+            } else if (this.isName("not") and this.kinds[this.at + 1] == T_NAME and this.texts[this.at + 1] == "in") {
+                op = "not in";
+                this.at = this.at + 2;
+            } else {
+                break;
+            }
+            out.push(this.node(N_STRING, op, -1, -1, -1, []));
+            out.push(this.sum());
+        }
+        return if (out.len() == 0) { first } else { this.node(N_COMPARE, "", first, -1, -1, out) };
+    }
+
+    modifier func sum(): int {
+        var e = this.joined();
+        while (this.isOp("+") or this.isOp("-")) {
+            let op = this.texts[this.at];
+            this.at = this.at + 1;
+            let right = this.joined();
+            e = this.node(N_BINARY, op, e, right, -1, []);
+        }
+        return e;
+    }
+
+    modifier func joined(): int {
+        var e = this.product();
+        while (this.takeOp("~")) {
+            let right = this.product();
+            e = this.node(N_BINARY, "~", e, right, -1, []);
+        }
+        return e;
+    }
+
+    modifier func product(): int {
+        var e = this.power();
+        while (this.isOp("*") or this.isOp("/") or this.isOp("//") or this.isOp("%")) {
+            let op = this.texts[this.at];
+            this.at = this.at + 1;
+            let right = this.power();
+            e = this.node(N_BINARY, op, e, right, -1, []);
+        }
+        return e;
+    }
+
+    modifier func power(): int {
+        let e = this.unary(true);
+        if (this.isOp("**")) {
+            this.fail("the operator ** is not ported");
+        }
+        return e;
+    }
+
+    modifier func unary(filters: bool): int {
+        this.enter();
+        var e = -1;
+        if (this.isOp("-") or this.isOp("+")) {
+            let op = this.texts[this.at];
+            this.at = this.at + 1;
+            let inner = this.unary(false);
+            e = this.node(N_UNARY, op, inner, -1, -1, []);
+        } else {
+            e = this.primary();
+        }
+        e = this.postfix(e);
+        if (filters) {
+            e = this.filtered(e);
+        }
+        this.depth = this.depth - 1;
+        return e;
+    }
+
+    modifier func primary(): int {
+        let kind = this.kinds[this.at];
+        let text = this.texts[this.at];
+        this.at = this.at + 1;
+        if (kind == T_STRING) {
+            var whole = text;
+            while (this.kinds[this.at] == T_STRING) {
+                whole = whole + this.texts[this.at];
+                this.at = this.at + 1;
+            }
+            return this.node(N_STRING, whole, -1, -1, -1, []);
+        }
+        if (kind == T_INT) {
+            if (text.len() > 18) {
+                this.fail("the number is too large");
+            }
+            return this.node(N_INT, "", text.toInt(), -1, -1, []);
+        }
+        if (kind == T_FLOAT) {
+            let n = this.node(N_FLOAT, "", -1, -1, -1, []);
+            safe {
+                this.tree.setReal(n, float.parse(text));
+            }
+            return n;
+        }
+        if (kind == T_NAME) {
+            if (text == "true" or text == "True" or text == "false" or text == "False") {
+                return this.node(N_BOOL, "", if (text == "true" or text == "True") { 1 } else { 0 }, -1, -1, []);
+            }
+            if (text == "none" or text == "None") {
+                return this.node(N_NONE, "", -1, -1, -1, []);
+            }
+            return this.node(N_NAME, text, -1, -1, -1, []);
+        }
+        if (kind == T_OP and text == "(") {
+            if (this.takeOp(")")) {
+                return this.node(N_LIST, "(", -1, -1, -1, []);
+            }
+            let e = this.tupleOr();
+            this.needOp(")");
+            return e;
+        }
+        if (kind == T_OP and text == "[") {
+            var out: list[int] = [];
+            while (not this.takeOp("]")) {
+                if (out.len() > 0) {
+                    this.needOp(",");
+                    if (this.takeOp("]")) {
+                        break;
+                    }
+                }
+                out.push(this.expression());
+            }
+            return this.node(N_LIST, "[", -1, -1, -1, out);
+        }
+        if (kind == T_OP and text == "{") {
+            var out: list[int] = [];
+            while (not this.takeOp("}")) {
+                if (out.len() > 0) {
+                    this.needOp(",");
+                    if (this.takeOp("}")) {
+                        break;
+                    }
+                }
+                out.push(this.expression());
+                this.needOp(":");
+                out.push(this.expression());
+            }
+            return this.node(N_DICT, "", -1, -1, -1, out);
+        }
+        this.at = this.at - 1;
+        this.fail("expected an expression" + (if (text == "") { "" } else { ", not " + text }));
+        return -1;
+    }
+
+    modifier func postfix(e: int): int {
+        var out = e;
+        while (true) {
+            if (this.takeOp(".")) {
+                if (this.kinds[this.at] == T_INT) {
+                    let i = this.node(N_INT, "", this.texts[this.at].toInt(), -1, -1, []);
+                    this.at = this.at + 1;
+                    out = this.node(N_ITEM, "", out, i, -1, []);
+                } else {
+                    out = this.node(N_ATTR, this.needName(), out, -1, -1, []);
+                }
+            } else if (this.takeOp("[")) {
+                out = this.subscript(out);
+            } else if (this.isOp("(")) {
+                let given: list[int] = this.arguments();
+                out = this.node(N_CALL, "", out, -1, -1, given);
+            } else {
+                return out;
+            }
+        }
+        return out;
+    }
+
+    modifier func subscript(e: int): int {
+        var bounds: list[int] = [-1, -1, -1];
+        var place = 0;
+        while (not this.takeOp("]")) {
+            if (this.takeOp(":")) {
+                place = place + 1;
+                if (place > 2) {
+                    this.fail("malformed slice");
+                }
+            } else {
+                if (bounds[place] >= 0) {
+                    this.fail("expected ]");
+                }
+                bounds[place] = this.expression();
+            }
+        }
+        if (place == 0) {
+            if (bounds[0] < 0) {
+                this.fail("expected an expression");
+            }
+            return this.node(N_ITEM, "", e, bounds[0], -1, []);
+        }
+        return this.node(N_SLICE, "", e, -1, -1, bounds);
+    }
+
+    modifier func arguments(): list[int] {
+        var out: list[int] = [];
+        this.needOp("(");
+        while (not this.takeOp(")")) {
+            if (out.len() > 0) {
+                this.needOp(",");
+                if (this.takeOp(")")) {
+                    break;
+                }
+            }
+            if (this.isOp("*") or this.isOp("**")) {
+                this.fail("* and ** arguments are not ported");
+            }
+            if (this.kinds[this.at] == T_NAME and this.kinds[this.at + 1] == T_OP and this.texts[this.at + 1] == "=") {
+                let name = this.needName();
+                this.needOp("=");
+                let value = this.expression();
+                out.push(this.node(N_KEYWORD, name, value, -1, -1, []));
+            } else {
+                out.push(this.expression());
+            }
+        }
+        return out;
+    }
+
+    modifier func filtered(e: int): int {
+        var out = e;
+        while (true) {
+            if (this.takeOp("|")) {
+                let name = this.needName();
+                if (not isKnown(FILTERS, name)) {
+                    this.fail("the filter '" + name + "' is unknown or not ported");
+                }
+                var given: list[int] = [];
+                if (this.isOp("(")) {
+                    given = this.arguments();
+                }
+                if (name == "map" or name == "select" or name == "reject" or name == "selectattr" or name == "rejectattr") {
+                    this.checkNamed(name, given);
+                }
+                out = this.node(N_FILTER, name, out, -1, -1, given);
+            } else if (this.takeName("is")) {
+                let negated = this.takeName("not");
+                let name = this.needName();
+                if (not isKnown(TESTS, name)) {
+                    this.fail("the test '" + name + "' is unknown or not ported");
+                }
+                var given: list[int] = [];
+                let kind = this.kinds[this.at];
+                if (this.isOp("(")) {
+                    given = this.arguments();
+                } else if (kind == T_STRING or kind == T_INT or kind == T_FLOAT or this.isOp("[") or this.isOp("{")
+                        or kind == T_NAME and not isKnown(" else or and is if in not ", this.texts[this.at])) {
+                    let value = this.primary();
+                    given.push(this.postfix(value));
+                }
+                out = this.node(N_TEST, name, out, -1, -1, given);
+                if (negated) {
+                    out = this.node(N_NOT, "", out, -1, -1, []);
+                }
+            } else if (this.isOp("(")) {
+                let given: list[int] = this.arguments();
+                out = this.node(N_CALL, "", out, -1, -1, given);
+            } else {
+                return out;
+            }
+        }
+        return out;
+    }
+
+    ## The filter or test that `map` and `select` take by name.
+    func checkNamed(filter: string, given: list[int]): void {
+        let place = if (filter == "selectattr" or filter == "rejectattr") { 1 } else { 0 };
+        if (given.len() <= place) {
+            return;
+        }
+        let n = given[place];
+        if (this.tree.kind(n) != N_STRING) {
+            if (this.tree.kind(n) == N_KEYWORD) {
+                return;
+            }
+            this.fail(filter + " needs a name as text");
+        }
+        if (not isKnown(if (filter == "map") { FILTERS } else { TESTS }, this.tree.text(n))) {
+            this.fail("'" + this.tree.text(n) + "' is unknown or not ported");
+        }
+    }
+}
+
+func textOfScalar(v: int): string {
+    var b: list[int] = [];
+    if (v < 128) {
+        b.push(v);
+    } else if (v < 2048) {
+        b.push(192 | (v >> 6));
+        b.push(128 | (v & 63));
+    } else {
+        b.push(224 | (v >> 12));
+        b.push(128 | ((v >> 6) & 63));
+        b.push(128 | (v & 63));
+    }
+    let raw = bytesFromInts(b);
+    let text: string = raw.decode();
+    return text;
+}

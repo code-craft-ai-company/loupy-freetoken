@@ -10,10 +10,9 @@ from engine.engine import (Engine, RequestError);
 from engine.sample import (SamplingParams);
 from server.http import (HttpError, HttpRequest, beginEvents, sendBytes, sendJson);
 from server.reasoning import (ReasoningSplit);
-from server.requests import (SamplingDefaults, readMessages, readSampling, readStops, refuseUnported, samplingDefaults,
-    wantsThinking);
+from server.requests import (SamplingDefaults, readSampling, readStops, refuseUnported, samplingDefaults);
 from tokenizer.bpe import (Tokenizer);
-from tokenizer.chat import (ChatError, TEMPLATE_THINKING, renderChat, templateOf);
+from tokenizer.chat import (ChatError, ChatTemplate);
 from tokenizer.text_stream import (TextStream);
 from utils.json import (JsonDoc, JsonError, JSON_ARRAY, JSON_STRING);
 from utils.writer import (Writer);
@@ -29,16 +28,16 @@ pub class ApiServer {
     let tokenizer: Tokenizer;
     let name: string;
     let directory: string;
-    let templateId: int;
+    let chatTemplate: ChatTemplate;
     let defaults: SamplingDefaults;
     var served: int = 0;
 
-    new(engine: Engine, tokenizer: Tokenizer, directory: string, name: string) {
+    new(engine: Engine, tokenizer: Tokenizer, chat: ChatTemplate, directory: string, name: string) {
         this.engine = engine;
         this.tokenizer = tokenizer;
         this.directory = directory;
         this.name = name;
-        this.templateId = templateOf(directory);
+        this.chatTemplate = chat;
         this.defaults = samplingDefaults(directory);
     }
 
@@ -154,12 +153,12 @@ pub class ApiServer {
     }
 
     modifier func chat(fd: int, doc: JsonDoc): void {
-        let prompt = renderChat(this.templateId, readMessages(doc, 0), wantsThinking(doc, 0));
+        let prompt = this.chatTemplate.render(doc, 0);
         this.run(fd, doc, prompt, true);
     }
 
     modifier func run(fd: int, doc: JsonDoc, prompt: string, chat: bool): void {
-        let answer = Answer(fd, doc, this.served, chat, chat and this.templateId == TEMPLATE_THINKING);
+        let answer = Answer(fd, doc, this.served, chat, chat and prompt.trimEnd().endsWith("<think>"));
         let params: SamplingParams = readSampling(doc, 0, this.defaults);
         let stops: list[string] = readStops(doc, 0);
         let ids: list[int] = this.tokenizer.encode(prompt);

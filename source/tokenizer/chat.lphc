@@ -1,155 +1,361 @@
 @mode(host.native)
 
-# Chat messages to prompt text.
-# Upstream runs the checkpoint's Jinja template (python/freetoken/tokenizer/renderers/jinja.py). Here the three
-# templates that the Qwen3 checkpoints ship are written out, and a template is recognised by its text: another one is
-# an error, not a guess. Tool definitions, tool calls and tool results are not ported.
+# Chat requests to prompt text, with the chat template of the checkpoint.
+# Upstream: python/freetoken/tokenizer/renderers/{base,jinja}.py, _render_message in server/generation.py and
+# effort_toggle_kwargs in server/model_meta.py; the variables of a template are those of transformers'
+# apply_chat_template.
 
 import platform.sys as sys;
-from utils.json import (JsonDoc, jsonFile);
+from jinja.parser import (JinjaError, Template, parseTemplate);
+from jinja.renderer import (Renderer);
+from utils.json import (JsonDoc, JsonError, jsonFile, JSON_ARRAY, JSON_NULL, JSON_OBJECT, JSON_STRING);
 
 pub class ChatError : Exception {}
 
-pub class Message {
-    ## "system", "user" or "assistant"
-    pub var role: string = "";
-    pub var content: string = "";
-    ## Of an assistant message that came with `reasoning_content`.
-    pub var reasoning: string = "";
-    pub var hasReasoning: bool = false;
-}
+const ROLES: string = " system developer user assistant tool ";
 
-pub const TEMPLATE_UNKNOWN: int = 0;
-## Qwen3 of April 2025 (0.6B to 235B-A22B): thinks unless enable_thinking is false.
-pub const TEMPLATE_HYBRID: int = 1;
-## Qwen3-*-Thinking-2507: always thinks, and the prompt opens the block.
-pub const TEMPLATE_THINKING: int = 2;
-## Qwen3-*-Instruct-2507: never thinks.
-pub const TEMPLATE_INSTRUCT: int = 3;
+pub class ChatTemplate {
+    var tree: Template = Template();
+    ## Why there is no template; "" when there is one.
+    var missing: string = "";
+    var namesDeveloper: bool = false;
+    var specials: list[string] = [];
+    var specialTexts: list[string] = [];
 
-## Which of the known templates a model directory has.
-pub func templateOf(directory: string): int {
-    var file = directory + "/chat_template.jinja";
-    if (sys.fileExists(file)) {
-        let mapped = sys.fileMap(file);
-        return templateKind(mapped.0, mapped.1);
-    }
-    file = directory + "/tokenizer_config.json";
-    if (not sys.fileExists(file)) {
-        return TEMPLATE_UNKNOWN;
-    }
-    let doc = jsonFile(file);
-    let t = doc.member(0, "chat_template");
-    if (t < 0) {
-        return TEMPLATE_UNKNOWN;
-    }
-    doc.textOf(t);
-    return templateKind(doc.bytesAt(t), doc.bytesLength(t));
-}
-
-func templateKind(a: int, n: int): int {
-    let h = fingerprint(a, n);
-    if (h == HASH_HYBRID) {
-        return TEMPLATE_HYBRID;
-    }
-    if (h == HASH_THINKING) {
-        return TEMPLATE_THINKING;
-    }
-    if (h == HASH_INSTRUCT) {
-        return TEMPLATE_INSTRUCT;
-    }
-    return TEMPLATE_UNKNOWN;
-}
-
-# the low 63 bits of the FNV-1a hash of each template
-const HASH_HYBRID: int = 1556632836362626377;
-const HASH_THINKING: int = 5552166098146484609;
-const HASH_INSTRUCT: int = 3986247033798543531;
-
-func fingerprint(a: int, n: int): int {
-    var h: wrapping uint64 = 0xCBF29CE484222325;
-    var i = 0;
-    while (i < n) {
-        h = (h ^ (sys.getU8(a + i) as wrapping uint64)) * 0x100000001B3;
-        i = i + 1;
-    }
-    return (h & 0x7FFFFFFFFFFFFFFF) as int;
-}
-
-const OPEN: string = "<|im_start|>";
-const CLOSE: string = "<|im_end|>\n";
-
-## The prompt that asks for the next assistant message.
-pub func renderChat(kind: int, messages: list[Message], thinking: bool): string {
-    if (kind == TEMPLATE_UNKNOWN) {
-        throw ChatError("the chat template of this checkpoint is not ported; use /v1/completions");
-    }
-    if (messages.len() == 0) {
-        throw ChatError("messages must not be empty");
-    }
-    # reasoning is kept in the turns after the last question
-    var query = messages.len() - 1;
-    var i = messages.len() - 1;
-    while (i >= 0) {
-        let m: Message = messages[i];
-        if (m.role == "user" and not (m.content.startsWith("<tool_response>") and m.content.endsWith("</tool_response>"))) {
-            query = i;
-            break;
+    ## A checkpoint without a template, or with one that cannot be read, still completes plain text.
+    pub modifier func load(directory: string): void {
+        var source = "";
+        let config = directory + "/tokenizer_config.json";
+        if (sys.fileExists(config)) {
+            let doc = jsonFile(config);
+            for (name in specialNames()) {
+                let v = doc.member(0, name);
+                let text = if (doc.kindOf(v) == JSON_OBJECT) { doc.textMember(v, "content", "") } else { doc.textMember(0, name, "") };
+                if (text != "") {
+                    this.specials.push(name);
+                    this.specialTexts.push(text);
+                }
+            }
+            source = templateIn(doc);
         }
-        i = i - 1;
+        let file = directory + "/chat_template.jinja";
+        if (sys.fileExists(file)) {
+            let mapped = sys.fileMap(file);
+            source = sys.stringLoad(mapped.0, mapped.1);
+        }
+        if (source == "") {
+            this.missing = "the checkpoint has no chat template";
+            return;
+        }
+        this.namesDeveloper = source.contains("developer");
+        try {
+            this.tree = parseTemplate(source);
+        } catch (JinjaError as e) {
+            this.missing = e.message;
+        }
+    }
+
+    ## "" or why chat does not work.
+    pub func problem(): string {
+        return this.missing;
+    }
+
+    ## The prompt of one user message.
+    pub func renderOne(text: string, thinking: bool): string {
+        let r = this.begin();
+        var prompt = "";
+        safe {
+            let message = r.dictOf([r.string("role"), r.string("user"), r.string("content"), r.string(text)]);
+            r.define("messages", r.listOf([message]));
+            r.define("tools", r.none());
+            if (not thinking) {
+                r.define("enable_thinking", r.boolean(false));
+            }
+            prompt = finish(edits: r);
+        }
+        return prompt;
+    }
+
+    ## The prompt of a request body: node `n` of `doc`.
+    pub func render(doc: JsonDoc, n: int): string {
+        let all = doc.member(n, "messages");
+        if (doc.kindOf(all) != JSON_ARRAY or doc.sizeOf(all) == 0) {
+            throw ChatError("messages must be a list with at least one message");
+        }
+        let r = this.begin();
+        var prompt = "";
+        safe {
+            var messages: list[int] = [];
+            var m = doc.firstOf(all);
+            while (m >= 0) {
+                messages.push(this.message(edits: r, doc, m));
+                m = doc.nextOf(m);
+            }
+            r.define("messages", r.listOf(messages));
+            let tools = doc.member(n, "tools");
+            r.define("tools", if (doc.sizeOf(tools) > 0) { r.ofJson(doc, tools) } else { r.none() });
+            defineSwitches(edits: r, doc, n);
+            prompt = finish(edits: r);
+        }
+        return prompt;
+    }
+
+    func begin(): Renderer {
+        if (this.missing != "") {
+            throw ChatError("this checkpoint cannot chat, use /v1/completions: " + this.missing);
+        }
+        let r = Renderer(this.tree);
+        safe {
+            r.define("documents", r.none());
+            r.define("add_generation_prompt", r.boolean(true));
+            var i = 0;
+            while (i < this.specials.len()) {
+                r.define(this.specials[i], r.string(this.specialTexts[i]));
+                i = i + 1;
+            }
+        }
+        return r;
+    }
+
+    func message(edits r: Renderer, doc: JsonDoc, m: int): int {
+        if (doc.kindOf(m) != JSON_OBJECT) {
+            throw ChatError("a message must be an object");
+        }
+        let role = doc.textMember(m, "role", "");
+        if (not ROLES.contains(" " + role + " ")) {
+            throw ChatError("messages with the role '" + role + "' are not supported");
+        }
+        var items: list[int] = [];
+        var reasoning = "";
+        for (name in ["thinking", "reasoning", "reasoning_content"]) {
+            if (doc.kindOf(doc.member(m, name)) == JSON_STRING and doc.textMember(m, name, "") != "") {
+                reasoning = doc.textMember(m, name, "");
+            }
+        }
+        let given = doc.member(m, "tool_calls");
+        if (doc.kindOf(given) != JSON_NULL) {
+            checkCalls(doc, given);
+        }
+        let calls = doc.sizeOf(given) > 0;
+        safe {
+            var key = doc.firstOf(m);
+            while (key >= 0) {
+                let v = doc.nextOf(key);
+                let name = doc.textOf(key);
+                key = doc.nextOf(v);
+                if (doc.kindOf(v) == JSON_NULL) {
+                    continue;
+                }
+                items.push(r.string(name));
+                if (name == "content") {
+                    items.push(r.string(readContent(doc, v)));
+                } else if (name == "role") {
+                    items.push(r.string(if (role == "developer" and not this.namesDeveloper) { "system" } else { role }));
+                } else if (name == "tool_calls" and calls) {
+                    items.push(toolCalls(edits: r, doc, v));
+                } else {
+                    items.push(r.ofJson(doc, v));
+                }
+            }
+            if (reasoning != "") {
+                items.push(r.string("reasoning_content"));
+                items.push(r.string(reasoning));
+                if (not calls or not hasText(doc, doc.member(m, "content"))) {
+                    items.push(r.string("thinking"));
+                    items.push(r.string(reasoning));
+                }
+                if (role == "assistant" and not doc.hasValue(m, "content")) {
+                    items.push(r.string("content"));
+                    items.push(r.string(""));
+                }
+            }
+        }
+        var made = 0;
+        safe {
+            made = r.dictOf(items);
+        }
+        return made;
+    }
+}
+
+func finish(edits r: Renderer): string {
+    var prompt = "";
+    try {
+        safe {
+            prompt = r.render();
+        }
+    } catch (JinjaError as e) {
+        throw ChatError("chat template: " + e.message);
+    }
+    return prompt;
+}
+
+## Refuse tool calls that are not a list of objects, each with a function that is an object.
+func checkCalls(doc: JsonDoc, all: int): void {
+    var good = doc.kindOf(all) == JSON_ARRAY;
+    if (good) {
+        var call = doc.firstOf(all);
+        while (call >= 0) {
+            good = good and doc.kindOf(call) == JSON_OBJECT and doc.kindOf(doc.member(call, "function")) == JSON_OBJECT;
+            call = if (good) { doc.nextOf(call) } else { -1 };
+        }
+    }
+    if (not good) {
+        throw ChatError("tool_calls must be a list of objects with a function");
+    }
+}
+
+## Tool calls with their arguments, which come as JSON text, as values.
+func toolCalls(edits r: Renderer, doc: JsonDoc, all: int): int {
+    var out: list[int] = [];
+    safe {
+        var call = doc.firstOf(all);
+        while (call >= 0) {
+            var items: list[int] = [];
+            var key = doc.firstOf(call);
+            while (key >= 0) {
+                let v = doc.nextOf(key);
+                let name = doc.textOf(key);
+                items.push(r.string(name));
+                if (name == "function" and doc.kindOf(v) == JSON_OBJECT) {
+                    items.push(toolFunction(edits: r, doc, v));
+                } else {
+                    items.push(r.ofJson(doc, v));
+                }
+                key = doc.nextOf(v);
+            }
+            out.push(r.dictOf(items));
+            call = doc.nextOf(call);
+        }
+    }
+    var made = 0;
+    safe {
+        made = r.listOf(out);
+    }
+    return made;
+}
+
+func toolFunction(edits r: Renderer, doc: JsonDoc, f: int): int {
+    var items: list[int] = [];
+    var made = 0;
+    safe {
+        var key = doc.firstOf(f);
+        while (key >= 0) {
+            let v = doc.nextOf(key);
+            let name = doc.textOf(key);
+            items.push(r.string(name));
+            if (name == "arguments" and doc.kindOf(v) == JSON_STRING) {
+                items.push(parsedOrText(edits: r, doc, v));
+            } else {
+                items.push(r.ofJson(doc, v));
+            }
+            key = doc.nextOf(v);
+        }
+        made = r.dictOf(items);
+    }
+    return made;
+}
+
+func parsedOrText(edits r: Renderer, doc: JsonDoc, v: int): int {
+    let inner = JsonDoc(doc.bytesAt(v), doc.bytesLength(v));
+    var made = -1;
+    safe {
+        try {
+            inner.parse();
+            made = r.ofJson(inner, 0);
+        } catch (JsonError as e) {
+            made = r.string(doc.textOf(v));
+        } finally {
+            inner.release();
+        }
+    }
+    return made;
+}
+
+## The keyword arguments of the template, and the two protocol switches that become some.
+func defineSwitches(edits r: Renderer, doc: JsonDoc, n: int): void {
+    let given = doc.member(n, "chat_template_kwargs");
+    if (doc.kindOf(given) != JSON_NULL and doc.kindOf(given) != JSON_OBJECT) {
+        throw ChatError("chat_template_kwargs must be an object");
+    }
+    var explicit = false;
+    for (name in switchNames()) {
+        explicit = explicit or doc.member(given, name) >= 0;
+    }
+    let kind = doc.textMember(doc.member(n, "thinking"), "type", "");
+    if (kind != "" and kind != "enabled" and kind != "disabled") {
+        throw ChatError("thinking.type must be 'enabled' or 'disabled'; got '" + kind + "'");
+    }
+    let effort = doc.textMember(n, "reasoning_effort", "").trim().toLowerCase();
+    safe {
+        if (not explicit and (kind != "" or effort != "")) {
+            let off = effort == "none" or effort == "off";
+            let on = if (kind != "") { kind == "enabled" } else { not off };
+            r.define("enable_thinking", r.boolean(on));
+            r.define("thinking", r.boolean(on));
+            if (on and not off and effort != "") {
+                r.define("reasoning_effort", r.string(effort));
+                r.define("reasoning_strength", r.string(effort));
+            }
+        }
+        var key = doc.firstOf(given);
+        while (key >= 0) {
+            let v = doc.nextOf(key);
+            let name = doc.textOf(key);
+            if (" messages tools documents add_generation_prompt continue_final_message chat_template tokenize ".contains(" " + name + " ")) {
+                throw ChatError("chat_template_kwargs." + name + " is not supported");
+            }
+            r.define(name, r.ofJson(doc, v));
+            key = doc.nextOf(v);
+        }
+    }
+}
+
+## A string, or a list of text parts, which are joined.
+func readContent(doc: JsonDoc, v: int): string {
+    if (doc.kindOf(v) == JSON_STRING) {
+        return doc.textOf(v);
+    }
+    if (doc.kindOf(v) != JSON_ARRAY) {
+        throw ChatError("the content of a message must be a string or a list of parts");
     }
     var parts: list[string] = [];
-    i = 0;
-    while (i < messages.len()) {
-        let m: Message = messages[i];
-        parts.push(OPEN);
-        parts.push(m.role);
-        parts.push("\n");
-        if (m.role != "assistant" or kind == TEMPLATE_INSTRUCT) {
-            parts.push(m.content);
-        } else {
-            var reasoning = m.reasoning;
-            var content = m.content;
-            if (not m.hasReasoning and content.contains("</think>")) {
-                let around: list[string] = content.split("</think>");
-                let inner: list[string] = dropNewlinesAfter(around[0]).split("<think>");
-                reasoning = dropNewlinesBefore(inner[inner.len() - 1]);
-                content = dropNewlinesBefore(around[around.len() - 1]);
-            }
-            if (i > query and (i == messages.len() - 1 or reasoning != "")) {
-                parts.push("<think>\n");
-                parts.push(dropNewlinesAfter(dropNewlinesBefore(reasoning)));
-                parts.push("\n</think>\n\n");
-                parts.push(dropNewlinesBefore(content));
-            } else {
-                parts.push(content);
-            }
+    var part = doc.firstOf(v);
+    while (part >= 0) {
+        let kind = if (doc.kindOf(part) == JSON_OBJECT) { doc.textMember(part, "type", "") } else { "" };
+        if (kind != "text") {
+            throw ChatError("content parts of the type '" + kind + "' are not supported");
         }
-        parts.push(CLOSE);
-        i = i + 1;
-    }
-    parts.push("<|im_start|>assistant\n");
-    if (kind == TEMPLATE_THINKING) {
-        parts.push("<think>\n");
-    } else if (kind == TEMPLATE_HYBRID and not thinking) {
-        parts.push("<think>\n\n</think>\n\n");
+        parts.push(doc.textMember(part, "text", ""));
+        part = doc.nextOf(part);
     }
     return parts.join("");
 }
 
-func dropNewlinesBefore(s: string): string {
-    let n = s.byteLength();
-    var i = 0;
-    while (i < n and s.byteAt(i) as int == 10) {
-        i = i + 1;
-    }
-    return s.slice(i);
+func hasText(doc: JsonDoc, v: int): bool {
+    return doc.kindOf(v) != JSON_NULL and readContent(doc, v) != "";
 }
 
-func dropNewlinesAfter(s: string): string {
-    var out = s;
-    while (out.endsWith("\n")) {
-        out = out.slice(0, out.len() - 1);
+## `chat_template` is a string, or a list of named ones, of which "default" counts.
+func templateIn(doc: JsonDoc): string {
+    let v = doc.member(0, "chat_template");
+    if (doc.kindOf(v) != JSON_ARRAY) {
+        return doc.textMember(0, "chat_template", "");
     }
-    return out;
+    var one = doc.firstOf(v);
+    while (one >= 0) {
+        if (doc.textMember(one, "name", "") == "default") {
+            return doc.textMember(one, "template", "");
+        }
+        one = doc.nextOf(one);
+    }
+    return "";
+}
+
+func specialNames(): list[string] {
+    return ["bos_token", "eos_token", "unk_token", "sep_token", "pad_token", "cls_token", "mask_token"];
+}
+
+func switchNames(): list[string] {
+    return ["enable_thinking", "thinking", "thinking_mode"];
 }

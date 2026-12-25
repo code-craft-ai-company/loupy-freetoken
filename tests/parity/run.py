@@ -54,8 +54,18 @@ def corpus() -> list[str]:
     for i in range(3000):
         pool = pools[i % 3]
         texts.append("".join(rng.choice(pool) for _ in range(rng.randint(1, 60))))
-    # NUL separates the documents; NFC is not ported
-    return [unicodedata.normalize("NFC", t.replace("\0", "")) for t in texts]
+    # text that NFC changes: marks in any order, Hangul in pieces, and what decomposes
+    marks = [chr(c) for c in range(0x30000) if unicodedata.combining(chr(c))]
+    hangul = [chr(c) for c in [*range(0x1100, 0x1113), *range(0x1161, 0x1176), *range(0x11A7, 0x11C3), 0xAC00, 0xAC01]]
+    split = [chr(c) for c in range(0x30000) if unicodedata.normalize("NFD", chr(c)) != chr(c)]
+    starters = list("aeiouncAEIOU \n") + ["\u0915", "\u09c7", "\u0f71", "\u1025"]
+    for i in range(4000):
+        pool = rng.choice([marks, hangul, split, starters + marks[:80], starters + rng.sample(split, 20)])
+        text = "".join(rng.choice(rng.choice([pool, pool, starters])) for _ in range(rng.randint(1, 25)))
+        texts.append(rng.choice([text, unicodedata.normalize("NFD", text)]))
+    texts += ["a" + "\u0301\u0316" * 3000, "e\u0301<|im_end|>\u0301e"]
+    # NUL separates the documents
+    return [t.replace("\0", "") for t in texts]
 
 
 def check_tokenizer(model: Path, tmp: Path) -> None:

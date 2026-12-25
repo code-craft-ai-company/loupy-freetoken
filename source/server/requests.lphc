@@ -6,7 +6,6 @@
 import platform.sys as sys;
 from engine.engine import (RequestError);
 from engine.sample import (SamplingParams);
-from tokenizer.chat import (Message);
 from utils.json import (JsonDoc, jsonFile, JSON_ARRAY, JSON_FALSE, JSON_NULL, JSON_OBJECT, JSON_STRING);
 
 ## As upstream's DEFAULT_MAX_OUTPUT_TOKENS; the context ends most answers before.
@@ -113,78 +112,4 @@ pub func readStops(doc: JsonDoc, r: int): list[string] {
         }
     }
     return kept;
-}
-
-pub func readMessages(doc: JsonDoc, r: int): list[Message] {
-    let all = doc.member(r, "messages");
-    if (doc.kindOf(all) != JSON_ARRAY or doc.sizeOf(all) == 0) {
-        throw RequestError("messages must be a list with at least one message");
-    }
-    var out: list[Message] = [];
-    var v = doc.firstOf(all);
-    while (v >= 0) {
-        let role = doc.textMember(v, "role", "");
-        let message = Message();
-        if (role != "system" and role != "developer" and role != "user" and role != "assistant") {
-            throw RequestError(i"messages with the role '{$ role $}' are not supported");
-        }
-        if (doc.sizeOf(doc.member(v, "tool_calls")) > 0) {
-            throw RequestError("tool_calls is not supported (tool calling is not ported)");
-        }
-        let content = readContent(doc, doc.member(v, "content"));
-        var reasoning = "";
-        for (name in ["thinking", "reasoning", "reasoning_content"]) {
-            let given = doc.textMember(v, name, "");
-            if (given != "") {
-                reasoning = given;
-            }
-        }
-        safe {
-            message.role = if (role == "developer") { "system" } else { role };
-            message.content = content;
-            message.reasoning = reasoning;
-            message.hasReasoning = reasoning != "";
-        }
-        out.push(message);
-        v = doc.nextOf(v);
-    }
-    return out;
-}
-
-## A string, or a list of text parts, which are joined.
-func readContent(doc: JsonDoc, v: int): string {
-    if (doc.kindOf(v) == JSON_NULL) {
-        return "";
-    }
-    if (doc.kindOf(v) != JSON_ARRAY) {
-        return doc.textOf(v);
-    }
-    var parts: list[string] = [];
-    var part = doc.firstOf(v);
-    while (part >= 0) {
-        let kind = doc.textMember(part, "type", "");
-        if (kind != "text") {
-            throw RequestError(i"content parts of the type '{$ kind $}' are not supported");
-        }
-        parts.push(doc.textMember(part, "text", ""));
-        part = doc.nextOf(part);
-    }
-    return parts.join("");
-}
-
-## Whether a request leaves thinking on, by any of the three switches upstream takes.
-pub func wantsThinking(doc: JsonDoc, r: int): bool {
-    let switches = doc.member(r, "chat_template_kwargs");
-    if (doc.hasValue(switches, "enable_thinking")) {
-        return doc.boolMember(switches, "enable_thinking", true);
-    }
-    let kind = doc.textMember(doc.member(r, "thinking"), "type", "");
-    if (kind != "") {
-        if (kind != "enabled" and kind != "disabled") {
-            throw RequestError(i"thinking.type must be 'enabled' or 'disabled'; got '{$ kind $}'");
-        }
-        return kind == "enabled";
-    }
-    let effort = doc.textMember(r, "reasoning_effort", "").toLowerCase();
-    return effort != "none" and effort != "off";
 }

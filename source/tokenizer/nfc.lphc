@@ -1,0 +1,287 @@
+@mode(host.native)
+
+# Unicode normalisation form C, the `NFC` normalizer of Hugging Face's `tokenizers` (UAX #15).
+
+import platform.sys as sys;
+from tokenizer.unicode_data import (CANONICAL_DECOMPOSITIONS, COMBINING_CLASSES, COMPOSITION_EXCLUSIONS);
+from utils.json import (utf8Store);
+
+const SCALARS: int = 1114112;
+# Hangul syllables are composed by arithmetic
+const S_BASE: int = 44032;
+const L_BASE: int = 4352;
+const V_BASE: int = 4449;
+const T_BASE: int = 4519;
+const S_COUNT: int = 11172;
+## No scalar decomposes to more than this many.
+const LONGEST: int = 4;
+
+pub class Normalizer {
+    # per scalar: its combining class; and whether text with it may not be in NFC, a byte each
+    var classes: int = 0;
+    var suspects: int = 0;
+    # per scalar: two scalars it decomposes to, 21 bits each; 0 for none
+    var splits: int = 0;
+    # (first, second) -> scalar: open addressing, 16 bytes a slot
+    var pairs: int = 0;
+
+    pub modifier func load(): void {
+        this.classes = sys.pagesAlloc(SCALARS);
+        this.suspects = sys.pagesAlloc(SCALARS);
+        this.splits = sys.pagesAlloc(8 * SCALARS);
+        this.pairs = sys.pagesAlloc(16 * PAIR_SLOTS);
+        let excluded = sys.pagesAlloc(SCALARS);
+        let row = sys.pagesAlloc(64);
+        var r = Rows(COMPOSITION_EXCLUSIONS);
+        safe {
+            while (r.next(row)) {
+                sys.putU8(excluded + sys.getI64(row), 1);
+            }
+            r = Rows(COMBINING_CLASSES);
+            while (r.next(row)) {
+                # first, last, class
+                var c = sys.getI64(row);
+                while (c <= sys.getI64(row + 8)) {
+                    sys.putU8(this.classes + c, sys.getI64(row + 16));
+                    sys.putU8(this.suspects + c, 1);
+                    c = c + 1;
+                }
+            }
+            r = Rows(CANONICAL_DECOMPOSITIONS);
+            while (r.next(row)) {
+                # scalar, first, second (0 when it stands for one other scalar)
+                let c = sys.getI64(row);
+                let a = sys.getI64(row + 8);
+                let b = sys.getI64(row + 16);
+                sys.putI64(this.splits + 8 * c, (a << 21) | b);
+                if (b == 0 or sys.getU8(excluded + c) != 0) {
+                    sys.putU8(this.suspects + c, 1);
+                } else {
+                    this.addPair(a, b, c);
+                    sys.putU8(this.suspects + b, 1);
+                }
+            }
+        }
+        var c = V_BASE;
+        while (c < T_BASE + 28) {
+            sys.putU8(this.suspects + c, 1);
+            c = c + 1;
+        }
+        sys.pagesFree(row, 64);
+        sys.pagesFree(excluded, SCALARS);
+    }
+
+    func addPair(a: int, b: int, c: int): void {
+        let key = (a << 21) | b;
+        var slot = pairHash(key);
+        while (sys.getI64(this.pairs + 16 * slot) != 0) {
+            slot = (slot + 1) % PAIR_SLOTS;
+        }
+        sys.putI64(this.pairs + 16 * slot, key);
+        sys.putI64(this.pairs + 16 * slot + 8, c);
+    }
+
+    ## The scalar that two compose to, or 0.
+    func compose(a: int, b: int): int {
+        if (a >= L_BASE and a < L_BASE + 19 and b >= V_BASE and b < V_BASE + 21) {
+            return S_BASE + ((a - L_BASE) * 21 + (b - V_BASE)) * 28;
+        }
+        if (a >= S_BASE and a < S_BASE + S_COUNT and (a - S_BASE) % 28 == 0 and b > T_BASE and b < T_BASE + 28) {
+            return a + (b - T_BASE);
+        }
+        let key = (a << 21) | b;
+        var slot = pairHash(key);
+        while (true) {
+            let found = sys.getI64(this.pairs + 16 * slot);
+            if (found == key) {
+                return sys.getI64(this.pairs + 16 * slot + 8);
+            }
+            if (found == 0) {
+                return 0;
+            }
+            slot = (slot + 1) % PAIR_SLOTS;
+        }
+        return 0;
+    }
+
+    ## Whether `count` scalars are surely in NFC already, as nearly all text is.
+    pub func isNormal(scalars: int, count: int): bool {
+        var i = 0;
+        while (i < count) {
+            let c = sys.getI64(scalars + 8 * i);
+            if (c >= 768 and sys.getU8(this.suspects + c) != 0) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+
+    ## Normalise `count` scalars to UTF-8 at `target`, which has room for 4 * LONGEST bytes a scalar; how many bytes.
+    pub func normalize(scalars: int, count: int, target: int): int {
+        let work = sys.pagesAlloc(8 * LONGEST * count + 8);
+        var n = 0;
+        var i = 0;
+        while (i < count) {
+            n = this.decompose(sys.getI64(scalars + 8 * i), work, n);
+            i = i + 1;
+        }
+        this.reorder(work, n);
+        n = this.recompose(work, n);
+        var at = target;
+        i = 0;
+        while (i < n) {
+            at = at + utf8Store(at, sys.getI64(work + 8 * i));
+            i = i + 1;
+        }
+        sys.pagesFree(work, 8 * LONGEST * count + 8);
+        return at - target;
+    }
+
+    func decompose(c: int, work: int, n: int): int {
+        if (c >= S_BASE and c < S_BASE + S_COUNT) {
+            let s = c - S_BASE;
+            sys.putI64(work + 8 * n, L_BASE + s / 588);
+            sys.putI64(work + 8 * n + 8, V_BASE + s % 588 / 28);
+            if (s % 28 == 0) {
+                return n + 2;
+            }
+            sys.putI64(work + 8 * n + 16, T_BASE + s % 28);
+            return n + 3;
+        }
+        let parts = sys.getI64(this.splits + 8 * c);
+        if (parts == 0) {
+            sys.putI64(work + 8 * n, c);
+            return n + 1;
+        }
+        let after = this.decompose(parts >> 21, work, n);
+        if ((parts & 2097151) == 0) {
+            return after;
+        }
+        return this.decompose(parts & 2097151, work, after);
+    }
+
+    func classOf(c: int): int {
+        return sys.getU8(this.classes + c);
+    }
+
+    ## Sort each run of combining marks by class, equal ones in their order. A merge by counting keeps a long run, which
+    ## a request can hold, from taking quadratic time.
+    func reorder(work: int, n: int): void {
+        var i = 0;
+        while (i < n) {
+            if (this.classOf(sys.getI64(work + 8 * i)) == 0) {
+                i = i + 1;
+                continue;
+            }
+            var end = i;
+            var sorted = true;
+            while (end < n and this.classOf(sys.getI64(work + 8 * end)) != 0) {
+                sorted = sorted and (end == i or this.classOf(sys.getI64(work + 8 * end - 8)) <= this.classOf(sys.getI64(work + 8 * end)));
+                end = end + 1;
+            }
+            if (not sorted) {
+                this.sortMarks(work + 8 * i, end - i);
+            }
+            i = end;
+        }
+    }
+
+    func sortMarks(a: int, n: int): void {
+        let places = sys.pagesAlloc(8 * 257);
+        let copy = sys.pagesAlloc(8 * n);
+        sys.bytesCopy(copy, a, 8 * n);
+        var i = 0;
+        while (i < n) {
+            let p = places + 8 * (this.classOf(sys.getI64(copy + 8 * i)) + 1);
+            sys.putI64(p, sys.getI64(p) + 1);
+            i = i + 1;
+        }
+        i = 1;
+        while (i <= 256) {
+            sys.putI64(places + 8 * i, sys.getI64(places + 8 * i) + sys.getI64(places + 8 * i - 8));
+            i = i + 1;
+        }
+        i = 0;
+        while (i < n) {
+            let c = sys.getI64(copy + 8 * i);
+            let p = places + 8 * this.classOf(c);
+            sys.putI64(a + 8 * sys.getI64(p), c);
+            sys.putI64(p, sys.getI64(p) + 1);
+            i = i + 1;
+        }
+        sys.pagesFree(copy, 8 * n);
+        sys.pagesFree(places, 8 * 257);
+    }
+
+    ## Join scalars with the starter before them, in place; how many are left.
+    func recompose(work: int, n: int): int {
+        var starter = -1;
+        var last = -1;
+        var out = 0;
+        var i = 0;
+        while (i < n) {
+            let c = sys.getI64(work + 8 * i);
+            let kind = this.classOf(c);
+            i = i + 1;
+            # blocked when something between has the same class or a higher one
+            if (starter >= 0 and (last < kind or last == -1)) {
+                let joined = this.compose(sys.getI64(work + 8 * starter), c);
+                if (joined != 0) {
+                    sys.putI64(work + 8 * starter, joined);
+                    continue;
+                }
+            }
+            if (kind == 0) {
+                starter = out;
+                last = -1;
+            } else {
+                last = kind;
+            }
+            sys.putI64(work + 8 * out, c);
+            out = out + 1;
+        }
+        return out;
+    }
+}
+
+const PAIR_SLOTS: int = 4096;
+
+func pairHash(key: int): int {
+    return (key ^ (key >> 17)) * 31 % PAIR_SLOTS;
+}
+
+## Reads rows of hexadecimal numbers: "a b c,d e f".
+class Rows {
+    let text: string;
+    var at: int = 0;
+
+    new(text: string) {
+        this.text = text;
+    }
+
+    ## Put the numbers of the next row at `row`; false after the last.
+    modifier func next(row: int): bool {
+        let n = this.text.byteLength();
+        if (this.at >= n) {
+            return false;
+        }
+        var v = 0;
+        var i = 0;
+        while (true) {
+            let c = if (this.at < n) { this.text.byteAt(this.at) as int } else { 44 };
+            this.at = this.at + 1;
+            if (c == 44 or c == 32) {
+                sys.putI64(row + 8 * i, v);
+                i = i + 1;
+                v = 0;
+                if (c == 44) {
+                    return true;
+                }
+            } else {
+                v = v * 16 + (if (c >= 97) { c - 87 } else { c - 48 });
+            }
+        }
+        return false;
+    }
+}
