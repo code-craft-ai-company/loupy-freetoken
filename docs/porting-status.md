@@ -25,8 +25,9 @@ Upstream is FreeToken 0.2.5, commit 7406070.
 | GGUF | `--model` names a `.gguf` file, of a split model the first | as the type has them |
 
 The published files that were run: Qwen3-0.6B-FP8 by Qwen, Qwen3-0.6B in Q4_1, Q4_K_M, Q5_K_M, Q6_K and Q8_0 by
-Unsloth, and Qwen3-30B-A3B in Q4_K_M by Qwen and in NVFP4 by NVIDIA. The small ones give the tokens that PyTorch gives
-with the same weights in float32; the two of 30B were only run, since that reference does not fit in the memory here.
+Unsloth, Qwen3-30B-A3B in Q4_K_M by Qwen and in NVFP4 by NVIDIA, and
+Qwen3-Coder-30B-A3B-Instruct in Q4_K_M by Unsloth. The small ones give the tokens that PyTorch gives
+with the same weights in float32; the three of 30B were only run, since that reference does not fit in the memory here.
 Red Hat's layout of NVFP4 and the other types were tested with small checkpoints made for it.
 
 The weights are used at their exact values; activations stay in float32. Upstream's GPU kernels round the activations
@@ -38,8 +39,9 @@ the chat template, the stop tokens and the recommended sampling are read from it
 ### Tool calls
 
 The chat template decides the format: one that mentions `<function=` asks for the XML of Qwen3-Coder, any other for
-Qwen3's JSON. `tests/parity/tools.py` compares the calls with those of upstream's parser for whole answers. Qwen3-Coder
-itself was not run; its format was tried with its template on Qwen3-0.6B.
+Qwen3's JSON. `tests/parity/tools.py` compares the calls with those of upstream's parser for whole answers.
+Qwen3-Coder-30B-A3B-Instruct in Q4_K_M by Unsloth was run with tools: single and parallel calls, code, numbers, lists and
+objects as arguments, and a loop of six turns in which it read, corrected and tested a small Python project.
 
 - `tool_choice` may be `none`, `auto`, or a function, which is then the only one that the model is told about.
   `required` is accepted and works as `auto`, as upstream: nothing forces the model to make a call.
