@@ -1,0 +1,328 @@
+@mode(host.native)
+
+# JSON that is written again while it arrives, one byte at a time.
+# Upstream: the partial_json_parser package and _find_common_prefix in python/freetoken/server/function_call_parser.py,
+# which parse everything again for each token and send what the two last results share.
+#
+# What was written is always the beginning of a valid document: a key waits for its value, a number or word for its end,
+# an escape for its last digit. So `close` can complete it at any time. The spacing is that of Python's json.dumps.
+
+import platform.sys as sys;
+from utils.writer import (Writer);
+
+## The document goes on, is complete, or is not JSON.
+pub const FLOW_OPEN: int = 0;
+pub const FLOW_DONE: int = 1;
+pub const FLOW_BROKEN: int = 2;
+
+const VALUE: int = 0;
+const AFTER: int = 1;
+const KEY: int = 2;
+const COLON: int = 3;
+const STRING: int = 4;
+const WORD: int = 5;
+
+const MAX_DEPTH: int = 200;
+
+pub class JsonFlow {
+    ## Also take what Python's repr writes: 'text', True, False, None, and a comma before a closing bracket.
+    let python: bool;
+    var state: int = VALUE;
+    ## The closing bracket of everything that is open.
+    var closers: list[int] = [];
+    ## Whether the innermost list or object has an entry already.
+    var some: list[bool] = [];
+    # inside a string: its quote, whether it is a key, and an escape that is not complete
+    var mark: int = 34;
+    var isKey: bool = false;
+    var escape: list[int] = [];
+    ## The key that waits for its value, and the number or word that waits for its end.
+    let key: Writer;
+    let held: Writer;
+    var keyWaits: bool = false;
+
+    new(python: bool) {
+        this.python = python;
+        this.key = Writer();
+        this.held = Writer();
+    }
+
+    pub func release(): void {
+        this.key.release();
+        this.held.release();
+    }
+
+    ## Take one byte; what became certain goes to `out`. After a broken document only `close` may be called.
+    pub modifier func feed(c: int, out: Writer): int {
+        if (this.state == STRING) {
+            return this.inString(c, out);
+        }
+        if (this.state == WORD) {
+            if (isWordByte(c)) {
+                this.held.byte(c);
+                return if (this.held.size() > 400) { FLOW_BROKEN } else { FLOW_OPEN };
+            }
+            if (not this.endWord(out)) {
+                return FLOW_BROKEN;
+            }
+        }
+        if (c == 32 or c == 10 or c == 13 or c == 9) {
+            return FLOW_OPEN;
+        }
+        if (this.state == AFTER) {
+            if (c == 44 and this.closers.len() > 0) {
+                this.state = if (this.inObject()) { KEY } else { VALUE };
+                return FLOW_OPEN;
+            }
+            return this.closing(c, out);
+        }
+        if (this.state == COLON) {
+            this.state = VALUE;
+            return if (c == 58) { FLOW_OPEN } else { FLOW_BROKEN };
+        }
+        let quote = c == 34 or this.python and c == 39;
+        if (this.state == KEY) {
+            if (quote) {
+                this.begin(c, true);
+                return FLOW_OPEN;
+            }
+            return this.closingEarly(c, out);
+        }
+        if (quote) {
+            this.separate(out);
+            out.byte(34);
+            this.begin(c, false);
+            return FLOW_OPEN;
+        }
+        if (c == 123 or c == 91) {
+            if (this.closers.len() >= MAX_DEPTH) {
+                return FLOW_BROKEN;
+            }
+            this.separate(out);
+            out.byte(c);
+            this.closers.push(c + 2);
+            this.some.push(false);
+            this.state = if (c == 123) { KEY } else { VALUE };
+            return FLOW_OPEN;
+        }
+        if (c == 93 and not this.keyWaits) {
+            return this.closingEarly(c, out);
+        }
+        if (not isWordByte(c)) {
+            return FLOW_BROKEN;
+        }
+        this.held.clear();
+        this.held.byte(c);
+        this.state = WORD;
+        return FLOW_OPEN;
+    }
+
+    ## The end of a number or word that nothing followed; true when the document is complete.
+    pub modifier func finish(out: Writer): bool {
+        if (this.state == WORD and not this.endWord(out)) {
+            return false;
+        }
+        return this.state == AFTER and this.closers.len() == 0;
+    }
+
+    ## Write what completes the document. A value that has not begun is left out with its key.
+    pub modifier func close(out: Writer): void {
+        if (this.state == STRING and not this.isKey) {
+            out.byte(34);
+        }
+        var i = this.closers.len() - 1;
+        while (i >= 0) {
+            out.byte(this.closers[i]);
+            i = i - 1;
+        }
+        this.closers = [];
+        this.state = AFTER;
+    }
+
+    func inObject(): bool {
+        return this.closers.len() > 0 and this.closers[this.closers.len() - 1] == 125;
+    }
+
+    modifier func begin(quote: int, isKey: bool): void {
+        this.mark = quote;
+        this.isKey = isKey;
+        this.escape = [];
+        this.state = STRING;
+        if (isKey) {
+            this.key.clear();
+        }
+    }
+
+    ## Everything between the last entry and this one.
+    modifier func separate(out: Writer): void {
+        let depth = this.some.len();
+        if (depth > 0) {
+            if (this.some[depth - 1]) {
+                out.text(", ");
+            }
+            this.some[depth - 1] = true;
+        }
+        if (this.keyWaits) {
+            out.byte(34);
+            out.bytes(this.key.bytesAt(), this.key.size());
+            out.text("\": ");
+            this.keyWaits = false;
+        }
+    }
+
+    modifier func closing(c: int, out: Writer): int {
+        let depth = this.closers.len();
+        if (depth == 0 or this.closers[depth - 1] != c) {
+            return FLOW_BROKEN;
+        }
+        out.byte(c);
+        this.closers.pop();
+        this.some.pop();
+        this.state = AFTER;
+        return if (depth == 1) { FLOW_DONE } else { FLOW_OPEN };
+    }
+
+    ## A closing bracket where a key or value could stand: only in an empty list or object.
+    modifier func closingEarly(c: int, out: Writer): int {
+        let depth = this.some.len();
+        if (depth == 0 or this.some[depth - 1] and not this.python) {
+            return FLOW_BROKEN;
+        }
+        return this.closing(c, out);
+    }
+
+    ## Write the held number or word; false when it is neither.
+    modifier func endWord(out: Writer): bool {
+        let a = this.held.bytesAt();
+        let n = this.held.size();
+        var word = "";
+        if (not isNumber(a, n)) {
+            word = if (n <= 5) { sys.stringLoad(a, n) } else { "" };
+            if (this.python) {
+                word = match (word) {
+                    "True" => "true",
+                    "False" => "false",
+                    "None" => "null",
+                    _ => ""
+                };
+            }
+            if (word != "true" and word != "false" and word != "null") {
+                return false;
+            }
+        }
+        this.separate(out);
+        if (word == "") {
+            out.bytes(a, n);
+        } else {
+            out.text(word);
+        }
+        this.state = AFTER;
+        return true;
+    }
+
+    modifier func inString(c: int, out: Writer): int {
+        let target = if (this.isKey) { this.key } else { out };
+        let begun = this.escape.len();
+        if (begun > 0) {
+            this.escape.push(c);
+            if (begun == 1) {
+                if (c == 117 or c == 120 and this.python) {
+                    return FLOW_OPEN;
+                }
+                this.escape = [];
+                # a quote, a backslash, a slash, or one of b f n r t
+                if (c == 34 or c == 92 or c == 47 or c == 98 or c == 102 or c == 110 or c == 114 or c == 116) {
+                    target.byte(92);
+                    target.byte(c);
+                } else if (c == 39 and this.python) {
+                    target.byte(39);
+                } else {
+                    # not an escape: the backslash was meant as one
+                    target.text("\\\\");
+                    target.escapeByte(c);
+                }
+                return FLOW_OPEN;
+            }
+            if (not isHex(c)) {
+                return FLOW_BROKEN;
+            }
+            if (begun == 3 and this.escape[1] == 120) {
+                # \xXX
+                target.text("\\u00");
+                target.byte(this.escape[2]);
+                target.byte(c);
+                this.escape = [];
+            } else if (begun == 5) {
+                target.byte(92);
+                for (b in this.escape) {
+                    if (b != 92) {
+                        target.byte(b);
+                    }
+                }
+                this.escape = [];
+            }
+            return FLOW_OPEN;
+        }
+        if (c == 92) {
+            this.escape.push(92);
+            return FLOW_OPEN;
+        }
+        if (c != this.mark) {
+            target.escapeByte(c);
+            return FLOW_OPEN;
+        }
+        if (this.isKey) {
+            this.keyWaits = true;
+            this.state = COLON;
+            return FLOW_OPEN;
+        }
+        out.byte(34);
+        this.state = AFTER;
+        return if (this.closers.len() == 0) { FLOW_DONE } else { FLOW_OPEN };
+    }
+}
+
+func isWordByte(c: int): bool {
+    return c >= 48 and c <= 57 or c >= 97 and c <= 122 or c >= 65 and c <= 90 or c == 43 or c == 45 or c == 46;
+}
+
+func isHex(c: int): bool {
+    return c >= 48 and c <= 57 or c >= 97 and c <= 102 or c >= 65 and c <= 70;
+}
+
+## Whether the `n` bytes at `a` are a number of JSON.
+pub func isNumber(a: int, n: int): bool {
+    var at = if (n > 0 and sys.getU8(a) == 45) { 1 } else { 0 };
+    let whole = digits(a, at, n);
+    if (whole == 0 or whole > 1 and sys.getU8(a + at) == 48) {
+        return false;
+    }
+    at = at + whole;
+    if (at < n and sys.getU8(a + at) == 46) {
+        let part = digits(a, at + 1, n);
+        if (part == 0) {
+            return false;
+        }
+        at = at + 1 + part;
+    }
+    if (at < n and (sys.getU8(a + at) | 32) == 101) {
+        at = at + 1;
+        if (at < n and (sys.getU8(a + at) == 43 or sys.getU8(a + at) == 45)) {
+            at = at + 1;
+        }
+        let part = digits(a, at, n);
+        if (part == 0) {
+            return false;
+        }
+        at = at + part;
+    }
+    return at == n;
+}
+
+func digits(a: int, start: int, n: int): int {
+    var i = start;
+    while (i < n and sys.getU8(a + i) >= 48 and sys.getU8(a + i) <= 57) {
+        i = i + 1;
+    }
+    return i - start;
+}

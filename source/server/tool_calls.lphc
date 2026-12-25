@@ -1,0 +1,811 @@
+@mode(host.native)
+
+# Finds the tool calls in an answer while it arrives.
+# Upstream: python/freetoken/server/function_call_parser.py (Qwen25Detector, Qwen3CoderDetector with
+# InvokeParamStreamMixin) and the assembly of calls in server/generation.py.
+#
+# Two formats, both between <tool_call> and </tool_call>:
+#   Qwen3        {"name": "f", "arguments": {"a": 1}}
+#   Qwen3-Coder  <function=f><parameter=a>1</parameter></function>
+#
+# Upstream parses a streamed answer and a whole one with different code. Here there is one parser, so both get the same
+# calls. The arguments that it sends always concatenate to valid JSON, also when the answer is cut off inside a call.
+# What stands in a <tool_call> block and is no call is given back as text.
+
+import platform.sys as sys;
+from server.json_flow import (JsonFlow, isNumber, FLOW_BROKEN, FLOW_DONE, FLOW_OPEN);
+from utils.json import (JsonDoc, JsonError, JSON_ARRAY, JSON_FALSE, JSON_NUMBER, JSON_OBJECT, JSON_STRING, JSON_TRUE);
+from utils.writer import (Writer);
+
+pub const TOOL_FORMAT_JSON: int = 0;
+pub const TOOL_FORMAT_XML: int = 1;
+
+# What an event of ToolCalls says.
+pub const E_TEXT: int = 0;
+## A call begins; the text is the name of its function.
+pub const E_CALL: int = 1;
+## The next part of its arguments.
+pub const E_ARGUMENTS: int = 2;
+pub const E_END: int = 3;
+
+const OPEN: string = "<tool_call>";
+const CLOSE: string = "</tool_call>";
+const FUNCTION: string = "<function=";
+const END_FUNCTION: string = "</function>";
+const PARAMETER: string = "<parameter=";
+const END_PARAMETER: string = "</parameter>";
+
+# Where in an answer the parser is.
+const TEXT: int = 0;
+## In a block, before a call: nothing of it has been sent.
+const BLOCK: int = 1;
+## In the arguments of a JSON call.
+const ARGUMENTS: int = 2;
+## After a JSON call in its block.
+const REST: int = 3;
+## Between the parameters of an XML call.
+const CALL: int = 4;
+## In a parameter that is a string, and in another one.
+const STRING: int = 5;
+const TYPED: int = 6;
+## After an XML call.
+const AFTER: int = 7;
+
+pub class ToolCalls {
+    let format: int;
+    let doc: JsonDoc;
+    let tools: int;
+    ## What arrived and is not used yet.
+    let pending: Writer;
+    ## Text or arguments on their way into an event.
+    let out: Writer;
+    var state: int = TEXT;
+    var flow: JsonFlow = JsonFlow(false);
+    ## Whether only blanks came since the last call.
+    var blankSince: bool = false;
+    # of an XML call: whether it has arguments yet, the schemas of its parameters, the current name, and whether the
+    # line break before a string was dropped
+    var some: bool = false;
+    var schemas: int = -1;
+    var parameter: string = "";
+    var begun: bool = false;
+    ## What the last `push` or `flush` found, in order.
+    pub var kinds: list[int] = [];
+    pub var texts: list[string] = [];
+    ## How many calls were completed.
+    pub var completed: int = 0;
+
+    ## `tools`: the list of tools in the request `doc`.
+    new(format: int, doc: JsonDoc, tools: int) {
+        this.format = format;
+        this.doc = doc;
+        this.tools = tools;
+        this.pending = Writer();
+        this.out = Writer();
+    }
+
+    pub func release(): void {
+        this.pending.release();
+        this.out.release();
+        this.flow.release();
+    }
+
+    pub modifier func push(text: string): void {
+        this.kinds = [];
+        this.texts = [];
+        this.pending.text(text);
+        while (this.step()) {
+        }
+    }
+
+    ## The end of the answer: complete an open call, and give back what was held.
+    pub modifier func flush(): void {
+        this.kinds = [];
+        this.texts = [];
+        if (this.state == BLOCK) {
+            if (this.format != TOOL_FORMAT_JSON or not this.wholeBlock(this.pending.size())) {
+                this.plain(this.pending.size());
+            }
+        } else if (this.state == ARGUMENTS) {
+            safe {
+                this.flow.close(this.out);
+            }
+            this.endCall();
+        } else if (this.state == TEXT) {
+            this.plain(this.pending.size());
+        } else if (this.state != REST and this.state != AFTER) {
+            if (this.state == STRING) {
+                this.out.byte(34);
+            }
+            this.endParameters();
+        }
+        this.pending.clear();
+        this.state = TEXT;
+    }
+
+    # --- events ---
+
+    modifier func event(kind: int, text: string): void {
+        this.kinds.push(kind);
+        this.texts.push(text);
+    }
+
+    ## The first `n` bytes that wait are text.
+    modifier func plain(n: int): void {
+        let text = sys.stringLoad(this.pending.bytesAt(), n);
+        this.pending.dropFirst(n);
+        # the line breaks after a call are not part of an answer
+        let shown = if (this.blankSince) { text.trimStart() } else { text };
+        if (shown != "") {
+            this.event(E_TEXT, shown);
+            this.blankSince = false;
+        }
+    }
+
+    modifier func beginCall(name: string): void {
+        this.event(E_CALL, name);
+        this.out.clear();
+    }
+
+    ## Send the arguments that are in `out`.
+    modifier func sendArguments(): void {
+        let n = this.out.size();
+        if (n > 0) {
+            this.event(E_ARGUMENTS, sys.stringLoad(this.out.bytesAt(), n));
+            this.out.clear();
+        }
+    }
+
+    modifier func endCall(): void {
+        this.sendArguments();
+        this.event(E_END, "");
+        this.completed = this.completed + 1;
+        this.blankSince = true;
+    }
+
+    # --- the text that waits ---
+
+    func find(tag: string): int {
+        return findIn(this.pending.bytesAt(), this.pending.size(), tag);
+    }
+
+    ## How many bytes at the end may be the beginning of `tag`.
+    func partial(tag: string): int {
+        let n = this.pending.size();
+        var k = if (tag.byteLength() - 1 < n) { tag.byteLength() - 1 } else { n };
+        while (k > 0) {
+            if (beginsWith(this.pending.bytesAt() + n - k, k, tag)) {
+                return k;
+            }
+            k = k - 1;
+        }
+        return 0;
+    }
+
+    func byteAt(i: int): int {
+        return sys.getU8(this.pending.bytesAt() + i);
+    }
+
+    ## The first place from `from` on that is not blank; the end if there is none.
+    func skipBlanks(start: int): int {
+        var i = start;
+        while (i < this.pending.size() and isBlank(this.byteAt(i))) {
+            i = i + 1;
+        }
+        return i;
+    }
+
+    # --- the parser ---
+
+    ## Go on as far as one state allows. False when more text is needed.
+    modifier func step(): bool {
+        if (this.pending.size() == 0) {
+            return false;
+        }
+        if (this.state == TEXT) {
+            return this.inText();
+        }
+        if (this.state == ARGUMENTS) {
+            return this.inArguments();
+        }
+        if (this.state == REST) {
+            return this.inRest();
+        }
+        if (this.state == BLOCK) {
+            return if (this.format == TOOL_FORMAT_JSON) { this.inJsonBlock() } else { this.inXmlBlock() };
+        }
+        if (this.state == CALL) {
+            return this.inCall();
+        }
+        if (this.state == AFTER) {
+            return this.inAfter();
+        }
+        return if (this.state == STRING) { this.inStringValue() } else { this.inTypedValue() };
+    }
+
+    modifier func inText(): bool {
+        let xml = this.format == TOOL_FORMAT_XML;
+        let open = this.find(OPEN);
+        let stray = this.find(CLOSE);
+        # Qwen3-Coder at times leaves <tool_call> out
+        let bare = if (xml) { this.find(FUNCTION) } else { -1 };
+        let first = earliest(earliest(open, stray), bare);
+        if (first < 0) {
+            var hold = this.partial(OPEN);
+            hold = largest(hold, this.partial(CLOSE));
+            if (xml) {
+                hold = largest(hold, this.partial(FUNCTION));
+            }
+            let n = this.pending.size() - hold;
+            if (n > 0) {
+                this.plain(n);
+            }
+            return false;
+        }
+        if (first > 0) {
+            this.plain(first);
+        }
+        if (first == stray) {
+            this.pending.dropFirst(CLOSE.byteLength());
+        } else {
+            this.state = BLOCK;
+        }
+        return true;
+    }
+
+    ## `pending` begins with <tool_call>. The usual beginning of a call goes straight on to its arguments; for anything
+    ## else the whole block is waited for.
+    modifier func inJsonBlock(): bool {
+        let begin = OPEN.byteLength();
+        let at = this.skipBlanks(begin);
+        let usual = this.usualHead(at);
+        let close = this.find(CLOSE);
+        if (usual.0 > 0 and (close < 0 or close > usual.0)) {
+            this.beginCall(usual.1);
+            this.pending.dropFirst(usual.0);
+            this.flow.release();
+            this.flow = JsonFlow(false);
+            this.state = ARGUMENTS;
+            return true;
+        }
+        if (close < 0) {
+            return false;
+        }
+        let end = close + CLOSE.byteLength();
+        if (not this.wholeBlock(close)) {
+            this.plain(end);
+        } else {
+            this.pending.dropFirst(end);
+        }
+        this.state = TEXT;
+        return true;
+    }
+
+    ## Where the arguments begin, after {"name": "f", "arguments": and before their {; 0 when it is not that or not yet.
+    func usualHead(begin: int): (int, string) {
+        let none = (0, "");
+        var at = this.expect(begin, "{");
+        at = this.expect(at, "\"name\"");
+        at = this.expect(at, ":");
+        at = this.expect(at, "\"");
+        if (at < 0) {
+            return none;
+        }
+        let start = at;
+        while (at < this.pending.size() and this.byteAt(at) != 34) {
+            # an escape in a name: leave it to the other way
+            if (this.byteAt(at) == 92 or this.byteAt(at) < 32) {
+                return none;
+            }
+            at = at + 1;
+        }
+        let end = at;
+        at = this.expect(at, "\"");
+        at = this.expect(at, ",");
+        let plain = this.expect(at, "\"arguments\"");
+        at = if (plain >= 0) { plain } else { this.expect(at, "\"parameters\"") };
+        at = this.expect(at, ":");
+        if (at < 0 or end == start or this.expect(at, "{") < 0) {
+            return none;
+        }
+        return (this.skipBlanks(at), sys.stringLoad(this.pending.bytesAt() + start, end - start));
+    }
+
+    ## Behind `word`, which may have blanks before it; -1 when it is not at `from`, or `from` is -1.
+    func expect(start: int, word: string): int {
+        if (start < 0) {
+            return -1;
+        }
+        let at = this.skipBlanks(start);
+        let n = word.byteLength();
+        if (at + n > this.pending.size() or not sys.bytesEqualString(this.pending.bytesAt() + at, n, word)) {
+            return -1;
+        }
+        return at + n;
+    }
+
+    ## Parse the block that ends at `end` as one call or a list of them; false when it is neither.
+    modifier func wholeBlock(end: int): bool {
+        let begin = OPEN.byteLength();
+        if (end <= begin or not beginsWith(this.pending.bytesAt(), begin, OPEN)) {
+            return false;
+        }
+        let block = JsonDoc(this.pending.bytesAt() + begin, end - begin);
+        var good = false;
+        try {
+            safe {
+                block.parse();
+            }
+            good = areCalls(block);
+        } catch (JsonError as e) {
+            good = false;
+        }
+        if (good) {
+            var one = if (block.kindOf(0) == JSON_ARRAY) { block.firstOf(0) } else { 0 };
+            while (one >= 0) {
+                this.beginCall(block.textMember(one, "name", ""));
+                var given = block.member(one, "parameters");
+                if (not hasContent(block, given)) {
+                    given = block.member(one, "arguments");
+                }
+                if (block.kindOf(given) == 0) {
+                    this.out.text("{}");
+                } else {
+                    writeJson(block, given, this.out);
+                }
+                this.endCall();
+                one = if (block.kindOf(0) == JSON_ARRAY) { block.nextOf(one) } else { -1 };
+            }
+        }
+        safe {
+            block.release();
+        }
+        return good;
+    }
+
+    modifier func inArguments(): bool {
+        var i = 0;
+        var status = FLOW_OPEN;
+        let n = this.pending.size();
+        while (i < n and status == FLOW_OPEN) {
+            safe {
+                status = this.flow.feed(this.byteAt(i), this.out);
+            }
+            i = i + 1;
+        }
+        if (status == FLOW_OPEN) {
+            this.pending.clear();
+            this.sendArguments();
+            return false;
+        }
+        if (status == FLOW_BROKEN) {
+            # what is wrong stays, since it may be the end of the block
+            i = i - 1;
+            safe {
+                this.flow.close(this.out);
+            }
+        }
+        this.pending.dropFirst(i);
+        this.endCall();
+        this.state = REST;
+        return true;
+    }
+
+    ## The } of the call, and then the end of the block or, against the format, another call.
+    modifier func inRest(): bool {
+        let at = this.skipBlanks(0);
+        this.pending.dropFirst(at);
+        let n = this.pending.size();
+        if (n == 0) {
+            return false;
+        }
+        let c = this.byteAt(0);
+        if (c == 125) {
+            this.pending.dropFirst(1);
+            return true;
+        }
+        if (c == 123) {
+            # as if the block began here
+            this.reopen();
+            return true;
+        }
+        let close = this.find(CLOSE);
+        if (close >= 0) {
+            this.pending.dropFirst(close + CLOSE.byteLength());
+            this.state = TEXT;
+            return true;
+        }
+        return false;
+    }
+
+    modifier func reopen(): void {
+        let rest = sys.stringLoad(this.pending.bytesAt(), this.pending.size());
+        this.pending.clear();
+        this.pending.text(OPEN);
+        this.pending.text(rest);
+        this.state = BLOCK;
+    }
+
+    # --- the XML format ---
+
+    ## `pending` begins with <tool_call> or <function=.
+    modifier func inXmlBlock(): bool {
+        let open = this.find(FUNCTION);
+        let close = this.find(CLOSE);
+        if (close >= 0 and (open < 0 or close < open)) {
+            this.plain(close + CLOSE.byteLength());
+            this.state = TEXT;
+            return true;
+        }
+        if (open < 0) {
+            return false;
+        }
+        let name = this.tagName(open, FUNCTION);
+        if (name.0 < 0) {
+            return false;
+        }
+        this.beginCall(name.1);
+        this.pending.dropFirst(name.0);
+        this.some = false;
+        this.schemas = schemasOf(this.doc, this.tools, name.1);
+        this.state = CALL;
+        return true;
+    }
+
+    ## Behind the > of the tag at `at`, and the name in it; -1 while the tag is not complete.
+    func tagName(at: int, tag: string): (int, string) {
+        let start = at + tag.byteLength();
+        var i = start;
+        while (i < this.pending.size() and this.byteAt(i) != 62) {
+            i = i + 1;
+        }
+        if (i == this.pending.size()) {
+            return (-1, "");
+        }
+        return (i + 1, sys.stringLoad(this.pending.bytesAt() + start, i - start).trim());
+    }
+
+    modifier func inCall(): bool {
+        let next = this.find(PARAMETER);
+        let end = this.find(END_FUNCTION);
+        let close = this.find(CLOSE);
+        if (earliest(earliest(end, close), next) != next) {
+            # </tool_call> also ends a call without </function>
+            let ended = end >= 0 and (close < 0 or end < close);
+            this.pending.dropFirst(if (ended) { end + END_FUNCTION.byteLength() } else { close });
+            this.endParameters();
+            this.state = AFTER;
+            return true;
+        }
+        if (next < 0) {
+            return false;
+        }
+        let name = this.tagName(next, PARAMETER);
+        if (name.0 < 0) {
+            return false;
+        }
+        this.pending.dropFirst(name.0);
+        this.parameter = name.1;
+        this.begun = false;
+        if (schemaType(this.doc, this.schemas, name.1) == "string") {
+            this.key();
+            this.out.byte(34);
+            this.sendArguments();
+            this.state = STRING;
+        } else {
+            this.state = TYPED;
+        }
+        return true;
+    }
+
+    ## </tool_call> or another function may follow, or text if <tool_call> was left out.
+    modifier func inAfter(): bool {
+        this.pending.dropFirst(this.skipBlanks(0));
+        let n = this.pending.size();
+        let a = this.pending.bytesAt();
+        for (tag in [FUNCTION, CLOSE]) {
+            let size = tag.byteLength();
+            if (n < size and beginsWith(a, n, tag)) {
+                return false;
+            }
+            if (n >= size and beginsWith(a, size, tag)) {
+                if (tag == CLOSE) {
+                    this.pending.dropFirst(size);
+                    this.state = TEXT;
+                } else {
+                    this.state = BLOCK;
+                }
+                return true;
+            }
+        }
+        this.state = TEXT;
+        return true;
+    }
+
+    modifier func key(): void {
+        this.out.text(if (this.some) { ", " } else { "{" });
+        this.out.quote(this.parameter);
+        this.out.text(": ");
+        this.some = true;
+    }
+
+    modifier func endParameters(): void {
+        this.out.text(if (this.some) { "}" } else { "{}" });
+        this.endCall();
+    }
+
+    modifier func inStringValue(): bool {
+        if (not this.begun) {
+            this.begun = true;
+            if (this.byteAt(0) == 10) {
+                this.pending.dropFirst(1);
+            }
+        }
+        let end = this.find(END_PARAMETER);
+        var n = end;
+        if (end < 0) {
+            n = this.pending.size() - this.partial(END_PARAMETER);
+            # the last line break belongs to the tag, if the tag comes next
+            if (n > 0 and this.byteAt(n - 1) == 10) {
+                n = n - 1;
+            }
+        } else if (n > 0 and this.byteAt(n - 1) == 10) {
+            n = n - 1;
+        }
+        this.out.escapeBytes(this.pending.bytesAt(), n);
+        if (end >= 0) {
+            this.out.byte(34);
+            n = end + END_PARAMETER.byteLength();
+            this.state = CALL;
+        }
+        this.pending.dropFirst(n);
+        this.sendArguments();
+        return end >= 0;
+    }
+
+    modifier func inTypedValue(): bool {
+        let end = this.find(END_PARAMETER);
+        if (end < 0) {
+            return false;
+        }
+        var start = 0;
+        var to = end;
+        if (to > 0 and this.byteAt(0) == 10) {
+            start = 1;
+        }
+        if (to > start and this.byteAt(to - 1) == 10) {
+            to = to - 1;
+        }
+        this.key();
+        writeTyped(schemaType(this.doc, this.schemas, this.parameter), this.pending.bytesAt() + start, to - start, this.out);
+        this.pending.dropFirst(end + END_PARAMETER.byteLength());
+        this.sendArguments();
+        this.state = CALL;
+        return true;
+    }
+}
+
+# --- text ---
+
+func isBlank(c: int): bool {
+    return c == 32 or c == 10 or c == 13 or c == 9;
+}
+
+func earliest(a: int, b: int): int {
+    return if (a < 0 or b >= 0 and b < a) { b } else { a };
+}
+
+func largest(a: int, b: int): int {
+    return if (a > b) { a } else { b };
+}
+
+## Whether the `k` bytes at `a` are the first `k` of `tag`.
+func beginsWith(a: int, k: int, tag: string): bool {
+    var i = 0;
+    while (i < k) {
+        if (sys.getU8(a + i) != (tag.byteAt(i) as int)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+func findIn(a: int, n: int, tag: string): int {
+    let size = tag.byteLength();
+    var i = 0;
+    while (i + size <= n) {
+        # every tag begins with <
+        if (sys.getU8(a + i) == 60 and beginsWith(a + i, size, tag)) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+# --- JSON ---
+
+func areCalls(doc: JsonDoc): bool {
+    if (doc.kindOf(0) != JSON_ARRAY) {
+        return isCall(doc, 0);
+    }
+    var one = doc.firstOf(0);
+    if (one < 0) {
+        return false;
+    }
+    while (one >= 0) {
+        if (not isCall(doc, one)) {
+            return false;
+        }
+        one = doc.nextOf(one);
+    }
+    return true;
+}
+
+func isCall(doc: JsonDoc, n: int): bool {
+    let name = doc.member(n, "name");
+    return doc.kindOf(name) == JSON_STRING and doc.bytesLength(name) > 0;
+}
+
+func hasContent(doc: JsonDoc, n: int): bool {
+    let kind = doc.kindOf(n);
+    return doc.sizeOf(n) > 0 or kind == JSON_STRING or kind == JSON_NUMBER or kind == JSON_TRUE;
+}
+
+func writeJson(doc: JsonDoc, n: int, out: Writer): void {
+    let kind = doc.kindOf(n);
+    if (kind == JSON_STRING) {
+        out.quoteBytes(doc.bytesAt(n), doc.bytesLength(n));
+    } else if (kind == JSON_NUMBER) {
+        out.bytes(doc.bytesAt(n), doc.bytesLength(n));
+    } else if (kind == JSON_ARRAY or kind == JSON_OBJECT) {
+        out.byte(if (kind == JSON_ARRAY) { 91 } else { 123 });
+        var v = doc.firstOf(n);
+        var isKey = kind == JSON_OBJECT;
+        var first = true;
+        while (v >= 0) {
+            if (not first and (kind == JSON_ARRAY or isKey)) {
+                out.text(", ");
+            }
+            writeJson(doc, v, out);
+            if (isKey) {
+                out.text(": ");
+            }
+            isKey = kind == JSON_OBJECT and not isKey;
+            first = false;
+            v = doc.nextOf(v);
+        }
+        out.byte(if (kind == JSON_ARRAY) { 93 } else { 125 });
+    } else {
+        out.text(if (kind == JSON_TRUE) { "true" } else if (kind == JSON_FALSE) { "false" } else { "null" });
+    }
+}
+
+# --- the types of parameters ---
+
+## The function that a tool describes, by its name; -1 when there is none.
+pub func toolNamed(doc: JsonDoc, tools: int, name: string): int {
+    var one = doc.firstOf(tools);
+    while (one >= 0) {
+        if (doc.textMember(doc.member(one, "function"), "name", "") == name) {
+            return one;
+        }
+        one = doc.nextOf(one);
+    }
+    return -1;
+}
+
+func schemasOf(doc: JsonDoc, tools: int, name: string): int {
+    let given = doc.member(doc.member(toolNamed(doc, tools, name), "function"), "parameters");
+    let inner = doc.member(given, "properties");
+    return if (inner >= 0) { inner } else { given };
+}
+
+## One of string, integer, number, boolean, json, or other for a type that is unknown.
+func schemaType(doc: JsonDoc, schemas: int, name: string): string {
+    let schema = doc.member(schemas, name);
+    var given = doc.member(schema, "type");
+    if (doc.kindOf(given) == JSON_ARRAY) {
+        # such as ["integer", "null"]
+        var one = doc.firstOf(given);
+        given = -1;
+        while (one >= 0) {
+            if (given < 0 and doc.kindOf(one) == JSON_STRING and doc.textOf(one) != "null") {
+                given = one;
+            }
+            one = doc.nextOf(one);
+        }
+    }
+    if (doc.kindOf(given) != JSON_STRING) {
+        return "string";
+    }
+    let kind = doc.textOf(given).trim().toLowerCase();
+    if (kind == "string" or kind == "str" or kind == "enum") {
+        return "string";
+    }
+    if (kind.startsWith("int")) {
+        return "integer";
+    }
+    if (kind == "number" or kind == "float" or kind == "double") {
+        return "number";
+    }
+    if (kind == "boolean" or kind == "bool") {
+        return "boolean";
+    }
+    return if (kind == "object" or kind == "array") { "json" } else { "other" };
+}
+
+## The `n` bytes at `a` as a value of a type, or as a string when they are not one.
+func writeTyped(kind: string, a: int, n: int, out: Writer): void {
+    let word = if (n <= 8) { sys.stringLoad(a, n).toLowerCase() } else { "" };
+    if (word == "null") {
+        out.text("null");
+        return;
+    }
+    if (kind == "boolean") {
+        out.text(if (word == "true") { "true" } else { "false" });
+        return;
+    }
+    if (kind == "integer" or kind == "number") {
+        var start = a;
+        var size = n;
+        while (size > 0 and isBlank(sys.getU8(start))) {
+            start = start + 1;
+            size = size - 1;
+        }
+        while (size > 0 and isBlank(sys.getU8(start + size - 1))) {
+            size = size - 1;
+        }
+        if (isNumber(start, size) and (kind == "number" or isWhole(start, size))) {
+            out.bytes(start, size);
+            return;
+        }
+    } else if (kind == "json" and (rewritten(a, n, false, out) or rewritten(a, n, true, out))) {
+        return;
+    }
+    out.quoteBytes(a, n);
+}
+
+func isWhole(a: int, n: int): bool {
+    var i = 0;
+    while (i < n) {
+        let c = sys.getU8(a + i);
+        if (c != 45 and (c < 48 or c > 57)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+## Write a JSON document, or with `python` a Python literal, as JSON; false, and nothing written, when it is none.
+func rewritten(a: int, n: int, python: bool, out: Writer): bool {
+    let flow = JsonFlow(python);
+    let made = Writer();
+    var status = FLOW_OPEN;
+    var i = 0;
+    var good = true;
+    while (i < n and good) {
+        if (status == FLOW_DONE) {
+            good = isBlank(sys.getU8(a + i));
+        } else {
+            safe {
+                status = flow.feed(sys.getU8(a + i), made);
+            }
+            good = status != FLOW_BROKEN;
+        }
+        i = i + 1;
+    }
+    if (good and status == FLOW_OPEN) {
+        safe {
+            good = flow.finish(made);
+        }
+    }
+    if (good) {
+        out.bytes(made.bytesAt(), made.size());
+    }
+    flow.release();
+    made.release();
+    return good;
+}

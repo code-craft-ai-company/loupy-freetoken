@@ -20,6 +20,8 @@ pub class ChatTemplate {
     ## Why there is no template; "" when there is one.
     var missing: string = "";
     var namesDeveloper: bool = false;
+    ## Whether it asks for tool calls in the XML of Qwen3-Coder, not in JSON.
+    var xmlTools: bool = false;
     var specials: list[string] = [];
     var specialTexts: list[string] = [];
 
@@ -47,6 +49,7 @@ pub class ChatTemplate {
             return;
         }
         this.namesDeveloper = source.contains("developer");
+        this.xmlTools = source.contains("<function=");
         try {
             this.tree = parseTemplate(source);
         } catch (JinjaError as e) {
@@ -57,6 +60,10 @@ pub class ChatTemplate {
     ## "" or why chat does not work.
     pub func problem(): string {
         return this.missing;
+    }
+
+    pub func callsInXml(): bool {
+        return this.xmlTools;
     }
 
     ## The prompt of one user message.
@@ -91,8 +98,7 @@ pub class ChatTemplate {
                 m = doc.nextOf(m);
             }
             r.define("messages", r.listOf(messages));
-            let tools = doc.member(n, "tools");
-            r.define("tools", if (doc.sizeOf(tools) > 0) { r.ofJson(doc, tools) } else { r.none() });
+            r.define("tools", toolsOf(edits: r, doc, n));
             defineSwitches(edits: r, doc, n);
             prompt = finish(edits: r);
         }
@@ -187,6 +193,35 @@ func finish(edits r: Renderer): string {
         throw ChatError("chat template: " + e.message);
     }
     return prompt;
+}
+
+## The tools that the model is told about: all of them, none, or the one that `tool_choice` names; and of each what
+## upstream's request model keeps.
+func toolsOf(edits r: Renderer, doc: JsonDoc, n: int): int {
+    let choice = doc.member(n, "tool_choice");
+    let word = if (doc.kindOf(choice) == JSON_STRING) { doc.textOf(choice) } else { "" };
+    let only = doc.textMember(doc.member(choice, "function"), "name", "");
+    var out: list[int] = [];
+    var made = -1;
+    safe {
+        var tool = if (word == "none") { -1 } else { doc.firstOf(doc.member(n, "tools")) };
+        while (tool >= 0) {
+            let f = doc.member(tool, "function");
+            if (only == "" or doc.textMember(f, "name", "") == only) {
+                var items: list[int] = [];
+                for (name in ["name", "description", "parameters"]) {
+                    if (doc.hasValue(f, name)) {
+                        items.push(r.string(name));
+                        items.push(r.ofJson(doc, doc.member(f, name)));
+                    }
+                }
+                out.push(r.dictOf([r.string("type"), r.string("function"), r.string("function"), r.dictOf(items)]));
+            }
+            tool = doc.nextOf(tool);
+        }
+        made = if (out.len() > 0) { r.listOf(out) } else { r.none() };
+    }
+    return made;
 }
 
 ## Refuse tool calls that are not a list of objects, each with a function that is an object.

@@ -12,6 +12,7 @@ Upstream is FreeToken 0.2.5, commit 7406070.
 | KV cache | paged, with reuse of common prefixes |
 | Sampling | greedy, temperature, top-k, top-p, seed, stop strings |
 | Server | `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`; streaming, reasoning content, usage |
+| Tool calls | `tools` and `tool_choice`, in the formats of Qwen3 and Qwen3-Coder, whole and streamed: see below |
 | Chat templates | the checkpoint's own; tool calls and results in the history are rendered |
 | Command line | `ft serve`, `ft generate` |
 
@@ -34,6 +35,22 @@ of FP8 and NVFP4 models to 8 or 4 bits as well, so its answers can differ slight
 A GGUF file has to have the architecture `qwen3` or `qwen3moe` and Qwen's tokenizer. The configuration, the tokenizer,
 the chat template, the stop tokens and the recommended sampling are read from it.
 
+### Tool calls
+
+The chat template decides the format: one that mentions `<function=` asks for the XML of Qwen3-Coder, any other for
+Qwen3's JSON. `tests/parity/tools.py` compares the calls with those of upstream's parser for whole answers. Qwen3-Coder
+itself was not run; its format was tried with its template on Qwen3-0.6B.
+
+- `tool_choice` may be `none`, `auto`, or a function, which is then the only one that the model is told about.
+  `required` is accepted and works as `auto`, as upstream: nothing forces the model to make a call.
+- The arguments are not checked against the schema. A call of a function that is not in `tools` is passed on.
+- An answer that `max_tokens` or a stop string ends inside a call still has valid JSON as its arguments, but they may be
+  incomplete. After `max_tokens` the `finish_reason` is then `length`.
+- Unlike upstream, streamed and whole answers go through the same parser, a block that is no call is returned as text,
+  and a `tool_choice` of a function that is not in `tools` is refused.
+- Smaller quantisations can lose the ability: Qwen3-0.6B in Q4_K_M answers a question about the weather without a call,
+  here and in PyTorch, where Q8_0 and bf16 make one.
+
 ## Not ported
 
 - **GPU**: the CUDA, ROCm and Triton kernels, attention backends, more than one GPU, hybrid CPU and GPU placement.
@@ -44,7 +61,7 @@ the chat template, the stop tokens and the recommended sampling are read from it
   rest of upstream's `models`. An unknown architecture is refused when it is loaded.
 - **Batching**: requests are served one after another. A client that leaves is noticed while tokens are generated, not
   while its prompt is read.
-- **Tool calls in answers**: requests with `tools` are refused, since the parsers of upstream's `server` are not here.
+- **Tool calls of other models**: upstream's other parsers, `--tool-call-parser`, and the older `functions`.
 - **Protocols**: Anthropic Messages and OpenAI Responses.
 - **Speculative decoding, structured output, log probabilities, several choices.**
 - **Tools**: the shell, the daemon and its control command, benchmarks, downloading models.
@@ -66,7 +83,8 @@ the chat template, the stop tokens and the recommended sampling are read from it
 | `tqdm`, `prompt_toolkit` | not ported, with the shell and progress bars |
 | `huggingface_hub`, `modelscope` | not ported: they need TLS; download a checkpoint first |
 | `pillow`, `torchvision` | not ported, with the vision models |
-| `openai`, `partial-json-parser` | not ported, with the shell, the Responses protocol and tool calls |
+| `partial-json-parser` | replaced: `server/json_flow.lphc` |
+| `openai` | not ported, with the shell and the Responses protocol |
 | `cuda-*`, `apache-tvm-ffi`, `triton`, `flashinfer`, `sglang-kernel` | not ported, with the GPU |
 
-Python with `torch`, `transformers`, `gguf` and `jinja2` is used by the tests only, as the reference to compare with.
+Python with `torch`, `transformers`, `gguf`, `jinja2`, `pydantic` and `partial-json-parser` is used by the tests only, as the reference to compare with.

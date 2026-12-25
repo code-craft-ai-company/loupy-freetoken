@@ -105,8 +105,52 @@ def run(pid: int) -> None:
         {"role": "tool", "tool_call_id": "1", "content": "17 degrees, rain"}])
     check("tool result in the history", s == 200 and "17" in a["choices"][0]["message"]["content"], a)
 
+    tools = [{"type": "function", "function": {
+        "name": "get_weather", "description": "Get the current weather of a city", "strict": True,
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]
+    talk = [{"role": "user", "content": "What is the weather in Paris?"}]
+    s, a = post(chat, messages=talk, tools=tools, max_tokens=60, **calm)
+    m = a["choices"][0]["message"]
+    made = m.get("tool_calls", [{}])
+    check("tool call", s == 200 and a["choices"][0]["finish_reason"] == "tool_calls" and len(made) == 1
+          and made[0]["type"] == "function" and made[0]["function"]["name"] == "get_weather" and made[0]["id"]
+          and json.loads(made[0]["function"]["arguments"]) == {"city": "Paris"} and m["content"] == "", a)
+    parts = events(chat, messages=talk, tools=tools, max_tokens=60, **calm)
+    deltas = [c for p in parts[:-1] for c in p["choices"][0]["delta"].get("tool_calls", [])]
+    check("tool call stream", parts[-2]["choices"][0]["finish_reason"] == "tool_calls" and deltas[0]["id"]
+          and deltas[0]["function"] == {"name": "get_weather", "arguments": ""} and len(deltas) > 2
+          and "".join(d["function"]["arguments"] for d in deltas) == made[0]["function"]["arguments"]
+          and not any(p["choices"][0]["delta"].get("content") for p in parts[:-1]), parts)
+    s, a = post(chat, tools=tools, max_tokens=40, **calm, messages=talk + [
+        m, {"role": "tool", "tool_call_id": made[0].get("id"), "content": "17 degrees, rain"}])
+    check("answer from the result of the call", s == 200 and "17" in a["choices"][0]["message"]["content"]
+          and "tool_calls" not in a["choices"][0]["message"], a)
+    s, a = post(chat, messages=talk, tools=tools, max_tokens=250)
+    m = a["choices"][0]["message"]
+    check("tool call after thinking", m.get("tool_calls") and m["reasoning_content"]
+          and "<tool_call>" not in m["reasoning_content"] + m["content"], a)
+    s, a = post(chat, messages=talk, tools=tools, max_tokens=16, **calm)
+    made = a["choices"][0]["message"].get("tool_calls")
+    check("tool call that is cut off", a["choices"][0]["finish_reason"] == "length" and made
+          and isinstance(json.loads(made[0]["function"]["arguments"]), dict), a)
+    bare = post(chat, messages=talk, max_tokens=8, **calm)[1]
+    none = post(chat, messages=talk, tools=tools, tool_choice="none", max_tokens=8, **calm)[1]
+    check("tool_choice none", none["choices"][0]["message"] == bare["choices"][0]["message"], (bare, none))
+    other = {"type": "function", "function": {"name": "f"}}
+    one = {"type": "function", "function": {"name": "get_weather"}}
+    s, a = post(chat, messages=talk, tools=tools + [other], tool_choice=one, max_tokens=60, **calm)
+    alone = post(chat, messages=talk, tools=tools, max_tokens=60, **calm)[1]
+    check("tool_choice names a function", s == 200 and a["usage"]["prompt_tokens"] == alone["usage"]["prompt_tokens"], a)
+
     refused = {
-        "tools": dict(messages=ask, tools=[{"type": "function", "function": {"name": "f"}}]),
+        "tools of a wrong type": dict(messages=ask, tools="f"),
+        "tool without a function": dict(messages=ask, tools=[{"type": "function"}]),
+        "tool without a name": dict(messages=ask, tools=[{"type": "function", "function": {}}]),
+        "tool of another type": dict(messages=ask, tools=[{"type": "web_search", "function": {"name": "f"}}]),
+        "tool parameters": dict(messages=ask, tools=[{"function": {"name": "f", "parameters": [1]}}]),
+        "tool_choice word": dict(messages=ask, tools=tools, tool_choice="maybe"),
+        "tool_choice of an unknown function": dict(messages=ask, tools=tools, tool_choice=other),
+        "functions": dict(messages=ask, functions=[{"name": "f"}]),
         "n": dict(messages=ask, n=2),
         "json format": dict(messages=ask, response_format={"type": "json_object"}),
         "no messages": dict(messages=[]),
@@ -168,9 +212,10 @@ def run(pid: int) -> None:
             before = resident(pid)
         post(chat, messages=small, max_tokens=1)
         events(chat, messages=small, max_tokens=1)
+        post(chat, messages=small, tools=tools, max_tokens=1)
         call("POST", chat, raw=b'{"a":')
     grown = resident(pid) - before
-    check("memory stays level over 120 requests", grown < 400, f"{grown} KiB")
+    check("memory stays level over 160 requests", grown < 400, f"{grown} KiB")
 
 
 with socket.socket() as probe:

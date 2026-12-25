@@ -2,7 +2,7 @@
 
 # The OpenAI-compatible server.
 # Upstream: python/freetoken/server/{api_server,openai_api,control_api}.py. Requests run one after another, in the
-# order they connect. Not ported: the Anthropic and Responses APIs, tool calls, metrics, the control plane.
+# order they connect. Not ported: the Anthropic and Responses APIs, metrics, the control plane.
 
 import platform.sys as sys;
 import system.time as clock;
@@ -11,7 +11,8 @@ from engine.sample import (SamplingParams);
 from models.model_files import (ModelFiles);
 from server.http import (HttpError, HttpRequest, beginEvents, sendBytes, sendJson);
 from server.reasoning import (ReasoningSplit);
-from server.requests import (SamplingDefaults, readSampling, readStops, refuseUnported, samplingDefaults);
+from server.requests import (SamplingDefaults, readSampling, readStops, readTools, refuseUnported, samplingDefaults);
+from server.tool_calls import (ToolCalls, E_ARGUMENTS, E_CALL, E_END, E_TEXT, TOOL_FORMAT_JSON, TOOL_FORMAT_XML);
 from tokenizer.bpe import (Tokenizer);
 from tokenizer.chat import (ChatError, ChatTemplate);
 from tokenizer.text_stream import (TextStream);
@@ -150,20 +151,23 @@ pub class ApiServer {
         if (doc.kindOf(given) != JSON_STRING) {
             throw RequestError("prompt must be a string (token ids are not supported)");
         }
-        this.run(fd, doc, doc.textOf(given), false);
+        this.run(fd, doc, doc.textOf(given), false, false);
     }
 
     modifier func chat(fd: int, doc: JsonDoc): void {
+        let tools = readTools(doc, 0);
         let prompt = this.chatTemplate.render(doc, 0);
-        this.run(fd, doc, prompt, true);
+        this.run(fd, doc, prompt, true, tools);
     }
 
-    modifier func run(fd: int, doc: JsonDoc, prompt: string, chat: bool): void {
-        let answer = Answer(fd, doc, this.served, chat, chat and prompt.trimEnd().endsWith("<think>"));
+    modifier func run(fd: int, doc: JsonDoc, prompt: string, chat: bool, tools: bool): void {
         let params: SamplingParams = readSampling(doc, 0, this.defaults);
         let stops: list[string] = readStops(doc, 0);
         let ids: list[int] = this.tokenizer.encode(prompt);
         let text = TextStream(this.tokenizer, stops);
+        let format = if (this.chatTemplate.callsInXml()) { TOOL_FORMAT_XML } else { TOOL_FORMAT_JSON };
+        let inside = chat and prompt.trimEnd().endsWith("<think>");
+        let answer = Answer(fd, doc, this.served, chat, inside, tools, ToolCalls(format, doc, doc.member(0, "tools")));
         var reason = "stop";
         try {
             safe {
@@ -184,7 +188,7 @@ pub class ApiServer {
             safe {
                 text.release();
             }
-            answer.out.release();
+            answer.release();
         }
         this.log();
     }
@@ -221,13 +225,19 @@ class Answer {
     let model: string;
     let created: int;
     let split: ReasoningSplit;
-    ## The body or event that is being written; released by the maker of the answer.
-    pub let out: Writer;
+    ## Whether tool calls are looked for in the answer.
+    let tools: bool;
+    let calls: ToolCalls;
+    ## The body or event that is being written.
+    let out: Writer;
+    ## The tool calls of a whole answer, and how many calls began in either kind.
+    let made: Writer;
+    var begun: int = 0;
     var reasoning: list[string] = [];
     var content: list[string] = [];
 
     ## `inside`: the prompt opened the <think> block.
-    new(fd: int, doc: JsonDoc, number: int, chat: bool, inside: bool) {
+    new(fd: int, doc: JsonDoc, number: int, chat: bool, inside: bool, tools: bool, calls: ToolCalls) {
         this.fd = fd;
         this.number = number;
         this.chat = chat;
@@ -235,8 +245,17 @@ class Answer {
         this.wantsUsage = doc.boolMember(doc.member(0, "stream_options"), "include_usage", false);
         this.model = doc.textMember(0, "model", "");
         this.created = seconds();
-        this.split = ReasoningSplit(inside);
+        this.split = ReasoningSplit(inside, tools);
+        this.tools = tools;
+        this.calls = calls;
         this.out = Writer();
+        this.made = Writer();
+    }
+
+    pub func release(): void {
+        this.out.release();
+        this.made.release();
+        this.calls.release();
     }
 
     func begin(): void {
@@ -305,7 +324,85 @@ class Answer {
         safe {
             this.split.push(text);
         }
-        this.put(this.split.reasoning, this.split.content);
+        this.found(this.split.reasoning, this.split.content);
+    }
+
+    ## Reasoning, and content that may have tool calls.
+    modifier func found(reasoning: string, content: string): void {
+        if (not this.tools) {
+            this.put(reasoning, content);
+            return;
+        }
+        this.put(reasoning, "");
+        if (content != "") {
+            safe {
+                this.calls.push(content);
+            }
+            this.putCalls();
+        }
+    }
+
+    ## What the parser of tool calls found last.
+    modifier func putCalls(): void {
+        let kinds: list[int] = this.calls.kinds;
+        let texts: list[string] = this.calls.texts;
+        var i = 0;
+        while (i < kinds.len()) {
+            let kind = kinds[i];
+            if (kind == E_TEXT) {
+                this.put("", texts[i]);
+            } else if (this.stream) {
+                this.callEvent(kind, texts[i]);
+            } else if (kind == E_CALL) {
+                if (this.begun > 0) {
+                    this.made.text(",");
+                }
+                this.callHead(this.made, texts[i]);
+            } else if (kind == E_ARGUMENTS) {
+                this.made.escape(texts[i]);
+            } else {
+                this.made.text("\"}}");
+            }
+            if (kind == E_CALL) {
+                this.begun = this.begun + 1;
+            }
+            i = i + 1;
+        }
+    }
+
+    func callEvent(kind: int, text: string): void {
+        if (kind == E_END) {
+            return;
+        }
+        let w = this.out;
+        this.open();
+        w.text("{\"index\":0,\"delta\":{\"tool_calls\":[");
+        if (kind == E_CALL) {
+            this.callHead(w, text);
+        } else {
+            w.text("{\"index\":");
+            w.number(this.begun - 1);
+            w.text(",\"function\":{\"arguments\":\"");
+            w.escape(text);
+        }
+        w.text("\"}}]}");
+        this.closeChoice("");
+        this.sendEvent();
+    }
+
+    ## A call up to the opening quote of its arguments.
+    func callHead(w: Writer, name: string): void {
+        w.text("{\"index\":");
+        w.number(this.begun);
+        w.text(",\"id\":\"call_");
+        w.escape(name.slice(0, 24).split("_").join("-"));
+        w.text("_");
+        w.number(this.begun);
+        w.text("_");
+        w.number(sys.randomInt() & 4294967295);
+        w.text("\",\"type\":\"function\",\"function\":{\"name\":");
+        w.quote(name);
+        w.text(",\"arguments\":\"");
     }
 
     modifier func put(reasoning: string, content: string): void {
@@ -349,11 +446,18 @@ class Answer {
         w.text("}");
     }
 
-    modifier func end(reason: string, engine: Engine): void {
+    modifier func end(ended: string, engine: Engine): void {
         safe {
             this.split.flush();
         }
-        this.put(this.split.reasoning, this.split.content);
+        this.found(this.split.reasoning, this.split.content);
+        if (this.tools) {
+            safe {
+                this.calls.flush();
+            }
+            this.putCalls();
+        }
+        let reason = if (this.begun > 0 and ended != "length") { "tool_calls" } else { ended };
         let w = this.out;
         this.open();
         if (this.stream) {
@@ -378,13 +482,16 @@ class Answer {
             w.quote(content);
         } else {
             w.text("{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
-            if (reasoning == "") {
-                w.quote(content);
-            } else {
-                # as upstream's one-shot parser
-                w.quote(content.trim());
+            # as upstream's one-shot parsers
+            w.quote(if (reasoning == "" and this.begun == 0) { content } else { content.trim() });
+            if (reasoning != "") {
                 w.text(",\"reasoning_content\":");
                 w.quote(reasoning.trim());
+            }
+            if (this.begun > 0) {
+                w.text(",\"tool_calls\":[");
+                w.bytes(this.made.bytesAt(), this.made.size());
+                w.text("]");
             }
             w.text("}");
         }

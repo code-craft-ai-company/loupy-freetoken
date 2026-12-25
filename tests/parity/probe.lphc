@@ -3,6 +3,8 @@
 # Runs parts of the port on inputs from files, for run.py to compare with the reference.
 #   probe tokenize DIR FILE          documents separated by NUL; the ids of each on a line
 #   probe chat DIR FILE              a JSON array of requests; each prompt as a JSON string on a line
+#   probe calls FORMAT FILE          a JSON array of [tools, chunks]; per line the events [kind, text] of the answer
+#   probe reasoning FILE             a JSON array of chunks; per line [reasoning, content], from inside the <think> block
 #   probe jinja FILE                 a JSON array of [template, variables]; each result, or null and the error
 #   probe products                   LEVEL ROWS OUTPUTS INPUTS and the error of the matrix product, float32 and bf16
 #   probe generate DIR FILE THREADS SLOTS CHUNK MAX_TOKENS LEVEL
@@ -22,6 +24,8 @@ from jinja.renderer import (Renderer);
 from models.packed import (RowReader, packTensor, packedFormat);
 from models.safetensors import (Checkpoint, Tensor, openCheckpoint);
 from models.model_files import (ModelFiles);
+from server.reasoning import (ReasoningSplit);
+from server.tool_calls import (ToolCalls);
 from tokenizer.bpe import (Tokenizer);
 from tokenizer.chat import (ChatError, ChatTemplate);
 from utils.json import (jsonFile);
@@ -75,6 +79,78 @@ func chat(directory: string, file: string): void {
         }
         out.text("\n");
         r = doc.nextOf(r);
+    }
+    out.print(1);
+}
+
+func calls(format: int, file: string): void {
+    let doc = jsonFile(file);
+    let out = Writer();
+    var one = doc.firstOf(0);
+    while (one >= 0) {
+        let tools = doc.firstOf(one);
+        let c = ToolCalls(format, doc, tools);
+        var chunk = doc.firstOf(doc.nextOf(tools));
+        var first = true;
+        var more = true;
+        out.text("[");
+        while (more) {
+            more = chunk >= 0;
+            safe {
+                if (more) {
+                    c.push(doc.textOf(chunk));
+                    chunk = doc.nextOf(chunk);
+                } else {
+                    c.flush();
+                }
+            }
+            var i = 0;
+            while (i < c.kinds.len()) {
+                out.text(if (first) { "[" } else { ",[" });
+                out.number(c.kinds[i]);
+                out.text(",");
+                out.quote(c.texts[i]);
+                out.text("]");
+                first = false;
+                i = i + 1;
+            }
+        }
+        out.text("]\n");
+        c.release();
+        one = doc.nextOf(one);
+    }
+    out.print(1);
+}
+
+func reasoning(file: string): void {
+    let doc = jsonFile(file);
+    let out = Writer();
+    var one = doc.firstOf(0);
+    while (one >= 0) {
+        let split = ReasoningSplit(true, true);
+        var thought = "";
+        var content = "";
+        var chunk = doc.firstOf(one);
+        var more = true;
+        while (more) {
+            more = chunk >= 0;
+            safe {
+                if (more) {
+                    split.push(doc.textOf(chunk));
+                    chunk = doc.nextOf(chunk);
+                } else {
+                    split.flush();
+                }
+            }
+            thought = thought + split.reasoning;
+            content = content + split.content;
+        }
+        out.text("[");
+        out.quote(thought);
+        out.text(",");
+        out.quote(content);
+        out.text("]\n");
+        one = doc.nextOf(one);
     }
     out.print(1);
 }
@@ -342,6 +418,10 @@ func main(): int {
         tokenize(a[1], a[2]);
     } else if (what == "chat") {
         chat(a[1], a[2]);
+    } else if (what == "calls") {
+        calls(a[1].toInt(), a[2]);
+    } else if (what == "reasoning") {
+        reasoning(a[1]);
     } else if (what == "jinja") {
         jinja(a[1]);
     } else if (what == "level") {

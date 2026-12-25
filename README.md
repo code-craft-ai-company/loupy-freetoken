@@ -102,6 +102,12 @@ python3 tests/parity/server.py QWEN3_DIR
 python3 tests/parity/jinja.py [TEMPLATE_DIR]
 ```
 
+This one needs `pydantic`, `partial-json-parser` and a checkout of FreeToken:
+
+```bash
+python3 tests/parity/tools.py FREETOKEN_CHECKOUT
+```
+
 ## License
 
 Apache License 2.0, as FreeToken. See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).

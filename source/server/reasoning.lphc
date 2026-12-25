@@ -1,13 +1,19 @@
 @mode(host.native)
 
 # Separates the <think> block of an answer from the rest, while the answer arrives.
-# Upstream: python/freetoken/server/reasoning_parser.py (BaseReasoningParser.parse_streaming_increment).
+# Upstream: python/freetoken/server/reasoning_parser.py (BaseReasoningParser.parse_streaming_increment and the
+# tool_start_token of Qwen3ReasoningParser, which here only counts when the request has tools).
 
 const THINK: string = "<think>";
 const END_THINK: string = "</think>";
+const TOOL: string = "<tool_call>";
+## So much of a tool call is held back, since a </think> after it would make it a quotation.
+const TOOL_HOLD: int = 512;
 
 pub class ReasoningSplit {
     var inside: bool;
+    ## Whether a tool call also ends the block: models at times leave </think> out before one.
+    let tools: bool;
     var opened: bool = false;
     var held: string = "";
     ## What the last `push` or `flush` found.
@@ -15,7 +21,8 @@ pub class ReasoningSplit {
     pub var content: string = "";
 
     ## `inside`: the prompt opened the block already.
-    new(inside: bool) {
+    new(inside: bool, tools: bool) {
+        this.tools = tools;
         this.inside = inside;
     }
 
@@ -37,10 +44,26 @@ pub class ReasoningSplit {
             this.inside = false;
             return;
         }
+        let watch = this.tools and this.inside;
+        if (watch and now.contains(TOOL)) {
+            let at = now.indexOf(TOOL);
+            this.reasoning = now.slice(0, at);
+            if (now.len() - at > TOOL_HOLD) {
+                this.content = now.slice(at);
+                this.inside = false;
+            } else {
+                this.held = now.slice(at);
+            }
+            return;
+        }
         # a tag that has only begun waits for the rest of it
         var keep = partialEnd(now, END_THINK);
         if (not this.opened) {
             let other = partialEnd(now, THINK);
+            keep = if (other > keep) { other } else { keep };
+        }
+        if (watch) {
+            let other = partialEnd(now, TOOL);
             keep = if (other > keep) { other } else { keep };
         }
         this.held = now.slice(now.len() - keep);
@@ -50,6 +73,9 @@ pub class ReasoningSplit {
     pub modifier func flush(): void {
         this.reasoning = "";
         this.content = "";
+        if (this.tools and this.held.startsWith(TOOL)) {
+            this.inside = false;
+        }
         this.put(this.held);
         this.held = "";
     }

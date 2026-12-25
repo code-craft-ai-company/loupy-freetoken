@@ -102,34 +102,60 @@ pub class Writer {
 
     ## The `n` bytes of UTF-8 at `s` as a JSON literal.
     pub func quoteBytes(s: int, n: int): void {
-        let a = this.more(6 * n + 2);
-        var at = a + 1;
-        sys.putU8(a, 34);
+        # room for all of it first, so that `s` may lie in this writer: see `quote`
+        this.more(6 * n + 2);
+        this.byte(34);
+        this.escapeBytes(s, n);
+        this.byte(34);
+    }
+
+    pub func byte(c: int): void {
+        sys.putU8(this.more(1), c);
+        this.took(1);
+    }
+
+    ## The `n` bytes of UTF-8 at `s` as they stand inside a JSON literal, escaped as Python's json.dumps does.
+    pub func escapeBytes(s: int, n: int): void {
+        # room for all of it first, so that `s` may lie in this writer: see `quote`
+        this.more(6 * n);
         var i = 0;
         while (i < n) {
-            let c = sys.getU8(s + i);
-            if (c == 34 or c == 92) {
-                sys.putU8(at, 92);
-                sys.putU8(at + 1, c);
-                at = at + 2;
-            } else if (c == 10) {
-                sys.putU8(at, 92);
-                sys.putU8(at + 1, 110);
-                at = at + 2;
-            } else if (c < 32) {
-                # \u00XX
-                sys.putU32(at, 808482140);
-                sys.putU8(at + 4, 48 + (c >> 4));
-                sys.putU8(at + 5, (if ((c & 15) < 10) { 48 } else { 87 }) + (c & 15));
-                at = at + 6;
-            } else {
-                sys.putU8(at, c);
-                at = at + 1;
-            }
+            this.escapeByte(sys.getU8(s + i));
             i = i + 1;
         }
-        sys.putU8(at, 34);
-        this.took(at + 1 - a);
+    }
+
+    ## A string as it stands inside a JSON literal.
+    pub func escape(s: string): void {
+        let n = s.byteLength();
+        var i = 0;
+        while (i < n) {
+            this.escapeByte(s.byteAt(i) as int);
+            i = i + 1;
+        }
+    }
+
+    pub func escapeByte(c: int): void {
+        if (c >= 32 and c != 34 and c != 92) {
+            this.byte(c);
+            return;
+        }
+        let short = shortEscape(c);
+        this.byte(92);
+        if (short > 0) {
+            this.byte(short);
+        } else {
+            this.text("u00");
+            this.byte(48 + (c >> 4));
+            this.byte((if ((c & 15) < 10) { 48 } else { 87 }) + (c & 15));
+        }
+    }
+
+    ## Take the first `n` bytes away.
+    pub func dropFirst(n: int): void {
+        let a = this.bytesAt();
+        sys.bytesCopy(a, a + n, this.size() - n);
+        this.took(0 - n);
     }
 
     ## Write everything to a file descriptor and start again.
@@ -137,4 +163,24 @@ pub class Writer {
         sys.fdWrite(fd, this.bytesAt(), this.size());
         this.clear();
     }
+}
+
+## The letter after the backslash for a byte that has a short escape, or 0.
+func shortEscape(c: int): int {
+    if (c == 34 or c == 92) {
+        return c;
+    }
+    if (c == 10) {
+        return 110;
+    }
+    if (c == 13) {
+        return 114;
+    }
+    if (c == 9) {
+        return 116;
+    }
+    if (c == 8) {
+        return 98;
+    }
+    return if (c == 12) { 102 } else { 0 };
 }

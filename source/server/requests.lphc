@@ -7,6 +7,7 @@ import platform.sys as sys;
 from engine.engine import (RequestError);
 from engine.sample import (SamplingParams);
 from models.model_files import (ModelFiles);
+from server.tool_calls import (toolNamed);
 from utils.json import (JsonDoc, JSON_ARRAY, JSON_FALSE, JSON_NULL, JSON_OBJECT, JSON_STRING);
 
 ## As upstream's DEFAULT_MAX_OUTPUT_TOKENS; the context ends most answers before.
@@ -43,9 +44,9 @@ pub func refuseUnported(doc: JsonDoc, r: int): void {
     if (doc.intMember(r, "n", 1) != 1) {
         throw RequestError("Only n=1 is supported");
     }
-    for (name in ["tools", "functions"]) {
-        if (doc.sizeOf(doc.member(r, name)) > 0) {
-            throw RequestError(name + " is not supported (tool calling is not ported)");
+    for (name in ["functions", "function_call"]) {
+        if (doc.hasValue(r, name)) {
+            throw RequestError(name + " is not supported; use tools/tool_choice instead");
         }
     }
     for (name in ["logit_bias", "suffix"]) {
@@ -62,6 +63,54 @@ pub func refuseUnported(doc: JsonDoc, r: int): void {
     let format = doc.member(r, "response_format");
     if (doc.kindOf(format) != JSON_NULL and doc.textMember(format, "type", "text") != "text") {
         throw RequestError("response_format json_object/json_schema is not supported (no constrained decoding)");
+    }
+}
+
+## Whether the answer to a chat request may have tool calls. Refuses `tools` and `tool_choice` of a wrong shape.
+pub func readTools(doc: JsonDoc, r: int): bool {
+    let tools = doc.member(r, "tools");
+    if (doc.kindOf(tools) != JSON_NULL and doc.kindOf(tools) != JSON_ARRAY) {
+        throw RequestError("tools must be a list");
+    }
+    var one = doc.firstOf(tools);
+    while (one >= 0) {
+        checkTool(doc, one);
+        one = doc.nextOf(one);
+    }
+    let choice = doc.member(r, "tool_choice");
+    let some = doc.sizeOf(tools) > 0;
+    if (doc.kindOf(choice) == JSON_NULL) {
+        return some;
+    }
+    if (doc.kindOf(choice) == JSON_STRING) {
+        let word = doc.textOf(choice);
+        if (word != "none" and word != "auto" and word != "required") {
+            throw RequestError("tool_choice must be none, auto, required or a function");
+        }
+        return some and word != "none";
+    }
+    let name = doc.member(doc.member(choice, "function"), "name");
+    if (doc.textMember(choice, "type", "function") != "function" or doc.kindOf(name) != JSON_STRING) {
+        throw RequestError("tool_choice must be none, auto, required or a function");
+    }
+    if (toolNamed(doc, tools, doc.textOf(name)) < 0) {
+        throw RequestError("tool_choice names a function that is not in tools");
+    }
+    return true;
+}
+
+func checkTool(doc: JsonDoc, tool: int): void {
+    let f = doc.member(tool, "function");
+    if (doc.kindOf(f) != JSON_OBJECT or doc.textMember(tool, "type", "function") != "function") {
+        throw RequestError("a tool must be an object of the type function, with a function");
+    }
+    if (doc.kindOf(doc.member(f, "name")) != JSON_STRING or doc.textMember(f, "name", "") == "") {
+        throw RequestError("the function of a tool must have a name");
+    }
+    let description = doc.kindOf(doc.member(f, "description"));
+    let parameters = doc.kindOf(doc.member(f, "parameters"));
+    if (description != JSON_NULL and description != JSON_STRING or parameters != JSON_NULL and parameters != JSON_OBJECT) {
+        throw RequestError("the description of a function must be a string and its parameters an object");
     }
 }
 
