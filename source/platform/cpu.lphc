@@ -1,0 +1,57 @@
+@mode(host.native)
+
+# Which vector instructions the processor and the system offer.
+
+## Neither of the two below.
+pub const LEVEL_PLAIN: int = 0;
+## AVX2 and FMA.
+pub const LEVEL_AVX2: int = 1;
+pub const LEVEL_AVX512: int = 2;
+
+## The registers eax, ebx, ecx, edx of a leaf of cpuid.
+@unsafe("the cpuid instruction; rbx is put back because the compiler may keep something in it")
+func cpuid(leaf: int): (int, int, int, int) {
+    var a: int = 0;
+    var b: int = 0;
+    var c: int = 0;
+    var d: int = 0;
+    asm {
+        "mov r8, rbx\n"
+        "cpuid\n"
+        "mov r9, rbx\n"
+        "mov rbx, r8\n"
+        out: a = "rax", b = "r9", c = "rcx", d = "rdx"
+        in: "rax" = leaf, "rcx" = 0
+        clobbers: ["r8"]
+    }
+    return (a, b, c, d);
+}
+
+## The register state that the system saves for a thread.
+@unsafe("the xgetbv instruction, which exists when cpuid says so")
+func savedState(): int {
+    var a: int = 0;
+    asm {
+        "xgetbv\n"
+        out: a = "rax"
+        in: "rcx" = 0
+        clobbers: ["rdx"]
+    }
+    return a;
+}
+
+pub func cpuLevel(): int {
+    let most = cpuid(0);
+    let one = cpuid(1);
+    let fma = (one.2 >> 12) & 1;
+    let saves = (one.2 >> 27) & 1;
+    if (most.0 < 7 or fma == 0 or saves == 0) {
+        return LEVEL_PLAIN;
+    }
+    let features = cpuid(7).1;
+    let state = savedState();
+    if ((features >> 16) & 1 == 1 and state & 230 == 230) {
+        return LEVEL_AVX512;
+    }
+    return if ((features >> 5) & 1 == 1 and state & 6 == 6) { LEVEL_AVX2 } else { LEVEL_PLAIN };
+}

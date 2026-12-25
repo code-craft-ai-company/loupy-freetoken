@@ -3,15 +3,24 @@
 # The arithmetic kernels, over raw addresses of float32 and bf16 data.
 # Upstream: the roles of python/freetoken/kernel/csrc/cpu_moe/kernels (the CPU expert kernels) and layers/ (norm, rotary).
 #
-# Every heavy product has one shape, `y[j] += sum over k of c[k] * row_k[j]`: the loop over j has no reduction, so clang
-# vectorises it without being allowed to reorder additions, and a result does not depend on the thread count.
+# Every heavy product has one shape, `y[t][j] += sum over i of x[t][i] * w[i][j]`, and goes through `addProduct`: register
+# tiles where the processor has AVX2 or AVX-512, a plain loop elsewhere. A row of the result depends neither on the
+# thread count nor on the rows that are computed with it.
 
 from core.math import (sqrt);
+from kernel.tiles import (tileAvx512, tileAvx2);
+from platform.cpu import (LEVEL_AVX2, LEVEL_AVX512);
 
-## Output columns of one block of a packed matrix.
-pub const BLOCK: int = 512;
-## Rows of a packed block that are widened to float32 at a time: 8 x 512 x 4 bytes stay in the L1 cache.
-pub const ROWS: int = 8;
+## Output columns of one block of a packed matrix: the columns of a tile.
+pub const BLOCK: int = 64;
+## Rows of a tile.
+pub const TILE: int = 6;
+## Inputs of a packed block that are widened to float32 at a time: 64 KB, which stay in the L2 cache.
+const DEPTH: int = 256;
+## The same for the rows of one tile only, where the widened values are used just once: they stay in the L1 cache.
+const SHORT_DEPTH: int = 64;
+## float32 values of scratch that multiplyBlock needs.
+pub const PRODUCT_SCRATCH: int = 16384;
 
 ## Widen `n` bf16 values to float32.
 pub func widenBf16(n: int, source: int, target: int): void {
@@ -23,30 +32,6 @@ pub func widenBf16(n: int, source: int, target: int): void {
     while (i < n) {
         t[i] = ((s[i] as uint32) as wrapping uint32 << 16) as uint32;
         i = i + 1;
-    }
-}
-
-## y[j] += c[0] * s[j] + ... + c[7] * s[7 * BLOCK + j], for the BLOCK columns j.
-func addRows8(y: int, c: int, s: int): void {
-    @unsafe("overlay: BLOCK float32 values")
-    var yy: buffer[float32, 512] = y;
-    @unsafe("overlay: ROWS coefficients")
-    var cc: buffer[float32, 8] = c;
-    @unsafe("overlay: ROWS x BLOCK float32 values")
-    var ss: buffer[float32, 4096] = s;
-    let c0 = cc[0];
-    let c1 = cc[1];
-    let c2 = cc[2];
-    let c3 = cc[3];
-    let c4 = cc[4];
-    let c5 = cc[5];
-    let c6 = cc[6];
-    let c7 = cc[7];
-    var j = 0;
-    while (j < 512) {
-        yy[j] = yy[j] + (((c0 * ss[j] + c1 * ss[512 + j]) + (c2 * ss[1024 + j] + c3 * ss[1536 + j]))
-            + ((c4 * ss[2048 + j] + c5 * ss[2560 + j]) + (c6 * ss[3072 + j] + c7 * ss[3584 + j])));
-        j = j + 1;
     }
 }
 
@@ -103,6 +88,42 @@ pub func addRows(rows: int, n: int, y: int, c: int, x: int, stride: int): void {
     }
 }
 
+## y[t][j] += sum over i < k of x[t][i] * w[i][j] for t < rows and j < n. Strides in float32 values.
+pub func addProduct(level: int, rows: int, n: int, k: int, x: int, xStride: int, w: int, wStride: int, y: int,
+        yStride: int): void {
+    if (k < 1) {
+        return;
+    }
+    let whole = if (level >= LEVEL_AVX2) { n / BLOCK * BLOCK } else { 0 };
+    var t = 0;
+    while (t < rows and whole > 0) {
+        let count = if (rows - t < TILE) { rows - t } else { TILE };
+        let xx = x + 4 * t * xStride;
+        var j = 0;
+        while (j < whole) {
+            let yy = y + 4 * (t * yStride + j);
+            if (level >= LEVEL_AVX512) {
+                tileAvx512(count, k, xx, 4 * xStride, w + 4 * j, 4 * wStride, yy, 4 * yStride);
+            } else {
+                tileAvx2(count, k, xx, 4 * xStride, w + 4 * j, 4 * wStride, yy, 4 * yStride);
+                if (count > 1) {
+                    # these have a quarter of the columns
+                    tileAvx2(count, k, xx, 4 * xStride, w + 4 * j + 64, 4 * wStride, yy + 64, 4 * yStride);
+                    tileAvx2(count, k, xx, 4 * xStride, w + 4 * j + 128, 4 * wStride, yy + 128, 4 * yStride);
+                    tileAvx2(count, k, xx, 4 * xStride, w + 4 * j + 192, 4 * wStride, yy + 192, 4 * yStride);
+                }
+            }
+            j = j + BLOCK;
+        }
+        t = t + count;
+    }
+    t = 0;
+    while (t < rows and whole < n) {
+        addRows(k, n - whole, y + 4 * (t * yStride + whole), x + 4 * t * xStride, w + 4 * whole, wStride);
+        t = t + 1;
+    }
+}
+
 pub func zeroFloats(n: int, y: int): void {
     @unsafe("overlay: n float32 values")
     var yy: buffer[float32, 1073741824] = y;
@@ -134,19 +155,18 @@ pub func packedBlocks(outputs: int): int {
     return (outputs + BLOCK - 1) / BLOCK;
 }
 
-## The bytes of a packed matrix. The inputs are rounded up to whole groups of ROWS, the outputs to whole blocks.
+## The bytes of a packed matrix. The outputs are rounded up to whole blocks.
 pub func packedSize(outputs: int, inputs: int, wide: bool): int {
-    return packedBlocks(outputs) * BLOCK * ((inputs + ROWS - 1) / ROWS * ROWS) * packedWidth(wide);
+    return packedBlocks(outputs) * BLOCK * inputs * packedWidth(wide);
 }
 
 ## Pack block `b` of the row-major [outputs, inputs] matrix at `source`: element (o, i) goes to row i, column o - b *
 ## BLOCK of the block. `wide` packs float32, else bf16; the source has the same width. The padding stays as it is and
 ## has to be zero.
 pub func packBlock(b: int, outputs: int, inputs: int, source: int, packed: int, wide: bool): void {
-    let rows = (inputs + ROWS - 1) / ROWS * ROWS;
     let first = b * BLOCK;
     let count = if (outputs - first < BLOCK) { outputs - first } else { BLOCK };
-    let target = packed + b * BLOCK * rows * packedWidth(wide);
+    let target = packed + b * BLOCK * inputs * packedWidth(wide);
     # squares of 32 x 32 keep both sides of the transposition in the cache
     var o0 = 0;
     while (o0 < count) {
@@ -175,7 +195,7 @@ func packSquare16(source: int, target: int, inputs: int, o0: int, o1: int, i0: i
         let row = (o - o0) * inputs;
         var i = i0;
         while (i < i1) {
-            t[i * 512 + o] = s[row + i];
+            t[i * 64 + o] = s[row + i];
             i = i + 1;
         }
         o = o + 1;
@@ -192,53 +212,72 @@ func packSquare32(source: int, target: int, inputs: int, o0: int, o1: int, i0: i
         let row = (o - o0) * inputs;
         var i = i0;
         while (i < i1) {
-            t[i * 512 + o] = s[row + i];
+            t[i * 64 + o] = s[row + i];
             i = i + 1;
         }
         o = o + 1;
     }
 }
 
-## Block `b` of y = x W^T for `tokens` rows of x. `x` holds `inputs` rounded up to ROWS values a row, the padding zero;
-## y holds whole blocks. `scratch` has room for 2 * ROWS * BLOCK float32 values.
-pub func multiplyBlock(b: int, tokens: int, inputs: int, x: int, xStride: int, y: int, yStride: int, packed: int,
-        wide: bool, scratch: int): void {
-    let rows = (inputs + ROWS - 1) / ROWS * ROWS;
-    let source = packed + b * BLOCK * rows * packedWidth(wide);
-    let column = 4 * b * BLOCK;
+## Block `b` of y = x W^T for `rows` rows of x. The rows of y are whole blocks long. `scratch` has room for
+## PRODUCT_SCRATCH float32 values.
+pub func multiplyBlock(level: int, b: int, rows: int, inputs: int, x: int, xStride: int, y: int, yStride: int,
+        packed: int, wide: bool, scratch: int): void {
+    let source = packed + b * BLOCK * inputs * packedWidth(wide);
+    let target = y + 4 * b * BLOCK;
     var t = 0;
-    while (t < tokens) {
-        zeroFloats(BLOCK, y + 4 * t * yStride + column);
+    while (t < rows) {
+        zeroFloats(BLOCK, target + 4 * t * yStride);
         t = t + 1;
     }
+    let depth = if (rows <= TILE) { SHORT_DEPTH } else { DEPTH };
     var i = 0;
-    while (i < rows) {
-        var s = source + i * BLOCK * 4;
+    while (i < inputs) {
+        let k = if (inputs - i < depth) { inputs - i } else { depth };
+        var w = source + 4 * i * BLOCK;
         if (not wide) {
-            widenBf16(ROWS * BLOCK, source + i * BLOCK * 2, scratch);
-            s = scratch;
+            widenBf16(k * BLOCK, source + 2 * i * BLOCK, scratch);
+            w = scratch;
         }
-        t = 0;
-        while (t < tokens) {
-            addRows8(y + 4 * t * yStride + column, x + 4 * (t * xStride + i), s);
-            t = t + 1;
-        }
-        i = i + ROWS;
+        addProduct(level, rows, BLOCK, k, x + 4 * i, xStride, w, BLOCK, target, yStride);
+        i = i + k;
     }
 }
 
-## The root mean square normalisation of one row, in place: x * weight / sqrt(mean(x^2) + eps).
-pub func rmsNorm(n: int, x: int, weight: int, eps: float): void {
+## The root mean square normalisation of one row, in place: x * weight / sqrt(mean(x^2) + eps). `scratch`: 32 values.
+pub func rmsNorm(n: int, x: int, weight: int, eps: float, scratch: int): void {
     @unsafe("overlay: n float32 values")
     var xx: buffer[float32, 1073741824] = x;
     @unsafe("overlay: n float32 values")
     var ww: buffer[float32, 1073741824] = weight;
-    var sum = 0.0;
+    # sixteen sums side by side, which clang keeps in vectors
+    @unsafe("overlay: 16 sums")
+    var sums: buffer[float, 16] = scratch;
+    var l = 0;
+    while (l < 16) {
+        sums[l] = 0.0;
+        l = l + 1;
+    }
     var j = 0;
+    while (j + 16 <= n) {
+        l = 0;
+        while (l < 16) {
+            let v = xx[j + l] as float;
+            sums[l] = sums[l] + v * v;
+            l = l + 1;
+        }
+        j = j + 16;
+    }
+    var sum = 0.0;
     while (j < n) {
         let v = xx[j] as float;
         sum = sum + v * v;
         j = j + 1;
+    }
+    l = 0;
+    while (l < 16) {
+        sum = sum + sums[l];
+        l = l + 1;
     }
     let scale = (1.0 / sqrt(sum / (n as float) + eps)) as float32;
     j = 0;

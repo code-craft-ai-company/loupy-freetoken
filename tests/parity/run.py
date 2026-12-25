@@ -2,7 +2,7 @@
 """Compare the port with Hugging Face transformers and tokenizers: tests/parity/run.py QWEN3_DIR [PART]...
 
 QWEN3_DIR is a dense Qwen3 checkpoint, for example Qwen/Qwen3-0.6B. The MoE cases use a small random model that
-make_moe.py writes. PART is text, sampler, moe or dense; all by default.
+make_moe.py writes. PART is products, text, sampler, moe or dense; all by default.
 Needs torch, transformers, tokenizers and jinja2, and `tools/build.sh tests/parity/probe.lphc
 build/probe` first.
 """
@@ -21,6 +21,8 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 ROOT = Path(__file__).resolve().parents[2]
 PROBE = ROOT / "build/probe"
+# the instructions that a run may use, by the levels of source/platform/cpu.lphc
+LEVELS = {-1: "best instructions", 0: "plain loops", 1: "AVX2", 2: "AVX-512"}
 failures = 0
 
 
@@ -150,11 +152,25 @@ def answers(model: Path, prompts: list[list[int]], count: int) -> list[tuple[lis
     return out
 
 
+def check_products() -> None:
+    best, *lines = probe("products")
+    wrong: dict[int, list[str]] = {level: [] for level in range(int(best) + 1)}
+    for line in lines:
+        level, rows, outputs, inputs, *errors = line.split()
+        for kind, e in zip(["float32", "bfloat16"], map(float, errors), strict=True):
+            # a sum of 600 terms in float32 is off by a few units of 2^-24 = 6e-8
+            if not 0 <= e < 3e-6:
+                wrong[int(level)].append(f"{rows} rows, {outputs} x {inputs} in {kind}: "
+                                         + ("a row depends on the others" if e < 0 else f"error {e}"))
+    for level, bad in wrong.items():
+        report(f"products with {LEVELS[level]}: {len(lines) // len(wrong)} shapes", bad)
+
+
 def check_generation(name: str, model: Path, tmp: Path, prompts, count: int, settings) -> None:
     (tmp / "ids.json").write_text(json.dumps(prompts))
     want = answers(model, prompts, count)
-    for threads, slots, chunk in settings:
-        got = probe("generate", model, tmp / "ids.json", threads, slots, chunk, count)
+    for threads, slots, chunk, level in settings:
+        got = probe("generate", model, tmp / "ids.json", threads, slots, chunk, count, level)
         wrong, cached = [], []
         for i, (line, (ids, margins)) in enumerate(zip(got, want, strict=True)):
             first, *tokens = map(int, line.split())
@@ -165,14 +181,16 @@ def check_generation(name: str, model: Path, tmp: Path, prompts, count: int, set
                              f"{margins[min(at, count - 1)]:.4f}")
         if len({t for ids, _ in want for t in ids}) < 10:
             wrong.append("the reference repeats itself too much for this to be a test")
-        report(f"{name}: threads {threads}, slots {slots or 'all'}, chunk {chunk}, cached {cached}", wrong)
+        report(f"{name}: threads {threads}, slots {slots or 'all'}, chunk {chunk}, {LEVELS[level]}, cached {cached}", wrong)
 
 
 def main() -> None:
     dense = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
-        parts = sys.argv[2:] or ["text", "sampler", "moe", "dense"]
+        parts = sys.argv[2:] or ["products", "text", "sampler", "moe", "dense"]
+        if "products" in parts:
+            check_products()
         if "text" in parts:
             check_tokenizer(dense, tmp)
             check_chat(dense, tmp)
@@ -183,8 +201,8 @@ def main() -> None:
             long = [rng.randrange(1000, 100000) for _ in range(300)]
             # the third and fourth prompt share whole pages with the second
             prompts = [long[:1], long, long[:200] + long[:40], long, long[5:70]]
-            for kind, settings in {"bfloat16": [(1, 0, 256), (4, 0, 256), (4, 7, 256), (3, 1, 50)],
-                                   "float16": [(4, 0, 256)], "float32": [(4, 5, 256)]}.items():
+            for kind, settings in {"bfloat16": [(1, 0, 256, -1), (4, 0, 256, 1), (4, 7, 256, 0), (3, 1, 50, -1)],
+                                   "float16": [(4, 0, 256, -1)], "float32": [(4, 5, 256, 1)]}.items():
                 moe = tmp / kind
                 subprocess.run([sys.executable, Path(__file__).with_name("make_moe.py"), moe, dense, kind],
                                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -192,8 +210,8 @@ def main() -> None:
         if "dense" in parts:
             tok = Tokenizer.from_file(str(dense / "tokenizer.json"))
             text = tok.encode((ROOT / "LICENSE").read_text()).ids
-            prompts = [tok.encode("The capital of France is").ids, text[:400], text[:330] + text[:30]]
-            check_generation("dense", dense, tmp, prompts, 24, [(4, 0, 256), (2, 0, 100)])
+            prompts = [tok.encode("The capital of France is").ids, text[:400], text[:330] + text[:30], text[200:1200]]
+            check_generation("dense", dense, tmp, prompts, 24, [(4, 0, 256, -1), (3, 0, 100, 1), (4, 0, 300, 0)])
     print("failed" if failures else "all passed")
     sys.exit(1 if failures else 0)
 

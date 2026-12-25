@@ -6,8 +6,11 @@
 
 import platform.sys as sys;
 from core.math import (cos, sin, pow, sqrt);
-from kernel.ops import (EXP_SCRATCH, alignedWidth, rmsNorm, rotate, softmax, addScaled, copyFloats, zeroFloats);
-from kernel.parallel import (Pool, JOB_ATTENTION);
+from kernel.ops import (EXP_SCRATCH, alignedWidth, rmsNorm, softmax, addScaled, copyFloats, zeroFloats);
+from kernel.attention import (attentionUnits, A_COUNT, A_HEADS, A_KV_HEADS, A_DIM, A_PAGE_SIZE, A_QUERIES,
+    A_QUERY_STRIDE, A_KEYS, A_VALUES, A_PAGE_TABLE, A_FIRST, A_OUT, A_OUT_STRIDE, A_SCALE, A_KEY_ROWS, A_VALUE_ROWS,
+    A_KV_STRIDE, A_QUERY_NORM, A_KEY_NORM, A_EPS, A_ROPE);
+from kernel.parallel import (Pool, JOB_ATTENTION, JOB_HEADS, ROW_GROUP);
 from models.config import (ModelConfig);
 from models.packed import (PackedMatrix, readFloats, loadVector, packsWide);
 from models.safetensors import (Checkpoint, CheckpointError, Tensor);
@@ -233,7 +236,7 @@ pub class Qwen3Model {
         }
         if (wantLogits) {
             let last = this.x + 4 * (count - 1) * stride;
-            rmsNorm(g.hidden, last, this.finalNorm, g.normEps);
+            rmsNorm(g.hidden, last, this.finalNorm, g.normEps, this.scratch);
             let head: PackedMatrix = this.head;
             head.apply(this.pool, 1, last, stride, this.logits, alignedWidth(g.vocab));
         }
@@ -242,25 +245,13 @@ pub class Qwen3Model {
     ## normed = the RMS norm of x
     func normalized(count: int, weight: int): void {
         let n = this.config.hidden;
-        let stride = 4 * alignedWidth(n);
-        let eps = this.config.normEps;
-        var t = 0;
-        while (t < count) {
-            copyFloats(n, this.normed + t * stride, this.x + t * stride);
-            rmsNorm(n, this.normed + t * stride, weight, eps);
-            t = t + 1;
-        }
+        this.pool.normalize(count, n, alignedWidth(n), this.normed, this.x, weight, this.config.normEps);
     }
 
     ## x += result
     func addResult(count: int): void {
         let n = this.config.hidden;
-        let stride = 4 * alignedWidth(n);
-        var t = 0;
-        while (t < count) {
-            addScaled(n, this.x + t * stride, 1.0 as float32, this.result + t * stride);
-            t = t + 1;
-        }
+        this.pool.add(count, n, alignedWidth(n), this.x, this.result);
     }
 
     func attention(layer: DecoderLayer, index: int, count: int, first: int, pageTable: int): void {
@@ -273,48 +264,29 @@ pub class Qwen3Model {
         layer.query.apply(pool, count, this.normed, stride, this.queries, wide);
         layer.key.apply(pool, count, this.normed, stride, this.keyRows, narrow);
         layer.value.apply(pool, count, this.normed, stride, this.valueRows, narrow);
-        let keys = this.keys + 4 * index * this.layerFloats;
-        let values = this.values + 4 * index * this.layerFloats;
-        let pageFloats = this.pageSize * dim;
-        var t = 0;
-        while (t < count) {
-            let position = first + t;
-            let table = this.rope + 4 * position * dim;
-            var h = 0;
-            while (h < g.heads) {
-                let q = this.queries + 4 * (t * wide + h * dim);
-                rmsNorm(dim, q, layer.queryNorm, g.normEps);
-                rotate(dim, q, table);
-                h = h + 1;
-            }
-            let page = sys.getI64(pageTable + 8 * (position / this.pageSize));
-            let slot = position % this.pageSize;
-            h = 0;
-            while (h < g.kvHeads) {
-                let k = this.keyRows + 4 * (t * narrow + h * dim);
-                rmsNorm(dim, k, layer.keyNorm, g.normEps);
-                rotate(dim, k, table);
-                let at = 4 * pageFloats * (page * g.kvHeads + h);
-                storeColumn(dim, k, keys + at + 4 * slot, this.pageSize);
-                copyFloats(dim, values + at + 4 * slot * dim, this.valueRows + 4 * (t * narrow + h * dim));
-                h = h + 1;
-            }
-            t = t + 1;
-        }
-        pool.setArg(0, g.heads);
-        pool.setArg(1, g.kvHeads);
-        pool.setArg(2, dim);
-        pool.setArg(3, this.pageSize);
-        pool.setArg(4, this.queries);
-        pool.setArg(5, wide);
-        pool.setArg(6, keys);
-        pool.setArg(7, values);
-        pool.setArg(8, pageTable);
-        pool.setArg(9, first);
-        pool.setArg(10, this.attended);
-        pool.setArg(11, wide);
-        pool.setFloatArg(12, 1.0 / sqrt(dim as float));
-        pool.run(JOB_ATTENTION, count * g.heads);
+        pool.setArg(A_COUNT, count);
+        pool.setArg(A_HEADS, g.heads);
+        pool.setArg(A_KV_HEADS, g.kvHeads);
+        pool.setArg(A_DIM, dim);
+        pool.setArg(A_PAGE_SIZE, this.pageSize);
+        pool.setArg(A_QUERIES, this.queries);
+        pool.setArg(A_QUERY_STRIDE, wide);
+        pool.setArg(A_KEYS, this.keys + 4 * index * this.layerFloats);
+        pool.setArg(A_VALUES, this.values + 4 * index * this.layerFloats);
+        pool.setArg(A_PAGE_TABLE, pageTable);
+        pool.setArg(A_FIRST, first);
+        pool.setArg(A_OUT, this.attended);
+        pool.setArg(A_OUT_STRIDE, wide);
+        pool.setFloatArg(A_SCALE, 1.0 / sqrt(dim as float));
+        pool.setArg(A_KEY_ROWS, this.keyRows);
+        pool.setArg(A_VALUE_ROWS, this.valueRows);
+        pool.setArg(A_KV_STRIDE, narrow);
+        pool.setArg(A_QUERY_NORM, layer.queryNorm);
+        pool.setArg(A_KEY_NORM, layer.keyNorm);
+        pool.setFloatArg(A_EPS, g.normEps);
+        pool.setArg(A_ROPE, this.rope);
+        pool.run(JOB_HEADS, (count + ROW_GROUP - 1) / ROW_GROUP);
+        pool.run(JOB_ATTENTION, attentionUnits(count, g.heads));
         layer.output.apply(pool, count, this.attended, wide, this.result, stride);
     }
 
@@ -381,19 +353,6 @@ pub class Qwen3Model {
             }
             e = e + 1;
         }
-    }
-}
-
-## Write the `n` values at `x` to every `stride`-th place from `target` on.
-func storeColumn(n: int, x: int, target: int, stride: int): void {
-    @unsafe("overlay: n float32 values")
-    var xx: buffer[float32, 1073741824] = x;
-    @unsafe("overlay: n x stride float32 values")
-    var tt: buffer[float32, 1073741824] = target;
-    var j = 0;
-    while (j < n) {
-        tt[j * stride] = xx[j];
-        j = j + 1;
     }
 }
 

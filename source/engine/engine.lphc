@@ -20,6 +20,8 @@ pub class RequestError : Exception {}
 
 pub class EngineArgs {
     pub var threads: int = 1;
+    ## The vector instructions to use, as in platform/cpu.lphc; -1 for the best.
+    pub var level: int = -1;
     ## The longest sequence, prompt and answer; also the size of the KV cache.
     pub var context: int = 4096;
     pub var chunk: int = 256;
@@ -58,7 +60,7 @@ pub class Engine {
         let checkpoint: Checkpoint = openCheckpoint(directory);
         let limit = if (args.context < config.maxPositions) { args.context } else { config.maxPositions };
         let numPages = (limit + PAGE_SIZE - 1) / PAGE_SIZE;
-        let pool = Pool(args.threads, numPages * PAGE_SIZE);
+        let pool = Pool(args.threads, numPages * PAGE_SIZE, args.level);
         var slots = args.expertSlots;
         if (slots == 0 and args.expertRate > 0.0) {
             slots = ceil((config.experts * config.moeLayers()) as float * args.expertRate) as int;

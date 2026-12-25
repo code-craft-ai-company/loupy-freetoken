@@ -16,10 +16,22 @@
 
 ## Kernels
 
-Tensors are raw addresses, not Loup objects. Every heavy product has the shape `y[j] += sum over k of c[k] * row_k[j]`.
-Its inner loop has no reduction, so clang may vectorise it without reordering additions, and results are the same for
-any number of threads. That depends on clang's `-O3`: `loup build` hands its LLVM IR to `loup-llbe`, which does not
-vectorise, so `tools/build.sh` runs the two steps itself.
+Tensors are raw addresses, not Loup objects. Every heavy product has the shape
+`y[t][j] += sum over i of x[t][i] * w[i][j]`: the weight matrices, queries by keys, and attention scores by values.
+
+- **Tiles.** `kernel/tiles.lphc` computes 6 rows of 64 columns at a time and keeps the sums in registers over all
+  inputs. Loup has no vector types, so the tiles are inline assembly, written by `tools/make_tiles.py` for AVX-512 and
+  for AVX2 with FMA. `platform/cpu.lphc` finds out at the start which of them the processor has; without either, plain
+  Loup loops do the work, much slower.
+- **Layout.** A weight matrix is packed in blocks of 64 outputs, `[input][output]`, the order in which a tile reads it.
+  bf16 weights stay bf16 and are widened to float32 a part of a block at a time, once for up to 48 tokens. A KV page
+  has 64 positions and stores its keys as `[dim][position]`, so attention needs no packing.
+- **Results.** A tile adds the products of a sum in the order of the inputs, so a row does not depend on the number of
+  threads or on the rows computed with it. It does depend on the instructions: FMA rounds once where plain loops round
+  twice.
+- **Everything else** (norms, rotary embedding, softmax, the activation) is plain Loup that clang vectorises. That needs
+  clang's `-O3`: `loup build` hands its LLVM IR to `loup-llbe`, which does not vectorise, so `tools/build.sh` runs the
+  two steps itself. These steps run on all threads as well; one thread doing them alone would hold up the rest.
 
 ## Threads
 

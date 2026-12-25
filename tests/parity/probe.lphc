@@ -4,7 +4,8 @@
 #   probe tokenize DIR FILE          documents separated by NUL; the ids of each on a line
 #   probe chat DIR FILE              a JSON array of requests; each prompt as a JSON string on a line
 #   probe jinja FILE                 a JSON array of [template, variables]; each result, or null and the error
-#   probe generate DIR FILE THREADS SLOTS CHUNK MAX_TOKENS
+#   probe products                   LEVEL ROWS OUTPUTS INPUTS and the error of the matrix product, float32 and bf16
+#   probe generate DIR FILE THREADS SLOTS CHUNK MAX_TOKENS LEVEL
 #                                    lines of ids, one engine for all; per line: cached tokens, then the greedy answer
 #   probe sample FILE COUNT TEMPERATURE TOP_K TOP_P
 #                                    float32 logits; how often each token was drawn, on a line
@@ -12,6 +13,8 @@
 import platform.sys as sys;
 from engine.engine import (Engine, EngineArgs);
 from engine.sample import (Sampler, SamplingParams);
+from kernel.ops import (PRODUCT_SCRATCH, alignedWidth, multiplyBlock, packBlock, packedBlocks, packedSize, packedWidth);
+from platform.cpu import (cpuLevel);
 from jinja.parser import (JinjaError, parseTemplate);
 from jinja.renderer import (Renderer);
 from tokenizer.bpe import (Tokenizer);
@@ -93,10 +96,104 @@ func jinja(file: string): void {
     out.print(1);
 }
 
-func generate(directory: string, file: string, threads: int, slots: int, chunk: int, most: int): void {
+## Compare y = x W^T with a plain product in double precision, for one shape: the largest difference relative to the sum
+## of the magnitudes. -1 when a row depends on the rows that are computed with it.
+func productError(level: int, rows: int, outputs: int, inputs: int, wide: bool): float {
+    let width = packedWidth(wide);
+    let w = sys.pagesAlloc(outputs * inputs * width);
+    let x = sys.pagesAlloc(4 * rows * inputs);
+    var seed = 7 * rows + 13 * outputs + inputs;
+    var i = 0;
+    while (i < outputs * inputs) {
+        seed = (seed * 1103515245 + 12345) % 2147483648;
+        if (wide) {
+            sys.putF32(w + 4 * i, (seed / 65536 % 2001 - 1000) as float / 700.0);
+        } else {
+            # the upper half of a float32 between -4 and 4
+            sys.putU16(w + 2 * i, (seed / 65536 % 2) * 32768 + 15000 + seed / 1024 % 1500);
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < rows * inputs) {
+        seed = (seed * 1103515245 + 12345) % 2147483648;
+        sys.putF32(x + 4 * i, (seed / 65536 % 2001 - 1000) as float / 300.0);
+        i = i + 1;
+    }
+    let packed = sys.pagesAlloc(packedSize(outputs, inputs, wide));
+    let stride = alignedWidth(outputs);
+    let y = sys.pagesAlloc(4 * rows * stride);
+    let alone = sys.pagesAlloc(4 * stride);
+    let scratch = sys.pagesAlloc(4 * PRODUCT_SCRATCH);
+    let one = sys.pagesAlloc(8);
+    var worst = 0.0;
+    var b = 0;
+    while (b < packedBlocks(outputs)) {
+        packBlock(b, outputs, inputs, w, packed, wide);
+        multiplyBlock(level, b, rows, inputs, x, inputs, y, stride, packed, wide, scratch);
+        b = b + 1;
+    }
+    var t = 0;
+    while (t < rows) {
+        b = 0;
+        while (b < packedBlocks(outputs)) {
+            multiplyBlock(level, b, 1, inputs, x + 4 * t * inputs, inputs, alone, stride, packed, wide, scratch);
+            b = b + 1;
+        }
+        var o = 0;
+        while (o < outputs) {
+            var sum = 0.0;
+            var size = 0.0;
+            i = 0;
+            while (i < inputs) {
+                var v = 0.0;
+                if (wide) {
+                    v = sys.getF32(w + 4 * (o * inputs + i));
+                } else {
+                    sys.putU32(one, sys.getU16(w + 2 * (o * inputs + i)) << 16);
+                    v = sys.getF32(one);
+                }
+                let term = v * sys.getF32(x + 4 * (t * inputs + i));
+                sum = sum + term;
+                size = size + (if (term < 0.0) { 0.0 - term } else { term });
+                i = i + 1;
+            }
+            let got = sys.getF32(y + 4 * (t * stride + o));
+            if (got != sys.getF32(alone + 4 * o)) {
+                return -1.0;
+            }
+            let off = if (got > sum) { got - sum } else { sum - got };
+            if (off / (size + 0.000001) > worst) {
+                worst = off / (size + 0.000001);
+            }
+            o = o + 1;
+        }
+        t = t + 1;
+    }
+    return worst;
+}
+
+func products(): void {
+    let best = cpuLevel();
+    println(best);
+    var level = 0;
+    while (level <= best) {
+        for (rows in [1, 2, 3, 4, 5, 6, 7, 11, 12, 50]) {
+            for (outputs in [1, 63, 64, 65, 200]) {
+                for (inputs in [1, 7, 64, 72, 257, 600]) {
+                    println(i"{$ level $} {$ rows $} {$ outputs $} {$ inputs $} {$ productError(level, rows, outputs, inputs, true) $} {$ productError(level, rows, outputs, inputs, false) $}");
+                }
+            }
+        }
+        level = level + 1;
+    }
+}
+
+func generate(directory: string, file: string, threads: int, slots: int, chunk: int, most: int, level: int): void {
     let args = EngineArgs();
     safe {
         args.threads = threads;
+        args.level = level;
         args.expertSlots = slots;
         args.chunk = chunk;
     }
@@ -170,10 +267,12 @@ func main(): int {
         chat(a[1], a[2]);
     } else if (what == "jinja") {
         jinja(a[1]);
+    } else if (what == "products") {
+        products();
     } else if (what == "sample") {
         sample(a[1], a[2].toInt(), float.parse(a[3]), a[4].toInt(), float.parse(a[5]));
     } else {
-        generate(a[1], a[2], a[3].toInt(), a[4].toInt(), a[5].toInt(), a[6].toInt());
+        generate(a[1], a[2], a[3].toInt(), a[4].toInt(), a[5].toInt(), a[6].toInt(), a[7].toInt());
     }
     exit(0);
     return 0;

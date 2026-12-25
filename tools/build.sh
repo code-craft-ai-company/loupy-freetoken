@@ -2,10 +2,11 @@
 # Build one native program: tools/build.sh [entry [output]], by default source/cli.lphc -> build/ft.
 #
 # This runs the two steps of `loup build` by hand. `loup build` hands the program's LLVM IR to loup-llbe, which does
-# not vectorise; the kernels are plain loops that depend on it (docs/design.md, "Kernels").
+# not vectorise; the loops outside of the assembly tiles depend on it (docs/design.md, "Kernels").
 #
 # ARCH is what the program may use: x86-64-v4 (AVX-512) or x86-64-v3 (AVX2), by default the best that this machine has.
 # Give ARCH=x86-64-v3 for a program that also runs on others, and ARCH=x86-64 for processors without AVX2.
+# The matrix tiles are not affected: they are chosen when the program starts.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 . tools/env.sh

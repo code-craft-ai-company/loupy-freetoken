@@ -9,15 +9,23 @@
 
 import platform.sys as sys;
 from platform.threads import (atomicAdd, atomicLoad, futexSleep, futexWakeAll, spinPause);
-from kernel.ops import (BLOCK, ROWS, packBlock, packedBlocks, multiplyBlock, gateSilu, softmax, addRows, zeroFloats);
+from platform.cpu import (cpuLevel);
+from kernel.attention import (attentionTile, headRow);
+from kernel.ops import (BLOCK, PRODUCT_SCRATCH, TILE, addScaled, copyFloats, packBlock, packedBlocks, multiplyBlock,
+    gateSilu, rmsNorm);
 
 pub const JOB_PACK: int = 1;
 pub const JOB_MULTIPLY: int = 2;
 pub const JOB_ATTENTION: int = 3;
 pub const JOB_SILU: int = 4;
+pub const JOB_NORM: int = 5;
+pub const JOB_ADD: int = 6;
+pub const JOB_HEADS: int = 7;
 
-# Rows of x that one unit of a multiplication takes.
-const TOKEN_GROUP: int = 32;
+# Rows of x that one unit of a multiplication takes: they share the widened weights.
+const TOKEN_GROUP: int = 48;
+# Rows that one unit of the light jobs takes; a pass of one token does them without waking a thread.
+pub const ROW_GROUP: int = 8;
 
 # The shared block. The words that threads write are on cache lines of their own.
 const GENERATION: int = 0;
@@ -25,6 +33,7 @@ const NEXT_UNIT: int = 64;
 const RUNNING: int = 128;
 const JOB: int = 192;
 const UNITS: int = 200;
+const LEVEL: int = 208;
 const ARGS: int = 256;
 
 # How often a waiting thread looks before it sleeps; some 50 microseconds, longer than the gap between two jobs.
@@ -34,75 +43,58 @@ func arg(state: int, i: int): int {
     return sys.getI64(state + ARGS + 8 * i);
 }
 
-func attentionUnit(state: int, unit: int, scratch: int): void {
-    let heads = arg(state, 0);
-    let kvHeads = arg(state, 1);
-    let dim = arg(state, 2);
-    let pageSize = arg(state, 3);
-    let queries = arg(state, 4);
-    let queryStride = arg(state, 5);
-    let keys = arg(state, 6);
-    let values = arg(state, 7);
-    let pageTable = arg(state, 8);
-    let firstPosition = arg(state, 9);
-    let out = arg(state, 10);
-    let outStride = arg(state, 11);
-    let scale = sys.getF64(state + ARGS + 8 * 12);
-
-    let t = unit / heads;
-    let h = unit % heads;
-    let kv = h * kvHeads / heads;
-    let count = firstPosition + t + 1;
-    let q = queries + 4 * (t * queryStride + h * dim);
-    let scores = scratch + 4 * 2 * ROWS * BLOCK;
-    # a page holds its keys as [head][dim][position] and its values as [head][position][dim]
-    let pageFloats = pageSize * dim;
-    let pages = (count + pageSize - 1) / pageSize;
-    zeroFloats(pages * pageSize, scores);
-    var p = 0;
-    while (p < pages) {
-        let at = 4 * pageFloats * (sys.getI64(pageTable + 8 * p) * kvHeads + kv);
-        addRows(dim, pageSize, scores + 4 * p * pageSize, q, keys + at, pageSize);
-        p = p + 1;
+func rowOfJob(state: int, job: int, t: int, scratch: int): void {
+    if (job == JOB_HEADS) {
+        headRow(state + ARGS, t, scratch);
+        return;
     }
-    scaleFloats(count, scores, scale as float32);
-    softmax(count, scores, scratch);
-    let target = out + 4 * (t * outStride + h * dim);
-    zeroFloats(dim, target);
-    p = 0;
-    while (p < pages) {
-        let at = 4 * pageFloats * (sys.getI64(pageTable + 8 * p) * kvHeads + kv);
-        let left = count - p * pageSize;
-        addRows(if (left < pageSize) { left } else { pageSize }, dim, target, scores + 4 * p * pageSize, values + at, dim);
-        p = p + 1;
-    }
-}
-
-func scaleFloats(n: int, x: int, c: float32): void {
-    @unsafe("overlay: n float32 values")
-    var xx: buffer[float32, 1073741824] = x;
-    var j = 0;
-    while (j < n) {
-        xx[j] = xx[j] * c;
-        j = j + 1;
+    let n = arg(state, 1);
+    let at = 4 * t * arg(state, 2);
+    if (job == JOB_NORM) {
+        copyFloats(n, arg(state, 3) + at, arg(state, 4) + at);
+        rmsNorm(n, arg(state, 3) + at, arg(state, 5), sys.getF64(state + ARGS + 8 * 6), scratch);
+    } else {
+        addScaled(n, arg(state, 3) + at, 1.0 as float32, arg(state, 4) + at);
     }
 }
 
 func runUnit(state: int, job: int, unit: int, scratch: int): void {
+    let level = sys.getI64(state + LEVEL);
     if (job == JOB_MULTIPLY) {
-        let tokens = arg(state, 0);
+        let rows = arg(state, 0);
         let blocks = arg(state, 8);
-        let first = unit / blocks * TOKEN_GROUP;
-        let count = if (tokens - first < TOKEN_GROUP) { tokens - first } else { TOKEN_GROUP };
-        multiplyBlock(unit % blocks, count, arg(state, 1), arg(state, 2) + 4 * first * arg(state, 3), arg(state, 3),
-            arg(state, 4) + 4 * first * arg(state, 5), arg(state, 5), arg(state, 6), arg(state, 7) != 0, scratch);
+        let share = arg(state, 9);
+        let parts = (blocks + share - 1) / share;
+        let first = unit / parts * TOKEN_GROUP;
+        let count = if (rows - first < TOKEN_GROUP) { rows - first } else { TOKEN_GROUP };
+        var b = unit % parts * share;
+        let end = if (blocks - b < share) { blocks } else { b + share };
+        while (b < end) {
+            multiplyBlock(level, b, count, arg(state, 1), arg(state, 2) + 4 * first * arg(state, 3), arg(state, 3),
+                arg(state, 4) + 4 * first * arg(state, 5), arg(state, 5), arg(state, 6), arg(state, 7) != 0, scratch);
+            b = b + 1;
+        }
     } else if (job == JOB_ATTENTION) {
-        attentionUnit(state, unit, scratch);
+        attentionTile(level, state + ARGS, unit, scratch);
+    } else if (job == JOB_NORM or job == JOB_ADD or job == JOB_HEADS) {
+        # argument 0 is the number of rows, for all three
+        var t = unit * ROW_GROUP;
+        let end = if (arg(state, 0) - t < ROW_GROUP) { arg(state, 0) } else { t + ROW_GROUP };
+        while (t < end) {
+            rowOfJob(state, job, t, scratch);
+            t = t + 1;
+        }
     } else if (job == JOB_SILU) {
         let stride = 4 * arg(state, 1);
         gateSilu(arg(state, 0), arg(state, 2) + unit * stride, arg(state, 3) + unit * stride, scratch);
     } else if (job == JOB_PACK) {
-        packBlock(unit, arg(state, 0), arg(state, 1), arg(state, 2), arg(state, 3), arg(state, 4) != 0);
+        var b = 8 * unit;
+        let blocks = packedBlocks(arg(state, 0));
+        let end = if (blocks - b < 8) { blocks } else { b + 8 };
+        while (b < end) {
+            packBlock(b, arg(state, 0), arg(state, 1), arg(state, 2), arg(state, 3), arg(state, 4) != 0);
+            b = b + 1;
+        }
     }
 }
 
@@ -143,11 +135,14 @@ pub class Pool {
     let scratch: int;
     var handles: list[ThreadHandle[int]] = [];
 
-    ## `longest`: the most positions that attention looks back on.
-    new(threads: int, longest: int) {
+    ## `longest`: the most positions that attention looks back on. `level`: the vector instructions to use, one of
+    ## platform/cpu.lphc, or -1 for the best that this machine has.
+    new(threads: int, longest: int, level: int) {
         this.threads = threads;
         this.state = sys.pagesAlloc(4096);
-        let each = 4 * (2 * ROWS * BLOCK + longest + 4096);
+        let each = 4 * (PRODUCT_SCRATCH + TILE * (longest + BLOCK) + 4096);
+        let best = cpuLevel();
+        sys.putI64(this.state + LEVEL, if (level < 0 or level > best) { best } else { level });
         this.scratch = sys.pagesAlloc(each * threads);
         var i = 1;
         while (i < threads) {
@@ -173,14 +168,15 @@ pub class Pool {
         sys.putI64(s + JOB, job);
         sys.putI64(s + UNITS, units);
         sys.putI64(s + NEXT_UNIT, 0);
-        if (this.threads > 1) {
+        let alone = this.threads == 1 or units == 1;
+        if (not alone) {
             # every worker checks in, also when no unit is left for it, so the block is free again afterwards
             sys.putI64(s + RUNNING, this.threads - 1);
             atomicAdd(s + GENERATION, 1);
             futexWakeAll(s + GENERATION);
         }
         takeUnits(s, this.scratch);
-        while (this.threads > 1 and atomicLoad(s + RUNNING) != 0) {
+        while (not alone and atomicLoad(s + RUNNING) != 0) {
             spinPause();
         }
     }
@@ -198,7 +194,12 @@ pub class Pool {
         this.setArg(6, packed);
         this.setArg(7, if (wide) { 1 } else { 0 });
         this.setArg(8, blocks);
-        this.run(JOB_MULTIPLY, blocks * ((tokens + TOKEN_GROUP - 1) / TOKEN_GROUP));
+        # about four units a thread, so that one that is late holds up little; at most 8 blocks, which is 512 outputs
+        let groups = (tokens + TOKEN_GROUP - 1) / TOKEN_GROUP;
+        let even = blocks * groups / (4 * this.threads);
+        let share = if (even < 1) { 1 } else if (even > 8) { 8 } else { even };
+        this.setArg(9, share);
+        this.run(JOB_MULTIPLY, (blocks + share - 1) / share * groups);
     }
 
     pub func pack(outputs: int, inputs: int, source: int, packed: int, wide: bool): void {
@@ -207,7 +208,29 @@ pub class Pool {
         this.setArg(2, source);
         this.setArg(3, packed);
         this.setArg(4, if (wide) { 1 } else { 0 });
-        this.run(JOB_PACK, packedBlocks(outputs));
+        this.run(JOB_PACK, (packedBlocks(outputs) + 7) / 8);
+    }
+
+    ## y[t] = the RMS norm of x[t], for rows of `n` values
+    pub func normalize(tokens: int, n: int, stride: int, y: int, x: int, weight: int, eps: float): void {
+        this.setArg(0, tokens);
+        this.setArg(1, n);
+        this.setArg(2, stride);
+        this.setArg(3, y);
+        this.setArg(4, x);
+        this.setArg(5, weight);
+        this.setFloatArg(6, eps);
+        this.run(JOB_NORM, (tokens + ROW_GROUP - 1) / ROW_GROUP);
+    }
+
+    ## y[t] += x[t]
+    pub func add(tokens: int, n: int, stride: int, y: int, x: int): void {
+        this.setArg(0, tokens);
+        this.setArg(1, n);
+        this.setArg(2, stride);
+        this.setArg(3, y);
+        this.setArg(4, x);
+        this.run(JOB_ADD, (tokens + ROW_GROUP - 1) / ROW_GROUP);
     }
 
     ## up[t][j] *= silu(gate[t][j])

@@ -27,8 +27,8 @@ sh loup-install.sh --version 1.36.1 --no-modify-path
 tools/build.sh
 ```
 
-This writes `build/ft` for the vector instructions of this machine. `ARCH=x86-64-v3 tools/build.sh` makes one that runs
-on any processor with AVX2.
+This writes `build/ft` for this machine. `ARCH=x86-64-v3 tools/build.sh` makes one that runs on any processor with AVX2,
+and still uses AVX-512 for the matrix products where it finds it.
 
 ## Using it
 
@@ -51,14 +51,16 @@ front of it before you give it another `--host`.
 
 ## Speed
 
-Qwen3-0.6B (bf16) on 4 virtual processors of a 2.1 GHz Xeon with AVX-512:
+Qwen3-0.6B (bf16) on 4 virtual processors of a 2.1 GHz Xeon with AVX-512 and AMX, a shared machine whose speed varies by
+some 15 %:
 
 | | this port | PyTorch, float32 | PyTorch, bf16 |
 | --- | --- | --- | --- |
-| prompt of 1001 tokens | 10.3 s | 3.24 s | 1.33 s |
-| each further token | 87-91 ms | 109 ms | 94 ms |
+| prompt of 970 tokens | 2.9-3.5 s | 2.8-3.2 s | 1.2-1.4 s |
+| each further token | 53-60 ms | 100-104 ms | 67-81 ms |
 
-Generating is about as fast as PyTorch. Reading a prompt is 3 to 8 times slower, and is the first thing to improve.
+The port computes in float32. PyTorch's bf16 is faster on prompts because it multiplies with AMX, which rounds the
+activations to bf16 as well; the port does not use AMX.
 
 ## Testing
 

@@ -19,6 +19,10 @@ const SYS_BIND: int = 49;
 const SYS_LISTEN: int = 50;
 const SYS_SETSOCKOPT: int = 54;
 const SYS_RECVFROM: int = 45;
+const SYS_MADVISE: int = 28;
+const MADV_HUGEPAGE: int = 14;
+# Bytes from which on an allocation asks for large pages.
+const HUGE_FROM: int = 4194304;
 const SYS_SYSINFO: int = 99;
 const SYS_GETRANDOM: int = 318;
 const EAGAIN_RESULT: int = -11;
@@ -103,6 +107,10 @@ pub func pagesAlloc(size: int): int {
     let a = syscall6(SYS_MMAP, 0, if (size > 0) { size } else { 4096 }, 3, 16418, -1, 0);
     if (a < 0 and a > -4096) {
         throw FreeTokenError(i"out of memory: the system refused {$ size $} bytes");
+    }
+    if (size >= HUGE_FROM) {
+        # large pages where the system has them; a refusal changes nothing but the speed
+        syscall6(SYS_MADVISE, a, size, MADV_HUGEPAGE, 0, 0, 0);
     }
     return a;
 }

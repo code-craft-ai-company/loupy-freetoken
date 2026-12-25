@@ -1,0 +1,145 @@
+@mode(host.native)
+
+# Attention over the paged KV storage: the work of one thread.
+# Upstream: the role of python/freetoken/attention, for the CPU.
+#
+# A page holds, for every head, its keys as [dim][position] and its values as [position][dim]. So both products of
+# attention, queries by keys and scores by values, have the shape of kernel/ops, and go through the same tiles for
+# several queries at a time.
+
+import platform.sys as sys;
+from kernel.ops import (PRODUCT_SCRATCH, TILE, addProduct, copyFloats, rmsNorm, rotate, softmax, zeroFloats);
+
+# The arguments of the two jobs, as words. `A_COUNT` to `A_FIRST` belong to both.
+pub const A_COUNT: int = 0;
+pub const A_HEADS: int = 1;
+pub const A_KV_HEADS: int = 2;
+pub const A_DIM: int = 3;
+pub const A_PAGE_SIZE: int = 4;
+pub const A_QUERIES: int = 5;
+pub const A_QUERY_STRIDE: int = 6;
+pub const A_KEYS: int = 7;
+pub const A_VALUES: int = 8;
+pub const A_PAGE_TABLE: int = 9;
+pub const A_FIRST: int = 10;
+pub const A_OUT: int = 11;
+pub const A_OUT_STRIDE: int = 12;
+pub const A_SCALE: int = 13;
+pub const A_KEY_ROWS: int = 14;
+pub const A_VALUE_ROWS: int = 15;
+pub const A_KV_STRIDE: int = 16;
+pub const A_QUERY_NORM: int = 17;
+pub const A_KEY_NORM: int = 18;
+pub const A_EPS: int = 19;
+pub const A_ROPE: int = 20;
+
+pub func attentionUnits(count: int, heads: int): int {
+    return (count + TILE - 1) / TILE * heads;
+}
+
+## Unit `unit`: one head for the tokens of one tile. Every token sees the positions up to its own.
+pub func attentionTile(level: int, args: int, unit: int, scratch: int): void {
+    let count = sys.getI64(args + 8 * A_COUNT);
+    let kvHeads = sys.getI64(args + 8 * A_KV_HEADS);
+    let dim = sys.getI64(args + 8 * A_DIM);
+    let pageSize = sys.getI64(args + 8 * A_PAGE_SIZE);
+    let queryStride = sys.getI64(args + 8 * A_QUERY_STRIDE);
+    let pageTable = sys.getI64(args + 8 * A_PAGE_TABLE);
+    let outStride = sys.getI64(args + 8 * A_OUT_STRIDE);
+    let scale = sys.getF64(args + 8 * A_SCALE) as float32;
+
+    let tiles = (count + TILE - 1) / TILE;
+    let h = unit / tiles;
+    let t0 = unit % tiles * TILE;
+    let rows = if (count - t0 < TILE) { count - t0 } else { TILE };
+    let kv = h * kvHeads / sys.getI64(args + 8 * A_HEADS);
+    # the positions that the last token of the tile sees; the token before it sees one less
+    let seen = sys.getI64(args + 8 * A_FIRST) + t0 + rows;
+    let pages = (seen + pageSize - 1) / pageSize;
+    let width = pages * pageSize;
+    let scores = scratch + 4 * PRODUCT_SCRATCH;
+    let queries = sys.getI64(args + 8 * A_QUERIES) + 4 * (t0 * queryStride + h * dim);
+    let keys = sys.getI64(args + 8 * A_KEYS);
+    zeroFloats(rows * width, scores);
+    var p = 0;
+    while (p < pages) {
+        let at = 4 * pageSize * dim * (sys.getI64(pageTable + 8 * p) * kvHeads + kv);
+        addProduct(level, rows, pageSize, dim, queries, queryStride, keys + at, pageSize, scores + 4 * p * pageSize, width);
+        p = p + 1;
+    }
+    let out = sys.getI64(args + 8 * A_OUT) + 4 * (t0 * outStride + h * dim);
+    var t = 0;
+    while (t < rows) {
+        let row = scores + 4 * t * width;
+        let own = seen - rows + t + 1;
+        scaleFloats(own, row, scale);
+        softmax(own, row, scratch);
+        # later positions, of which some hold nothing yet, get no weight
+        zeroFloats(width - own, row + 4 * own);
+        zeroFloats(dim, out + 4 * t * outStride);
+        t = t + 1;
+    }
+    let values = sys.getI64(args + 8 * A_VALUES);
+    p = 0;
+    while (p < pages) {
+        let at = 4 * pageSize * dim * (sys.getI64(pageTable + 8 * p) * kvHeads + kv);
+        let left = seen - p * pageSize;
+        addProduct(level, rows, dim, if (left < pageSize) { left } else { pageSize }, scores + 4 * p * pageSize, width,
+            values + at, dim, out, outStride);
+        p = p + 1;
+    }
+}
+
+func scaleFloats(n: int, x: int, c: float32): void {
+    @unsafe("overlay: n float32 values")
+    var xx: buffer[float32, 1073741824] = x;
+    var j = 0;
+    while (j < n) {
+        xx[j] = xx[j] * c;
+        j = j + 1;
+    }
+}
+
+## Token `t` before attention: normalise and rotate its queries and keys, and store its keys and values in its page.
+pub func headRow(args: int, t: int, scratch: int): void {
+    let kvHeads = sys.getI64(args + 8 * A_KV_HEADS);
+    let dim = sys.getI64(args + 8 * A_DIM);
+    let pageSize = sys.getI64(args + 8 * A_PAGE_SIZE);
+    let kvStride = sys.getI64(args + 8 * A_KV_STRIDE);
+    let eps = sys.getF64(args + 8 * A_EPS);
+    let position = sys.getI64(args + 8 * A_FIRST) + t;
+    let table = sys.getI64(args + 8 * A_ROPE) + 4 * position * dim;
+    var h = 0;
+    while (h < sys.getI64(args + 8 * A_HEADS)) {
+        let q = sys.getI64(args + 8 * A_QUERIES) + 4 * (t * sys.getI64(args + 8 * A_QUERY_STRIDE) + h * dim);
+        rmsNorm(dim, q, sys.getI64(args + 8 * A_QUERY_NORM), eps, scratch);
+        rotate(dim, q, table);
+        h = h + 1;
+    }
+    let page = sys.getI64(sys.getI64(args + 8 * A_PAGE_TABLE) + 8 * (position / pageSize));
+    let slot = position % pageSize;
+    h = 0;
+    while (h < kvHeads) {
+        let k = sys.getI64(args + 8 * A_KEY_ROWS) + 4 * (t * kvStride + h * dim);
+        rmsNorm(dim, k, sys.getI64(args + 8 * A_KEY_NORM), eps, scratch);
+        rotate(dim, k, table);
+        let at = 4 * pageSize * dim * (page * kvHeads + h);
+        storeColumn(dim, k, sys.getI64(args + 8 * A_KEYS) + at + 4 * slot, pageSize);
+        copyFloats(dim, sys.getI64(args + 8 * A_VALUES) + at + 4 * slot * dim,
+            sys.getI64(args + 8 * A_VALUE_ROWS) + 4 * (t * kvStride + h * dim));
+        h = h + 1;
+    }
+}
+
+## Write the `n` values at `x` to every `stride`-th place from `target` on.
+func storeColumn(n: int, x: int, target: int, stride: int): void {
+    @unsafe("overlay: n float32 values")
+    var xx: buffer[float32, 1073741824] = x;
+    @unsafe("overlay: n x stride float32 values")
+    var tt: buffer[float32, 1073741824] = target;
+    var j = 0;
+    while (j < n) {
+        tt[j * stride] = xx[j];
+        j = j + 1;
+    }
+}
