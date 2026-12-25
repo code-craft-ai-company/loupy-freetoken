@@ -1,0 +1,62 @@
+@mode(host.native)
+
+# Atomic words and futexes at raw addresses, and the number of processors: what kernel/parallel builds its pool from.
+
+import platform.sys as sys;
+
+const SYS_FUTEX: int = 202;
+const SYS_GETAFFINITY: int = 204;
+const FUTEX_WAIT_PRIVATE: int = 128;
+const FUTEX_WAKE_PRIVATE: int = 129;
+
+## Add `v` to the word at `a`; the value before.
+@unsafe("an atomic instruction on raw memory")
+pub func atomicAdd(a: int, v: int): int {
+    var before: int = 0;
+    asm {
+        "lock xadd qword ptr [rdi], rax"
+        out: before = "rax"
+        in: "rdi" = a, "rax" = v
+        clobbers: ["memory", "cc"]
+    }
+    return before;
+}
+
+## Read the word at `a`, ordered with every other atomic.
+pub func atomicLoad(a: int): int {
+    return atomicAdd(a, 0);
+}
+
+@unsafe("the pause instruction")
+pub func spinPause(): void {
+    asm {
+        "pause"
+    }
+}
+
+## Sleep while the low 32 bits of the word at `a` are those of `expected`. May return early.
+pub func futexSleep(a: int, expected: int): void {
+    sys.syscall6(SYS_FUTEX, a, FUTEX_WAIT_PRIVATE, expected & 4294967295, 0, 0, 0);
+}
+
+pub func futexWakeAll(a: int): void {
+    sys.syscall6(SYS_FUTEX, a, FUTEX_WAKE_PRIVATE, 2147483647, 0, 0, 0);
+}
+
+## How many processors this process may run on.
+pub func processorCount(): int {
+    let mask = sys.pagesAlloc(4096);
+    let n = sys.syscall6(SYS_GETAFFINITY, 0, 1024, mask, 0, 0, 0);
+    var count = 0;
+    var i = 0;
+    while (i < n) {
+        var b = sys.getU8(mask + i);
+        while (b != 0) {
+            count = count + (b & 1);
+            b = b >> 1;
+        }
+        i = i + 1;
+    }
+    sys.pagesFree(mask, 4096);
+    return if (count > 0) { count } else { 1 };
+}

@@ -1,0 +1,133 @@
+@mode(host.native)
+
+# Turns tokens into text while they arrive: holds back half a character and what may become a stop string.
+# Upstream: python/freetoken/tokenizer/detokenize.py. That decodes a window of tokens twice and compares; with the
+# bytes of each token at hand, cutting at a character boundary does the same.
+
+import platform.sys as sys;
+from tokenizer.bpe import (Tokenizer);
+
+pub class TextStream {
+    let tokenizer: Tokenizer;
+    let stops: list[string];
+    var data: int = 0;
+    var room: int = 4096;
+    var size: int = 0;
+    var sent: int = 0;
+    ## Whether a stop string appeared; the text ends before it.
+    pub var stopped: bool = false;
+
+    new(tokenizer: Tokenizer, stops: list[string]) {
+        this.tokenizer = tokenizer;
+        this.stops = stops;
+        this.data = sys.pagesAlloc(4096);
+    }
+
+    pub modifier func release(): void {
+        if (this.data != 0) {
+            sys.pagesFree(this.data, this.room);
+            this.data = 0;
+        }
+    }
+
+    ## Add a token; the text that is certain now, often "".
+    pub modifier func push(id: int): string {
+        let n = this.tokenizer.tokenLength(id);
+        if (this.stopped or n == 0 or this.tokenizer.isSpecial(id)) {
+            return "";
+        }
+        if (this.size + n > this.room) {
+            let larger = 2 * (this.size + n);
+            let moved = sys.pagesAlloc(larger);
+            sys.bytesCopy(moved, this.data, this.size);
+            sys.pagesFree(this.data, this.room);
+            this.data = moved;
+            this.room = larger;
+        }
+        sys.bytesCopy(this.data + this.size, this.tokenizer.tokenBytes(id), n);
+        this.size = this.size + n;
+        let stop = this.stopAt();
+        if (stop >= 0) {
+            this.stopped = true;
+            this.size = stop;
+            return this.upTo(stop);
+        }
+        return this.upTo(this.certainEnd());
+    }
+
+    ## The end of the answer: the text that was held back.
+    pub modifier func flush(): string {
+        return this.upTo(this.size);
+    }
+
+    modifier func upTo(end: int): string {
+        if (end <= this.sent) {
+            return "";
+        }
+        let text = sys.stringLoad(this.data + this.sent, end - this.sent);
+        this.sent = end;
+        return text;
+    }
+
+    ## Where the first stop string begins, or -1. Text that was sent cannot be part of one: `certainEnd` held it back.
+    func stopAt(): int {
+        var i = this.sent;
+        while (i < this.size) {
+            for (s in this.stops) {
+                let n = s.byteLength();
+                if (n <= this.size - i and sys.bytesEqualString(this.data + i, n, s)) {
+                    return i;
+                }
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    func certainEnd(): int {
+        # a character that is not complete yet
+        var end = this.size;
+        var back = 1;
+        while (back <= 3 and back <= this.size - this.sent) {
+            let c = sys.getU8(this.data + this.size - back);
+            if (c >= 192) {
+                let length = if (c >= 240) { 4 } else if (c >= 224) { 3 } else { 2 };
+                if (length > back) {
+                    end = this.size - back;
+                }
+                break;
+            }
+            if (c < 128) {
+                break;
+            }
+            back = back + 1;
+        }
+        # the beginning of a stop string
+        var i = this.sent;
+        while (i < end) {
+            for (s in this.stops) {
+                if (this.begins(i, s)) {
+                    return i;
+                }
+            }
+            i = i + 1;
+        }
+        return end;
+    }
+
+    ## Whether the text from `at` to its end is the beginning of `s`.
+    func begins(at: int, s: string): bool {
+        let n = this.size - at;
+        if (n >= s.byteLength()) {
+            return false;
+        }
+        var k = 0;
+        while (k < n) {
+            if (sys.getU8(this.data + at + k) != (s.byteAt(k) as int)) {
+                return false;
+            }
+            k = k + 1;
+        }
+        return true;
+    }
+}

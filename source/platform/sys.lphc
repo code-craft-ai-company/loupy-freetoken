@@ -1,0 +1,345 @@
+@mode(host.native)
+
+# The operating system: Linux x86-64 system calls, raw memory, files, sockets, clocks. Only this module and
+# platform/threads talk to the system. An address is an int; nothing here checks one.
+
+pub class FreeTokenError : Exception {}
+
+const SYS_READ: int = 0;
+const SYS_WRITE: int = 1;
+const SYS_OPEN: int = 2;
+const SYS_CLOSE: int = 3;
+const SYS_LSEEK: int = 8;
+const SYS_MMAP: int = 9;
+const SYS_MUNMAP: int = 11;
+const SYS_SOCKET: int = 41;
+const SYS_ACCEPT: int = 43;
+const SYS_SENDTO: int = 44;
+const SYS_BIND: int = 49;
+const SYS_LISTEN: int = 50;
+const SYS_SETSOCKOPT: int = 54;
+const SYS_RECVFROM: int = 45;
+const SYS_SYSINFO: int = 99;
+const SYS_GETRANDOM: int = 318;
+const EAGAIN_RESULT: int = -11;
+const EINTR_RESULT: int = -4;
+
+@unsafe("a system call of the Linux kernel")
+pub func syscall6(n: int, a: int, b: int, c: int, d: int, e: int, f: int): int {
+    var ret: int = 0;
+    asm {
+        "syscall"
+        out: ret = "rax"
+        in: "rax" = n, "rdi" = a, "rsi" = b, "rdx" = c, "r10" = d, "r8" = e, "r9" = f
+        clobbers: ["rcx", "r11", "memory"]
+    }
+    return ret;
+}
+
+## A call with up to four arguments, made again when a signal interrupts it: its result, or a negative errno.
+func syscallRetry(n: int, a: int, b: int, c: int, d: int): int {
+    while (true) {
+        let r = syscall6(n, a, b, c, d, 0, 0);
+        if (r != EINTR_RESULT) {
+            return r;
+        }
+    }
+    return 0;
+}
+
+# --- raw memory ------------------------------------------------------------
+
+pub func getU8(a: int): int {
+    return Volatile[uint8].at(a).read() as int;
+}
+
+pub func getU16(a: int): int {
+    return Volatile[uint16].at(a).read() as int;
+}
+
+pub func getU32(a: int): int {
+    return Volatile[uint32].at(a).read() as int;
+}
+
+pub func getI64(a: int): int {
+    return Volatile[int].at(a).read();
+}
+
+pub func getF32(a: int): float {
+    return Volatile[float32].at(a).read() as float;
+}
+
+pub func getF64(a: int): float {
+    return Volatile[float].at(a).read();
+}
+
+pub func putU8(a: int, v: int): void {
+    Volatile[uint8].at(a).write((v & 255) as uint8);
+}
+
+pub func putU16(a: int, v: int): void {
+    Volatile[uint16].at(a).write((v & 65535) as uint16);
+}
+
+pub func putU32(a: int, v: int): void {
+    Volatile[uint32].at(a).write((v & 4294967295) as uint32);
+}
+
+pub func putI64(a: int, v: int): void {
+    Volatile[int].at(a).write(v);
+}
+
+pub func putF32(a: int, v: float): void {
+    Volatile[float32].at(a).write(v as float32);
+}
+
+pub func putF64(a: int, v: float): void {
+    Volatile[float].at(a).write(v);
+}
+
+## Zeroed pages from the system. They cost nothing until they are touched.
+pub func pagesAlloc(size: int): int {
+    # PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE
+    let a = syscall6(SYS_MMAP, 0, if (size > 0) { size } else { 4096 }, 3, 16418, -1, 0);
+    if (a < 0 and a > -4096) {
+        throw FreeTokenError(i"out of memory: the system refused {$ size $} bytes");
+    }
+    return a;
+}
+
+pub func pagesFree(a: int, size: int): void {
+    syscall6(SYS_MUNMAP, a, if (size > 0) { size } else { 4096 }, 0, 0, 0, 0);
+}
+
+## The main memory of the machine in bytes.
+pub func memoryTotal(): int {
+    let block = pagesAlloc(4096);
+    syscall6(SYS_SYSINFO, block, 0, 0, 0, 0, 0);
+    let total = getI64(block + 32) * getU32(block + 104);
+    pagesFree(block, 4096);
+    return total;
+}
+
+## A random number that is not negative.
+pub func randomInt(): int {
+    let block = pagesAlloc(4096);
+    syscallRetry(SYS_GETRANDOM, block, 8, 0, 0);
+    let v = getI64(block) & 9223372036854775807;
+    pagesFree(block, 4096);
+    return v;
+}
+
+pub func bytesCopy(target: int, source: int, n: int): void {
+    var i = 0;
+    while (i + 8 <= n) {
+        putI64(target + i, getI64(source + i));
+        i = i + 8;
+    }
+    while (i < n) {
+        putU8(target + i, getU8(source + i));
+        i = i + 1;
+    }
+}
+
+pub func bytesZero(target: int, n: int): void {
+    var i = 0;
+    while (i + 8 <= n) {
+        putI64(target + i, 0);
+        i = i + 8;
+    }
+    while (i < n) {
+        putU8(target + i, 0);
+        i = i + 1;
+    }
+}
+
+# --- strings ---------------------------------------------------------------
+
+## Copy the UTF-8 bytes of `s` to `a`; how many they were.
+pub func stringStore(a: int, s: string): int {
+    let n = s.byteLength();
+    var i = 0;
+    while (i < n) {
+        putU8(a + i, s.byteAt(i) as int);
+        i = i + 1;
+    }
+    return n;
+}
+
+## The string of the `n` bytes at `a`. Bytes that are not UTF-8 become U+FFFD.
+pub func stringLoad(a: int, n: int): string {
+    if (n <= 0) {
+        return "";
+    }
+    var out: list[int] = [];
+    var i = 0;
+    while (i < n) {
+        out.push(getU8(a + i));
+        i = i + 1;
+    }
+    let raw = bytesFromInts(out);
+    let text: string = raw.decode();
+    return text;
+}
+
+## Whether the `n` bytes at `a` are the bytes of `s`.
+pub func bytesEqualString(a: int, n: int, s: string): bool {
+    if (n != s.byteLength()) {
+        return false;
+    }
+    var i = 0;
+    while (i < n) {
+        if (getU8(a + i) != (s.byteAt(i) as int)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+# --- files -----------------------------------------------------------------
+
+func openReadOnly(path: string): int {
+    let n = path.byteLength();
+    let c = pagesAlloc(n + 1);
+    stringStore(c, path);
+    # O_RDONLY | O_CLOEXEC
+    let fd = syscallRetry(SYS_OPEN, c, 524288, 0, 0);
+    pagesFree(c, n + 1);
+    return fd;
+}
+
+pub func fileExists(path: string): bool {
+    let fd = openReadOnly(path);
+    if (fd < 0) {
+        return false;
+    }
+    syscall6(SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+    return true;
+}
+
+## Map a file for reading: (address, size). The pages come from the page cache on demand, so a checkpoint larger than
+## memory can be mapped.
+pub func fileMap(path: string): (int, int) {
+    let fd = openReadOnly(path);
+    if (fd < 0) {
+        throw FreeTokenError(i"cannot open {$ path $} (errno {$ 0 - fd $})");
+    }
+    let size = syscall6(SYS_LSEEK, fd, 0, 2, 0, 0, 0);
+    if (size <= 0) {
+        syscall6(SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+        throw FreeTokenError(i"{$ path $} is empty or not a regular file");
+    }
+    # PROT_READ, MAP_PRIVATE
+    let a = syscall6(SYS_MMAP, 0, size, 1, 2, fd, 0);
+    syscall6(SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+    if (a < 0 and a > -4096) {
+        throw FreeTokenError(i"cannot map {$ path $} (errno {$ 0 - a $})");
+    }
+    return (a, size);
+}
+
+## Write all `n` bytes at `a` to a descriptor; false when it is closed.
+pub func fdWrite(fd: int, a: int, n: int): bool {
+    var done = 0;
+    while (done < n) {
+        let r = syscallRetry(SYS_WRITE, fd, a + done, n - done, 0);
+        if (r <= 0) {
+            return false;
+        }
+        done = done + r;
+    }
+    return true;
+}
+
+pub func fdWriteString(fd: int, s: string): bool {
+    let n = s.byteLength();
+    if (n == 0) {
+        return true;
+    }
+    let a = pagesAlloc(n);
+    stringStore(a, s);
+    let ok = fdWrite(fd, a, n);
+    pagesFree(a, n);
+    return ok;
+}
+
+# --- sockets ---------------------------------------------------------------
+
+## A TCP socket that listens on an IPv4 address given as its four numbers.
+pub func socketListen(a: int, b: int, c: int, d: int, port: int): int {
+    # AF_INET, SOCK_STREAM | SOCK_CLOEXEC
+    let fd = syscall6(SYS_SOCKET, 2, 524289, 0, 0, 0, 0);
+    if (fd < 0) {
+        throw FreeTokenError(i"cannot make a socket (errno {$ 0 - fd $})");
+    }
+    let block = pagesAlloc(4096);
+    putU32(block + 64, 1);
+    # SOL_SOCKET, SO_REUSEADDR
+    syscall6(SYS_SETSOCKOPT, fd, 1, 2, block + 64, 4, 0);
+    putU16(block, 2);
+    putU8(block + 2, port >> 8);
+    putU8(block + 3, port);
+    putU8(block + 4, a);
+    putU8(block + 5, b);
+    putU8(block + 6, c);
+    putU8(block + 7, d);
+    var r = syscall6(SYS_BIND, fd, block, 16, 0, 0, 0);
+    if (r >= 0) {
+        r = syscall6(SYS_LISTEN, fd, 128, 0, 0, 0, 0);
+    }
+    pagesFree(block, 4096);
+    if (r < 0) {
+        syscall6(SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+        throw FreeTokenError(i"cannot listen on port {$ port $} (errno {$ 0 - r $})");
+    }
+    return fd;
+}
+
+## The next connection, or a negative errno. Reads and writes on it give up after `seconds` without progress, so that
+## a silent client cannot hold a server that serves one connection at a time.
+pub func socketAccept(fd: int, seconds: int): int {
+    let c = syscallRetry(SYS_ACCEPT, fd, 0, 0, 0);
+    if (c < 0) {
+        return c;
+    }
+    let block = pagesAlloc(4096);
+    putI64(block, seconds);
+    # SOL_SOCKET, SO_RCVTIMEO and SO_SNDTIMEO; IPPROTO_TCP, TCP_NODELAY
+    syscall6(SYS_SETSOCKOPT, c, 1, 20, block, 16, 0);
+    syscall6(SYS_SETSOCKOPT, c, 1, 21, block, 16, 0);
+    putU32(block + 64, 1);
+    syscall6(SYS_SETSOCKOPT, c, 6, 1, block + 64, 4, 0);
+    pagesFree(block, 4096);
+    return c;
+}
+
+## Whether the peer closed the connection. Does not wait and takes nothing from the stream.
+pub func socketGone(fd: int): bool {
+    let block = pagesAlloc(4096);
+    # MSG_PEEK | MSG_DONTWAIT
+    let r = syscall6(SYS_RECVFROM, fd, block, 1, 66, 0, 0);
+    pagesFree(block, 4096);
+    return r == 0 or r < 0 and r != EAGAIN_RESULT and r != EINTR_RESULT;
+}
+
+pub func fdRead(fd: int, a: int, n: int): int {
+    return syscallRetry(SYS_READ, fd, a, n, 0);
+}
+
+pub func fdClose(fd: int): void {
+    syscall6(SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+}
+
+## Send all `n` bytes at `a`; false when the peer is gone. MSG_NOSIGNAL: a closed connection must not end the process.
+pub func socketSend(fd: int, a: int, n: int): bool {
+    var done = 0;
+    while (done < n) {
+        let r = syscallRetry(SYS_SENDTO, fd, a + done, n - done, 16384);
+        if (r <= 0) {
+            return false;
+        }
+        done = done + r;
+    }
+    return true;
+}

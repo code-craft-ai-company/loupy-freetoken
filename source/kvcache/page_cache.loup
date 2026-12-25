@@ -1,0 +1,231 @@
+@mode(host.dual)
+
+# KV pages: which are free, which a request owns, and which hold a prefix that a later request can reuse.
+# Upstream: python/freetoken/kvcache/radix_cache.py (RadixPrefixCache) and the page allocator of
+# python/freetoken/scheduler/cache.py (CacheManager).
+#
+# Upstream's radix tree keeps runs of pages in a node and splits a node at a page boundary. Here a node is one page and
+# its number is the page's, so nothing is ever split and the tree is a few arrays. Matches are the same. Eviction takes
+# the least recently used leaf in both, but a page at a time here where upstream drops a whole run.
+
+pub class PageCacheError : Exception {}
+
+const PAGE_FREE: int = 0;
+const PAGE_OWNED: int = 1;
+const PAGE_CACHED: int = 2;
+const NONE: int = -1;
+
+pub class PageCache {
+    pub let pageSize: int;
+    pub let numPages: int;
+    # the root of the tree is the node after the last page
+    let root: int;
+    var state: list[int] = [];
+    var parent: list[int] = [];
+    var child: list[int] = [];
+    var sibling: list[int] = [];
+    var users: list[int] = [];
+    var stamp: list[int] = [];
+    # the tokens of page p are at p * pageSize; only cached pages have them
+    var tokens: list[int] = [];
+    var freePages: list[int] = [];
+    var clock: int = 0;
+
+    new(numPages: int, pageSize: int) {
+        this.numPages = numPages;
+        this.pageSize = pageSize;
+        this.root = numPages;
+        var i = 0;
+        while (i <= numPages) {
+            this.state.push(PAGE_FREE);
+            this.parent.push(NONE);
+            this.child.push(NONE);
+            this.sibling.push(NONE);
+            this.users.push(0);
+            this.stamp.push(0);
+            i = i + 1;
+        }
+        i = numPages - 1;
+        while (i >= 0) {
+            this.freePages.push(i);
+            i = i - 1;
+        }
+        i = 0;
+        while (i < numPages * pageSize) {
+            this.tokens.push(0);
+            i = i + 1;
+        }
+    }
+
+    pub func freeCount(): int {
+        return this.freePages.len();
+    }
+
+    ## Pages that hold a prefix no request uses now.
+    pub func evictableCount(): int {
+        var n = 0;
+        var p = 0;
+        while (p < this.numPages) {
+            if (this.state[p] == PAGE_CACHED and this.users[p] == 0) {
+                n = n + 1;
+            }
+            p = p + 1;
+        }
+        return n;
+    }
+
+    ## The child of `node` whose page holds the tokens from `at` on, or -1.
+    func childWith(node: int, ids: list[int], at: int): int {
+        var c = this.child[node];
+        while (c != NONE) {
+            let base = c * this.pageSize;
+            var i = 0;
+            while (i < this.pageSize and this.tokens[base + i] == ids[at + i]) {
+                i = i + 1;
+            }
+            if (i == this.pageSize) {
+                return c;
+            }
+            c = this.sibling[c];
+        }
+        return NONE;
+    }
+
+    ## The pages of the longest cached prefix of the first `limit` tokens, now in use by the caller, who gives them back
+    ## with `finish`.
+    pub modifier func matchPrefix(ids: list[int], limit: int): list[int] {
+        var pages: list[int] = [];
+        this.clock = this.clock + 1;
+        var node = this.root;
+        var at = 0;
+        while (at + this.pageSize <= limit) {
+            let next = this.childWith(node, ids, at);
+            if (next == NONE) {
+                break;
+            }
+            this.users[next] = this.users[next] + 1;
+            this.stamp[next] = this.clock;
+            pages.push(next);
+            node = next;
+            at = at + this.pageSize;
+        }
+        return pages;
+    }
+
+    ## A page for the caller alone. Evicts a cached prefix when no page is free; throws when every page is in use.
+    pub modifier func allocate(): int {
+        if (this.freePages.len() == 0) {
+            this.evictOne();
+        }
+        let page = this.freePages[this.freePages.len() - 1];
+        this.freePages.pop();
+        this.state[page] = PAGE_OWNED;
+        return page;
+    }
+
+    modifier func evictOne(): void {
+        var best = NONE;
+        var p = 0;
+        while (p < this.numPages) {
+            if (this.state[p] == PAGE_CACHED and this.users[p] == 0 and this.child[p] == NONE
+                    and (best == NONE or this.stamp[p] < this.stamp[best])) {
+                best = p;
+            }
+            p = p + 1;
+        }
+        if (best == NONE) {
+            throw PageCacheError("the KV cache is full");
+        }
+        let up = this.parent[best];
+        if (this.child[up] == best) {
+            this.child[up] = this.sibling[best];
+        } else {
+            var c = this.child[up];
+            while (this.sibling[c] != best) {
+                c = this.sibling[c];
+            }
+            this.sibling[c] = this.sibling[best];
+        }
+        this.giveBack(best);
+    }
+
+    modifier func giveBack(page: int): void {
+        this.state[page] = PAGE_FREE;
+        this.parent[page] = NONE;
+        this.sibling[page] = NONE;
+        this.freePages.push(page);
+    }
+
+    ## End a request. `pages` are its pages in order, the first `matched` of them from `matchPrefix`; the KV of the first
+    ## `length` tokens of `ids` is in them. Whole pages stay as a prefix for later requests, the rest is free again.
+    pub modifier func finish(ids: list[int], length: int, pages: list[int], matched: int): void {
+        this.clock = this.clock + 1;
+        var i = 0;
+        while (i < matched) {
+            this.users[pages[i]] = this.users[pages[i]] - 1;
+            i = i + 1;
+        }
+        var node = this.root;
+        i = 0;
+        while (i < pages.len()) {
+            let page = pages[i];
+            let at = i * this.pageSize;
+            if (at + this.pageSize <= length) {
+                let known = this.childWith(node, ids, at);
+                if (known == NONE) {
+                    var k = 0;
+                    while (k < this.pageSize) {
+                        this.tokens[page * this.pageSize + k] = ids[at + k];
+                        k = k + 1;
+                    }
+                    this.state[page] = PAGE_CACHED;
+                    this.parent[page] = node;
+                    this.child[page] = NONE;
+                    this.sibling[page] = this.child[node];
+                    this.child[node] = page;
+                    node = page;
+                } else {
+                    if (known != page) {
+                        # another request computed the same page first
+                        this.giveBack(page);
+                    }
+                    node = known;
+                }
+                this.stamp[node] = this.clock;
+            } else if (this.state[page] == PAGE_OWNED) {
+                this.giveBack(page);
+            }
+            i = i + 1;
+        }
+    }
+
+    ## Every page is free, owned or in the tree under a cached parent, exactly once. For tests.
+    pub func consistent(): bool {
+        var inTree = 0;
+        var node = 0;
+        while (node <= this.numPages) {
+            var c = this.child[node];
+            while (c != NONE) {
+                if (this.parent[c] != node or this.state[c] != PAGE_CACHED or this.users[c] < 0) {
+                    return false;
+                }
+                inTree = inTree + 1;
+                c = this.sibling[c];
+            }
+            node = node + 1;
+        }
+        var cached = 0;
+        var free = 0;
+        var p = 0;
+        while (p < this.numPages) {
+            if (this.state[p] == PAGE_CACHED) {
+                cached = cached + 1;
+            }
+            if (this.state[p] == PAGE_FREE) {
+                free = free + 1;
+            }
+            p = p + 1;
+        }
+        return inTree == cached and free == this.freePages.len();
+    }
+}

@@ -1,0 +1,7 @@
+/build/
+/.temp/
+/.loup-cache/
+/models/
+/.venv/
+__pycache__/
+*.ltrace

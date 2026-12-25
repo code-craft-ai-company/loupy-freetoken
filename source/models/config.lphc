@@ -1,0 +1,156 @@
+@mode(host.native)
+
+# What the engine needs of config.json, for the Qwen3 family.
+# Upstream: python/freetoken/models/config.py, models/qwen3/config.py, models/qwen3_moe/config.py.
+#
+# A setting that changes the arithmetic and is not implemented is an error, never ignored.
+
+import platform.sys as sys;
+from utils.json import (JsonDoc, jsonFile, JSON_NUMBER, JSON_ARRAY);
+
+pub class ConfigError : Exception {}
+
+pub class ModelConfig {
+    pub var modelType: string = "";
+    pub var layers: int = 0;
+    pub var heads: int = 0;
+    pub var kvHeads: int = 0;
+    pub var headDim: int = 0;
+    pub var hidden: int = 0;
+    pub var intermediate: int = 0;
+    pub var vocab: int = 0;
+    pub var maxPositions: int = 0;
+    pub var normEps: float = 0.0;
+    pub var ropeTheta: float = 0.0;
+    pub var tiedEmbeddings: bool = false;
+    pub var experts: int = 0;
+    pub var expertsPerToken: int = 0;
+    pub var expertIntermediate: int = 0;
+    pub var normTopK: bool = false;
+    pub var sparseStep: int = 1;
+    pub var denseLayers: list[int] = [];
+    pub var stopTokens: list[int] = [];
+
+    ## Whether a layer's MLP is a mixture of experts.
+    pub func isMoe(layer: int): bool {
+        return this.experts > 0 and (layer + 1) % this.sparseStep == 0 and not this.denseLayers.contains(layer);
+    }
+
+    pub func moeLayers(): int {
+        var n = 0;
+        var i = 0;
+        while (i < this.layers) {
+            if (this.isMoe(i)) {
+                n = n + 1;
+            }
+            i = i + 1;
+        }
+        return n;
+    }
+
+    ## Fill the fields from a parsed config.json.
+    pub modifier func read(doc: JsonDoc): void {
+        this.modelType = doc.textMember(0, "model_type", "");
+        if (this.modelType != "qwen3" and this.modelType != "qwen3_moe") {
+            throw ConfigError(i"model_type '{$ this.modelType $}' is not ported yet; served: qwen3, qwen3_moe");
+        }
+        if (doc.hasValue(0, "quantization_config")) {
+            throw ConfigError("quantized checkpoints are not ported yet; use the BF16 one");
+        }
+        if (doc.boolMember(0, "attention_bias", false) or doc.boolMember(0, "use_sliding_window", false)) {
+            throw ConfigError("attention_bias and use_sliding_window are not ported yet");
+        }
+        if (doc.textMember(0, "hidden_act", "silu") != "silu") {
+            throw ConfigError("only the silu activation is ported");
+        }
+        this.layers = this.need(doc, "num_hidden_layers");
+        this.heads = this.need(doc, "num_attention_heads");
+        this.kvHeads = doc.intMember(0, "num_key_value_heads", this.heads);
+        this.hidden = this.need(doc, "hidden_size");
+        this.headDim = doc.intMember(0, "head_dim", this.hidden / this.heads);
+        this.intermediate = this.need(doc, "intermediate_size");
+        this.vocab = this.need(doc, "vocab_size");
+        this.maxPositions = this.need(doc, "max_position_embeddings");
+        this.normEps = doc.floatMember(0, "rms_norm_eps", 0.000001);
+        this.tiedEmbeddings = doc.boolMember(0, "tie_word_embeddings", false);
+        if (this.kvHeads <= 0 or this.heads % this.kvHeads != 0 or this.headDim <= 0 or this.headDim % 2 != 0) {
+            throw ConfigError("the attention heads of config.json do not fit together");
+        }
+        this.readRope(doc);
+        if (this.modelType == "qwen3_moe") {
+            this.experts = doc.intMember(0, "num_local_experts", doc.intMember(0, "num_experts", 0));
+            this.expertsPerToken = doc.intMember(0, "num_experts_per_tok", 0);
+            this.expertIntermediate = doc.intMember(0, "moe_intermediate_size", 0);
+            this.normTopK = doc.boolMember(0, "norm_topk_prob", false);
+            this.sparseStep = doc.intMember(0, "decoder_sparse_step", 1);
+            if (this.experts > 0 and (this.expertsPerToken < 1 or this.expertsPerToken > this.experts
+                    or this.expertIntermediate < 1 or this.sparseStep < 1)) {
+                throw ConfigError("the expert settings of config.json do not fit together");
+            }
+            var d = doc.firstOf(doc.member(0, "mlp_only_layers"));
+            while (d >= 0) {
+                this.denseLayers.push(doc.intOf(d));
+                d = doc.nextOf(d);
+            }
+        }
+        this.addStops(doc);
+    }
+
+    func need(doc: JsonDoc, name: string): int {
+        let v = doc.intMember(0, name, 0);
+        if (v <= 0) {
+            throw ConfigError(i"config.json has no usable {$ name $}");
+        }
+        return v;
+    }
+
+    modifier func readRope(doc: JsonDoc): void {
+        # transformers 5 moved rope_theta into rope_parameters
+        let old = doc.member(0, "rope_scaling");
+        let parameters = if (doc.hasValue(0, "rope_parameters")) { doc.member(0, "rope_parameters") } else { old };
+        let kind = doc.textMember(parameters, "rope_type", doc.textMember(parameters, "type", "default"));
+        if (kind != "default") {
+            throw ConfigError(i"rope type '{$ kind $}' is not ported yet");
+        }
+        this.ropeTheta = doc.floatMember(0, "rope_theta", doc.floatMember(parameters, "rope_theta", 0.0));
+        if (this.ropeTheta <= 0.0) {
+            throw ConfigError("config.json has no rope_theta");
+        }
+    }
+
+    ## eos_token_id is a number or a list, in config.json and in generation_config.json.
+    pub modifier func addStops(doc: JsonDoc): void {
+        let v = doc.member(0, "eos_token_id");
+        if (doc.kindOf(v) == JSON_NUMBER) {
+            this.addStop(doc.intOf(v));
+        } else if (doc.kindOf(v) == JSON_ARRAY) {
+            var e = doc.firstOf(v);
+            while (e >= 0) {
+                this.addStop(doc.intOf(e));
+                e = doc.nextOf(e);
+            }
+        }
+    }
+
+    modifier func addStop(id: int): void {
+        if (not this.stopTokens.contains(id)) {
+            this.stopTokens.push(id);
+        }
+    }
+}
+
+pub func loadConfig(directory: string): ModelConfig {
+    let config = ModelConfig();
+    let doc = jsonFile(directory + "/config.json");
+    safe {
+        config.read(doc);
+    }
+    let generation = directory + "/generation_config.json";
+    if (sys.fileExists(generation)) {
+        let more = jsonFile(generation);
+        safe {
+            config.addStops(more);
+        }
+    }
+    return config;
+}

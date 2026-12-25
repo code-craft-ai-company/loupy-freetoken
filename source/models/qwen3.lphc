@@ -1,0 +1,445 @@
+@mode(host.native)
+
+# Qwen3 and Qwen3-MoE: a chunk of tokens of one sequence in, the logits of its last token out.
+# Upstream: python/freetoken/models/qwen3/model.py, models/qwen3_moe/{model,attention,moe}.py, layers/moe.py, and the
+# paged KV storage of kvcache/mha_pool.py.
+
+import platform.sys as sys;
+from core.math import (cos, sin, pow, sqrt);
+from kernel.ops import (alignedWidth, rmsNorm, rotate, softmax, addScaled, copyFloats, zeroFloats);
+from kernel.parallel import (Pool, JOB_ATTENTION);
+from models.config import (ModelConfig);
+from models.packed import (PackedMatrix, readFloats, loadVector, packsWide);
+from models.safetensors import (Checkpoint, CheckpointError, Tensor);
+from moe.expert_cache import (ExpertCache);
+
+class DecoderLayer {
+    pub let inputNorm: int;
+    pub let postNorm: int;
+    pub let queryNorm: int;
+    pub let keyNorm: int;
+    pub let query: PackedMatrix;
+    pub let key: PackedMatrix;
+    pub let value: PackedMatrix;
+    pub let output: PackedMatrix;
+    # gate, up and down of a dense MLP, or the router of a mixture of experts
+    pub let mlp: list[PackedMatrix];
+    # the place of this layer among the MoE layers, -1 for a dense one
+    pub let moeIndex: int;
+
+    new(inputNorm: int, postNorm: int, queryNorm: int, keyNorm: int, query: PackedMatrix, key: PackedMatrix,
+            value: PackedMatrix, output: PackedMatrix, mlp: list[PackedMatrix], moeIndex: int) {
+        this.inputNorm = inputNorm;
+        this.postNorm = postNorm;
+        this.queryNorm = queryNorm;
+        this.keyNorm = keyNorm;
+        this.query = query;
+        this.key = key;
+        this.value = value;
+        this.output = output;
+        this.mlp = mlp;
+        this.moeIndex = moeIndex;
+    }
+}
+
+func packedOf(pool: Pool, c: Checkpoint, name: string, rows: int, columns: int): PackedMatrix {
+    let t: Tensor = c.tensor(name, rows, columns);
+    let m = PackedMatrix(pool, t);
+    return m;
+}
+
+func vectorOf(c: Checkpoint, name: string, n: int): int {
+    let t: Tensor = c.tensor(name, 1, n);
+    return loadVector(t);
+}
+
+func loadLayer(pool: Pool, c: Checkpoint, g: ModelConfig, i: int, moeIndex: int): DecoderLayer {
+    let at = i"model.layers.{$ i $}.";
+    let wide = g.heads * g.headDim;
+    let narrow = g.kvHeads * g.headDim;
+    var mlp: list[PackedMatrix] = [];
+    if (moeIndex >= 0) {
+        let gate = packedOf(pool, c, at + "mlp.gate.weight", g.experts, g.hidden);
+        mlp.push(gate);
+    } else {
+        let gate = packedOf(pool, c, at + "mlp.gate_proj.weight", g.intermediate, g.hidden);
+        let up = packedOf(pool, c, at + "mlp.up_proj.weight", g.intermediate, g.hidden);
+        let down = packedOf(pool, c, at + "mlp.down_proj.weight", g.hidden, g.intermediate);
+        mlp.push(gate);
+        mlp.push(up);
+        mlp.push(down);
+    }
+    let inputNorm = vectorOf(c, at + "input_layernorm.weight", g.hidden);
+    let postNorm = vectorOf(c, at + "post_attention_layernorm.weight", g.hidden);
+    let queryNorm = vectorOf(c, at + "self_attn.q_norm.weight", g.headDim);
+    let keyNorm = vectorOf(c, at + "self_attn.k_norm.weight", g.headDim);
+    let query = packedOf(pool, c, at + "self_attn.q_proj.weight", wide, g.hidden);
+    let key = packedOf(pool, c, at + "self_attn.k_proj.weight", narrow, g.hidden);
+    let value = packedOf(pool, c, at + "self_attn.v_proj.weight", narrow, g.hidden);
+    let output = packedOf(pool, c, at + "self_attn.o_proj.weight", g.hidden, wide);
+    let layer = DecoderLayer(inputNorm, postNorm, queryNorm, keyNorm, query, key, value, output, mlp, moeIndex);
+    return layer;
+}
+
+func expertSources(c: Checkpoint, g: ModelConfig): list[Tensor] {
+    var sources: list[Tensor] = [];
+    var i = 0;
+    while (i < g.layers) {
+        var e = 0;
+        while (g.isMoe(i) and e < g.experts) {
+            let at = i"model.layers.{$ i $}.mlp.experts.{$ e $}.";
+            let gate: Tensor = c.tensor(at + "gate_proj.weight", g.expertIntermediate, g.hidden);
+            let up: Tensor = c.tensor(at + "up_proj.weight", g.expertIntermediate, g.hidden);
+            let down: Tensor = c.tensor(at + "down_proj.weight", g.hidden, g.expertIntermediate);
+            sources.push(gate);
+            sources.push(up);
+            sources.push(down);
+            e = e + 1;
+        }
+        i = i + 1;
+    }
+    return sources;
+}
+
+## All experts have to be of one width, because every slot is.
+func checkSameWidth(sources: list[Tensor]): void {
+    var i = 0;
+    while (i < sources.len()) {
+        let t: Tensor = sources[i];
+        let first: Tensor = sources[0];
+        if (packsWide(t) != packsWide(first)) {
+            throw CheckpointError("the experts of the checkpoint mix BF16 with other types");
+        }
+        i = i + 1;
+    }
+}
+
+pub class Qwen3Model {
+    pub let config: ModelConfig;
+    pub let chunk: int;
+    pub let pageSize: int;
+    let pool: Pool;
+    let embedding: Tensor;
+    let head: PackedMatrix;
+    let finalNorm: int;
+    var layers: list[DecoderLayer] = [];
+    var experts: list[ExpertCache] = [];
+    let keys: int;
+    let values: int;
+    # the KV of one layer, in float32 values
+    let layerFloats: int;
+    let rope: int;
+    # activations, `chunk` rows each
+    let x: int;
+    let normed: int;
+    let queries: int;
+    let keyRows: int;
+    let valueRows: int;
+    let attended: int;
+    let middle: int;
+    let middle2: int;
+    let result: int;
+    let gathered: int;
+    let router: int;
+    let picks: int;
+    let pickWeights: int;
+    ## The logits of the last forward pass: `config.vocab` float32 values.
+    pub let logits: int;
+
+    ## `chunk`: the most tokens of one pass. `positions`: the longest sequence. `expertSlots` and
+    ## `expertBytes`: see ExpertCache.
+    new(pool: Pool, c: Checkpoint, g: ModelConfig, chunk: int, pageSize: int, numPages: int, positions: int,
+            expertSlots: int, expertBytes: int) {
+        this.pool = pool;
+        this.config = g;
+        this.chunk = chunk;
+        this.pageSize = pageSize;
+        let embedding: Tensor = c.tensor("model.embed_tokens.weight", g.vocab, g.hidden);
+        this.embedding = embedding;
+        this.head = packedOf(pool, c, if (g.tiedEmbeddings) { "model.embed_tokens.weight" } else { "lm_head.weight" },
+            g.vocab, g.hidden);
+        this.finalNorm = vectorOf(c, "model.norm.weight", g.hidden);
+        var moe = 0;
+        var i = 0;
+        while (i < g.layers) {
+            var index = -1;
+            if (g.isMoe(i)) {
+                index = moe;
+                moe = moe + 1;
+            }
+            let layer = loadLayer(pool, c, g, i, index);
+            this.layers.push(layer);
+            i = i + 1;
+        }
+        if (moe > 0) {
+            let sources = expertSources(c, g);
+            checkSameWidth(sources);
+            let cache = ExpertCache(sources, g.experts, g.expertIntermediate, g.hidden, expertSlots, expertBytes);
+            this.experts.push(cache);
+        }
+        this.layerFloats = numPages * pageSize * g.kvHeads * g.headDim;
+        this.keys = sys.pagesAlloc(4 * g.layers * numPages * pageSize * g.kvHeads * g.headDim);
+        this.values = sys.pagesAlloc(4 * g.layers * numPages * pageSize * g.kvHeads * g.headDim);
+        this.rope = ropeTable(positions, g.headDim, g.ropeTheta);
+        let hidden = 4 * chunk * alignedWidth(g.hidden);
+        this.x = sys.pagesAlloc(hidden);
+        this.normed = sys.pagesAlloc(hidden);
+        this.result = sys.pagesAlloc(hidden);
+        this.gathered = sys.pagesAlloc(hidden);
+        this.queries = sys.pagesAlloc(4 * chunk * alignedWidth(g.heads * g.headDim));
+        this.attended = sys.pagesAlloc(4 * chunk * alignedWidth(g.heads * g.headDim));
+        this.keyRows = sys.pagesAlloc(4 * chunk * alignedWidth(g.kvHeads * g.headDim));
+        this.valueRows = sys.pagesAlloc(4 * chunk * alignedWidth(g.kvHeads * g.headDim));
+        let widest = if (g.intermediate > g.expertIntermediate) { g.intermediate } else { g.expertIntermediate };
+        this.middle = sys.pagesAlloc(4 * chunk * alignedWidth(widest));
+        this.middle2 = sys.pagesAlloc(4 * chunk * alignedWidth(widest));
+        this.router = sys.pagesAlloc(4 * chunk * alignedWidth(g.experts + 1));
+        this.picks = sys.pagesAlloc(8 * chunk * (g.expertsPerToken + 1));
+        this.pickWeights = sys.pagesAlloc(4 * chunk * (g.expertsPerToken + 1));
+        this.logits = sys.pagesAlloc(4 * alignedWidth(g.vocab));
+    }
+
+    ## The expert cache; a list because a dense model has none.
+    pub func expertCaches(): list[ExpertCache] {
+        return this.experts;
+    }
+
+    ## Run `count` tokens (int words at `ids`) at positions `first`, `first` + 1, ...; `pageTable` holds the KV page of
+    ## every `pageSize` positions of the sequence. With `wantLogits` the last token's logits are computed.
+    pub func forward(ids: int, count: int, first: int, pageTable: int, wantLogits: bool): void {
+        let g: ModelConfig = this.config;
+        let stride = alignedWidth(g.hidden);
+        var t = 0;
+        while (t < count) {
+            readFloats(this.embedding, sys.getI64(ids + 8 * t) * g.hidden, g.hidden, this.x + 4 * t * stride);
+            t = t + 1;
+        }
+        var i = 0;
+        while (i < g.layers) {
+            let layer: DecoderLayer = this.layers[i];
+            this.normalized(count, layer.inputNorm);
+            this.attention(layer, i, count, first, pageTable);
+            this.addResult(count);
+            this.normalized(count, layer.postNorm);
+            if (layer.moeIndex >= 0) {
+                this.mixture(layer, count);
+            } else {
+                this.dense(layer, count);
+            }
+            this.addResult(count);
+            i = i + 1;
+        }
+        if (wantLogits) {
+            let last = this.x + 4 * (count - 1) * stride;
+            rmsNorm(g.hidden, last, this.finalNorm, g.normEps);
+            let head: PackedMatrix = this.head;
+            head.apply(this.pool, 1, last, stride, this.logits, alignedWidth(g.vocab));
+        }
+    }
+
+    ## normed = the RMS norm of x
+    func normalized(count: int, weight: int): void {
+        let n = this.config.hidden;
+        let stride = 4 * alignedWidth(n);
+        let eps = this.config.normEps;
+        var t = 0;
+        while (t < count) {
+            copyFloats(n, this.normed + t * stride, this.x + t * stride);
+            rmsNorm(n, this.normed + t * stride, weight, eps);
+            t = t + 1;
+        }
+    }
+
+    ## x += result
+    func addResult(count: int): void {
+        let n = this.config.hidden;
+        let stride = 4 * alignedWidth(n);
+        var t = 0;
+        while (t < count) {
+            addScaled(n, this.x + t * stride, 1.0 as float32, this.result + t * stride);
+            t = t + 1;
+        }
+    }
+
+    func attention(layer: DecoderLayer, index: int, count: int, first: int, pageTable: int): void {
+        let g: ModelConfig = this.config;
+        let pool: Pool = this.pool;
+        let dim = g.headDim;
+        let stride = alignedWidth(g.hidden);
+        let wide = alignedWidth(g.heads * dim);
+        let narrow = alignedWidth(g.kvHeads * dim);
+        layer.query.apply(pool, count, this.normed, stride, this.queries, wide);
+        layer.key.apply(pool, count, this.normed, stride, this.keyRows, narrow);
+        layer.value.apply(pool, count, this.normed, stride, this.valueRows, narrow);
+        let keys = this.keys + 4 * index * this.layerFloats;
+        let values = this.values + 4 * index * this.layerFloats;
+        let pageFloats = this.pageSize * dim;
+        var t = 0;
+        while (t < count) {
+            let position = first + t;
+            let table = this.rope + 4 * position * dim;
+            var h = 0;
+            while (h < g.heads) {
+                let q = this.queries + 4 * (t * wide + h * dim);
+                rmsNorm(dim, q, layer.queryNorm, g.normEps);
+                rotate(dim, q, table);
+                h = h + 1;
+            }
+            let page = sys.getI64(pageTable + 8 * (position / this.pageSize));
+            let slot = position % this.pageSize;
+            h = 0;
+            while (h < g.kvHeads) {
+                let k = this.keyRows + 4 * (t * narrow + h * dim);
+                rmsNorm(dim, k, layer.keyNorm, g.normEps);
+                rotate(dim, k, table);
+                let at = 4 * pageFloats * (page * g.kvHeads + h);
+                storeColumn(dim, k, keys + at + 4 * slot, this.pageSize);
+                copyFloats(dim, values + at + 4 * slot * dim, this.valueRows + 4 * (t * narrow + h * dim));
+                h = h + 1;
+            }
+            t = t + 1;
+        }
+        pool.setArg(0, g.heads);
+        pool.setArg(1, g.kvHeads);
+        pool.setArg(2, dim);
+        pool.setArg(3, this.pageSize);
+        pool.setArg(4, this.queries);
+        pool.setArg(5, wide);
+        pool.setArg(6, keys);
+        pool.setArg(7, values);
+        pool.setArg(8, pageTable);
+        pool.setArg(9, first);
+        pool.setArg(10, this.attended);
+        pool.setArg(11, wide);
+        pool.setFloatArg(12, 1.0 / sqrt(dim as float));
+        pool.run(JOB_ATTENTION, count * g.heads);
+        layer.output.apply(pool, count, this.attended, wide, this.result, stride);
+    }
+
+    func dense(layer: DecoderLayer, count: int): void {
+        let g: ModelConfig = this.config;
+        let pool: Pool = this.pool;
+        let stride = alignedWidth(g.hidden);
+        let wide = alignedWidth(g.intermediate);
+        let gate: PackedMatrix = layer.mlp[0];
+        let up: PackedMatrix = layer.mlp[1];
+        let down: PackedMatrix = layer.mlp[2];
+        gate.apply(pool, count, this.normed, stride, this.middle, wide);
+        up.apply(pool, count, this.normed, stride, this.middle2, wide);
+        pool.silu(count, g.intermediate, wide, this.middle2, this.middle);
+        down.apply(pool, count, this.middle2, wide, this.result, stride);
+    }
+
+    ## Route every token to its best experts, then run the experts one after the other, each on all of its tokens.
+    func mixture(layer: DecoderLayer, count: int): void {
+        let g: ModelConfig = this.config;
+        let pool: Pool = this.pool;
+        let cache: ExpertCache = this.experts[0];
+        let stride = alignedWidth(g.hidden);
+        let routes = alignedWidth(g.experts);
+        let top = g.expertsPerToken;
+        let gate: PackedMatrix = layer.mlp[0];
+        gate.apply(pool, count, this.normed, stride, this.router, routes);
+        var t = 0;
+        while (t < count) {
+            let row = this.router + 4 * t * routes;
+            softmax(g.experts, row);
+            pickTop(g.experts, top, row, this.picks + 8 * t * top, this.pickWeights + 4 * t * top, g.normTopK);
+            zeroFloats(g.hidden, this.result + 4 * t * stride);
+            t = t + 1;
+        }
+        var e = 0;
+        while (e < g.experts) {
+            var rows = 0;
+            var i = 0;
+            while (i < count * top) {
+                if (sys.getI64(this.picks + 8 * i) == e) {
+                    copyFloats(g.hidden, this.gathered + 4 * rows * stride, this.normed + 4 * (i / top) * stride);
+                    rows = rows + 1;
+                }
+                i = i + 1;
+            }
+            if (rows > 0) {
+                var packed = 0;
+                safe {
+                    packed = cache.ensure(pool, layer.moeIndex, e);
+                }
+                # the expert's output takes the place of its input
+                cache.apply(pool, packed, rows, this.gathered, stride, this.gathered, stride, this.middle, this.middle2);
+                rows = 0;
+                i = 0;
+                while (i < count * top) {
+                    if (sys.getI64(this.picks + 8 * i) == e) {
+                        addScaled(g.hidden, this.result + 4 * (i / top) * stride,
+                            sys.getF32(this.pickWeights + 4 * i) as float32, this.gathered + 4 * rows * stride);
+                        rows = rows + 1;
+                    }
+                    i = i + 1;
+                }
+            }
+            e = e + 1;
+        }
+    }
+}
+
+## Write the `n` values at `x` to every `stride`-th place from `target` on.
+func storeColumn(n: int, x: int, target: int, stride: int): void {
+    @unsafe("overlay: n float32 values")
+    var xx: buffer[float32, 1073741824] = x;
+    @unsafe("overlay: n x stride float32 values")
+    var tt: buffer[float32, 1073741824] = target;
+    var j = 0;
+    while (j < n) {
+        tt[j * stride] = xx[j];
+        j = j + 1;
+    }
+}
+
+## The `top` largest of `n` probabilities: their places and values. The values are renormalised if asked.
+func pickTop(n: int, top: int, p: int, picks: int, weights: int, renormalize: bool): void {
+    var sum = 0.0;
+    var k = 0;
+    while (k < top) {
+        var best = 0;
+        var most = -1.0;
+        var i = 0;
+        while (i < n) {
+            let v = sys.getF32(p + 4 * i);
+            if (v > most) {
+                most = v;
+                best = i;
+            }
+            i = i + 1;
+        }
+        sys.putI64(picks + 8 * k, best);
+        sys.putF32(weights + 4 * k, most);
+        sum = sum + most;
+        # taken: probabilities are never negative
+        sys.putF32(p + 4 * best, -2.0);
+        k = k + 1;
+    }
+    k = 0;
+    while (renormalize and k < top) {
+        sys.putF32(weights + 4 * k, sys.getF32(weights + 4 * k) / sum);
+        k = k + 1;
+    }
+}
+
+## For every position dim/2 cosines, then dim/2 sines.
+func ropeTable(positions: int, dim: int, theta: float): int {
+    let table = sys.pagesAlloc(4 * positions * dim);
+    let half = dim / 2;
+    var j = 0;
+    while (j < half) {
+        let frequency = 1.0 / pow(theta, (2 * j) as float / (dim as float));
+        var p = 0;
+        while (p < positions) {
+            let angle = (p as float) * frequency;
+            sys.putF32(table + 4 * (p * dim + j), cos(angle));
+            sys.putF32(table + 4 * (p * dim + half + j), sin(angle));
+            p = p + 1;
+        }
+        j = j + 1;
+    }
+    return table;
+}

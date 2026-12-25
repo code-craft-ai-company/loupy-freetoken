@@ -1,0 +1,133 @@
+@mode(host.native)
+
+# The expert cache: a fixed number of slots that hold packed experts, over a checkpoint that stays on disk.
+# Upstream: python/freetoken/moe/offload_cache.py (OffloadMoeCache) and moe/pool_policy.py.
+#
+# Upstream keeps experts in host memory and the slots on the GPU; a miss crosses PCIe. Here the backing store is the
+# mapped checkpoint and the slots are main memory; a miss reads and packs three matrices. The policy is upstream's
+# default: one pool for all layers (`--moe-cache-scope unified`) and the least recently used expert leaves.
+# Not ported: per-layer pools, prefill staging buffers, hybrid placement.
+
+import platform.sys as sys;
+from kernel.ops import (packedSize, alignedWidth);
+from kernel.parallel import (Pool);
+from models.packed import (packTensor, packsWide);
+from models.safetensors import (Tensor);
+
+const EMPTY: int = -1;
+
+pub class ExpertCache {
+    pub let slots: int;
+    pub let slotBytes: int;
+    let experts: int;
+    let gateBytes: int;
+    let downBytes: int;
+    let intermediate: int;
+    let hidden: int;
+    let wide: bool;
+    # gate, up and down of expert e of MoE layer l are at 3 * (l * experts + e)
+    var sources: list[Tensor] = [];
+    var slotOf: list[int] = [];
+    var keyOf: list[int] = [];
+    var stamps: list[int] = [];
+    var data: int = 0;
+    var used: int = 0;
+    var clock: int = 0;
+    pub var requests: int = 0;
+    pub var misses: int = 0;
+
+    ## The number of slots is `slots`, or as many as fit in `bytes`; both 0 make one for every expert. At least one slot
+    ## is made, at most one an expert.
+    new(sources: list[Tensor], experts: int, intermediate: int, hidden: int, slots: int, bytes: int) {
+        this.sources = sources;
+        this.experts = experts;
+        this.intermediate = intermediate;
+        this.hidden = hidden;
+        let first: Tensor = sources[0];
+        let isWide = packsWide(first);
+        this.wide = isWide;
+        let gate = packedSize(intermediate, hidden, isWide);
+        let down = packedSize(hidden, intermediate, isWide);
+        this.gateBytes = gate;
+        this.downBytes = down;
+        this.slotBytes = 2 * gate + down;
+        let all = sources.len() / 3;
+        var n = if (slots > 0) { slots } else if (bytes > 0) { bytes / (2 * gate + down) } else { all };
+        if (n > all) {
+            n = all;
+        }
+        if (n < 1) {
+            n = 1;
+        }
+        this.slots = n;
+        this.data = sys.pagesAlloc(n * (2 * gate + down));
+        var i = 0;
+        while (i < all) {
+            this.slotOf.push(EMPTY);
+            i = i + 1;
+        }
+        i = 0;
+        while (i < n) {
+            this.keyOf.push(EMPTY);
+            this.stamps.push(0);
+            i = i + 1;
+        }
+    }
+
+    pub func total(): int {
+        return this.slotOf.len();
+    }
+
+    ## The address of the packed expert, read in when it is not there. It stays valid until the next call.
+    pub modifier func ensure(pool: Pool, layer: int, expert: int): int {
+        let key = layer * this.experts + expert;
+        this.clock = this.clock + 1;
+        this.requests = this.requests + 1;
+        var slot = this.slotOf[key];
+        if (slot == EMPTY) {
+            this.misses = this.misses + 1;
+            slot = this.takeSlot();
+            let at = this.data + slot * this.slotBytes;
+            this.load(pool, 3 * key, at);
+            this.load(pool, 3 * key + 1, at + this.gateBytes);
+            this.load(pool, 3 * key + 2, at + 2 * this.gateBytes);
+            this.slotOf[key] = slot;
+            this.keyOf[slot] = key;
+        }
+        this.stamps[slot] = this.clock;
+        return this.data + slot * this.slotBytes;
+    }
+
+    func load(pool: Pool, source: int, target: int): void {
+        let t: Tensor = this.sources[source];
+        packTensor(pool, t, target);
+    }
+
+    modifier func takeSlot(): int {
+        if (this.used < this.slots) {
+            this.used = this.used + 1;
+            return this.used - 1;
+        }
+        var best = 0;
+        var i = 1;
+        while (i < this.slots) {
+            if (this.stamps[i] < this.stamps[best]) {
+                best = i;
+            }
+            i = i + 1;
+        }
+        this.slotOf[this.keyOf[best]] = EMPTY;
+        return best;
+    }
+
+    ## The expert at `packed` for `tokens` rows: down(silu(gate x) * up x). `gate` and `up` are room for the middle.
+    pub func apply(pool: Pool, packed: int, tokens: int, x: int, xStride: int, y: int, yStride: int, gate: int,
+            up: int): void {
+        let middle = alignedWidth(this.intermediate);
+        pool.multiply(tokens, this.intermediate, this.hidden, x, xStride, gate, middle, packed, this.wide);
+        pool.multiply(tokens, this.intermediate, this.hidden, x, xStride, up, middle, packed + this.gateBytes, this.wide);
+        pool.silu(tokens, this.intermediate, middle, up, gate);
+        pool.multiply(tokens, this.hidden, this.intermediate, up, middle, y, yStride, packed + 2 * this.gateBytes,
+            this.wide);
+    }
+}

@@ -1,0 +1,24 @@
+name = "loupy-freetoken"
+version = "0.1.0"
+loup = "1.36.1"
+authors = []
+
+# The CLI binary, upstream `ft` (python/freetoken/cli.py).
+[build]
+entry = "source/cli.lphc"
+delivery = "native"
+profile = "release"
+strict_deps = false
+separate = false
+
+[test]
+pattern = "tests/unit/**/*_test.lpscr"
+parallel = true
+timeout = 60
+
+[dependencies]
+
+[dev_dependencies]
+
+[permissions]
+grant = ["fs", "proc", "net", "entropy"]

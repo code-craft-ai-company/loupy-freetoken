@@ -1,0 +1,177 @@
+@mode(host.native)
+
+# Checkpoints in the safetensors format, mapped and never copied: a tensor is an address in a mapped file.
+# Upstream: python/freetoken/models/loader.py and utils/hf.py.
+#
+# A checkpoint is a file from a stranger. Every shape, offset and type is checked before an address is made of it.
+
+import platform.sys as sys;
+from utils.json import (JsonDoc, JsonError, jsonFile, JSON_STRING, JSON_ARRAY);
+
+pub const DTYPE_BF16: int = 1;
+pub const DTYPE_F32: int = 2;
+pub const DTYPE_F16: int = 3;
+pub const DTYPE_OTHER: int = 0;
+
+pub class CheckpointError : Exception {}
+
+pub class Tensor {
+    pub let name: string;
+    pub let address: int;
+    pub let dtype: int;
+    pub let rows: int;
+    pub let columns: int;
+
+    ## A vector has one row.
+    new(name: string, address: int, dtype: int, rows: int, columns: int) {
+        this.name = name;
+        this.address = address;
+        this.dtype = dtype;
+        this.rows = rows;
+        this.columns = columns;
+    }
+}
+
+pub class Checkpoint {
+    var tensors: dict[string, Tensor] = {};
+    pub var bytesMapped: int = 0;
+
+    pub func count(): int {
+        return this.tensors.len();
+    }
+
+    pub func contains(name: string): bool {
+        return this.tensors.containsKey(name);
+    }
+
+    ## A tensor of the expected shape, in a type the kernels read.
+    pub func tensor(name: string, rows: int, columns: int): Tensor {
+        if (not this.tensors.containsKey(name)) {
+            throw CheckpointError(i"the checkpoint has no tensor {$ name $}");
+        }
+        let t: Tensor = this.tensors[name];
+        if (t.rows != rows or t.columns != columns) {
+            throw CheckpointError(
+                i"{$ name $} is {$ t.rows $} x {$ t.columns $}, the config needs {$ rows $} x {$ columns $}");
+        }
+        if (t.dtype == DTYPE_OTHER) {
+            throw CheckpointError(i"{$ name $} is quantized or of a type that is not served; want BF16, F16 or F32");
+        }
+        return t;
+    }
+
+    pub modifier func addFile(path: string): void {
+        let mapped = sys.fileMap(path);
+        let base = mapped.0;
+        let size = mapped.1;
+        if (size < 10) {
+            throw CheckpointError(i"{$ path $} is too short for a safetensors file");
+        }
+        let header = sys.getI64(base);
+        if (header < 2 or header > size - 8) {
+            throw CheckpointError(i"{$ path $} has a header length of {$ header $}: not a safetensors file, or cut short");
+        }
+        let doc = JsonDoc(base + 8, header);
+        safe {
+            doc.parse();
+        }
+        let data = base + 8 + header;
+        let dataSize = size - 8 - header;
+        var key = doc.firstOf(0);
+        while (key >= 0) {
+            let entry = doc.nextOf(key);
+            let name = doc.textOf(key);
+            if (name != "__metadata__") {
+                let t = tensorEntry(path, doc, name, entry, data, dataSize);
+                this.tensors[name] = t;
+            }
+            key = doc.nextOf(entry);
+        }
+        safe {
+            doc.release();
+        }
+        this.bytesMapped = this.bytesMapped + size;
+    }
+}
+
+func tensorEntry(path: string, doc: JsonDoc, name: string, entry: int, data: int, dataSize: int): Tensor {
+    let shape = doc.member(entry, "shape");
+    let offsets = doc.member(entry, "data_offsets");
+    if (doc.kindOf(shape) != JSON_ARRAY or doc.sizeOf(offsets) != 2) {
+        throw CheckpointError(i"{$ path $}: malformed entry for {$ name $}");
+    }
+    let first = doc.firstOf(offsets);
+    let start = doc.intOf(first);
+    let end = doc.intOf(doc.nextOf(first));
+    if (start < 0 or end < start or end > dataSize) {
+        throw CheckpointError(i"{$ path $}: {$ name $} lies outside the file");
+    }
+    var rows = 1;
+    var columns = 1;
+    var rank = 0;
+    var d = doc.firstOf(shape);
+    while (d >= 0) {
+        let n = doc.intOf(d);
+        if (n < 0 or n > 2147483647) {
+            throw CheckpointError(i"{$ path $}: {$ name $} has an impossible shape");
+        }
+        rows = rows * columns;
+        columns = n;
+        rank = rank + 1;
+        if (rank > 2) {
+            # only matrices and vectors are read; others keep a shape that matches nothing
+            rows = -1;
+            columns = 1;
+            break;
+        }
+        d = doc.nextOf(d);
+    }
+    let typeName = doc.textMember(entry, "dtype", "");
+    var dtype = DTYPE_OTHER;
+    var width = 0;
+    if (typeName == "BF16") {
+        dtype = DTYPE_BF16;
+        width = 2;
+    } else if (typeName == "F16") {
+        dtype = DTYPE_F16;
+        width = 2;
+    } else if (typeName == "F32") {
+        dtype = DTYPE_F32;
+        width = 4;
+    }
+    if (dtype != DTYPE_OTHER and rows >= 0 and rows * columns * width != end - start) {
+        throw CheckpointError(i"{$ path $}: {$ name $} has {$ end - start $} bytes, which its shape does not explain");
+    }
+    return Tensor(name, data + start, dtype, rows, columns);
+}
+
+## The files of a model directory: the ones the index names, or model.safetensors.
+pub func openCheckpoint(directory: string): Checkpoint {
+    let checkpoint = Checkpoint();
+    let index = directory + "/model.safetensors.index.json";
+    if (not sys.fileExists(index)) {
+        safe {
+            checkpoint.addFile(directory + "/model.safetensors");
+        }
+        return checkpoint;
+    }
+    let doc = jsonFile(index);
+    let map = doc.member(0, "weight_map");
+    var seen: dict[string, bool] = {};
+    var key = doc.firstOf(map);
+    while (key >= 0) {
+        let v = doc.nextOf(key);
+        let file = doc.textOf(v);
+        if (not seen.containsKey(file)) {
+            seen[file] = true;
+            if (file.contains("/")) {
+                throw CheckpointError(i"{$ index $} names a file outside the model directory: {$ file $}");
+            }
+            safe {
+                checkpoint.addFile(directory + "/" + file);
+            }
+        }
+        key = doc.nextOf(v);
+    }
+    return checkpoint;
+}

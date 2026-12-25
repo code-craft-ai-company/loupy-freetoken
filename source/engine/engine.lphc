@@ -1,0 +1,197 @@
+@mode(host.native)
+
+# One model and one running request: prefill in chunks, then a token at a time.
+# Upstream: python/freetoken/engine/engine.py and scheduler/{scheduler,prefill,decode}.py. Upstream batches requests;
+# here the next request waits until this one has ended (docs/porting-status.md).
+
+import platform.sys as sys;
+import system.time as clock;
+from core.math import (ceil);
+from engine.sample import (Sampler, SamplingParams);
+from kernel.parallel import (Pool);
+from kvcache.page_cache import (PageCache);
+from models.config import (ModelConfig, loadConfig);
+from models.qwen3 import (Qwen3Model);
+from models.safetensors import (Checkpoint, openCheckpoint);
+
+pub const PAGE_SIZE: int = 64;
+
+pub class RequestError : Exception {}
+
+pub class EngineArgs {
+    pub var threads: int = 1;
+    ## The longest sequence, prompt and answer; also the size of the KV cache.
+    pub var context: int = 4096;
+    pub var chunk: int = 256;
+    ## The size of the expert cache: slots, a share of all experts, or bytes; the first that is set counts. With none,
+    ## every expert has a slot, unless that takes more than half of the memory: then the cache gets that half.
+    pub var expertSlots: int = 0;
+    pub var expertRate: float = 0.0;
+    pub var expertBytes: int = 0;
+}
+
+pub class Engine {
+    pub let config: ModelConfig;
+    pub let model: Qwen3Model;
+    pub let context: int;
+    let sampler: Sampler;
+    let pages: PageCache;
+    let pageTable: int;
+    let idRow: int;
+    var ids: list[int] = [];
+    var held: list[int] = [];
+    var matched: int = 0;
+    var computed: int = 0;
+    var produced: int = 0;
+    var active: bool = false;
+    var params: SamplingParams = SamplingParams();
+    ## Of the running or the last request.
+    pub var promptTokens: int = 0;
+    pub var cachedTokens: int = 0;
+    pub var prefillNs: int = 0;
+    pub var decodeNs: int = 0;
+    ## "stop" or "length" once `next` returned -1.
+    pub var finishReason: string = "";
+
+    new(directory: string, args: EngineArgs) {
+        let config = loadConfig(directory);
+        let checkpoint: Checkpoint = openCheckpoint(directory);
+        let limit = if (args.context < config.maxPositions) { args.context } else { config.maxPositions };
+        let numPages = (limit + PAGE_SIZE - 1) / PAGE_SIZE;
+        let pool = Pool(args.threads, numPages * PAGE_SIZE);
+        var slots = args.expertSlots;
+        if (slots == 0 and args.expertRate > 0.0) {
+            slots = ceil((config.experts * config.moeLayers()) as float * args.expertRate) as int;
+        }
+        var bytes = args.expertBytes;
+        if (slots == 0 and bytes == 0) {
+            bytes = sys.memoryTotal() / 2;
+        }
+        let model = Qwen3Model(pool, checkpoint, config, args.chunk, PAGE_SIZE, numPages, numPages * PAGE_SIZE,
+            slots, bytes);
+        let sampler = Sampler(config.vocab);
+        let pages = PageCache(numPages, PAGE_SIZE);
+        this.config = config;
+        this.context = limit;
+        this.model = model;
+        this.sampler = sampler;
+        this.pages = pages;
+        this.pageTable = sys.pagesAlloc(8 * numPages);
+        this.idRow = sys.pagesAlloc(8 * args.chunk);
+    }
+
+    ## Begin a request. Throws RequestError when the prompt does not fit.
+    pub modifier func start(prompt: list[int], params: SamplingParams): void {
+        this.finish();
+        if (prompt.len() == 0) {
+            throw RequestError("the prompt is empty");
+        }
+        if (prompt.len() >= this.context) {
+            throw RequestError(
+                i"the prompt has {$ prompt.len() $} tokens; the context of {$ this.context $} leaves no room for an answer");
+        }
+        for (id in prompt) {
+            if (id < 0 or id >= this.config.vocab) {
+                throw RequestError(i"token {$ id $} is not in the vocabulary");
+            }
+        }
+        this.ids = prompt;
+        this.params = params;
+        this.produced = 0;
+        this.promptTokens = prompt.len();
+        this.finishReason = "";
+        this.prefillNs = 0;
+        this.decodeNs = 0;
+        # the last token always runs: its logits choose the first token of the answer
+        var found: list[int] = [];
+        safe {
+            found = this.pages.matchPrefix(prompt, prompt.len() - 1);
+            this.sampler.reset(params.seed);
+        }
+        this.held = found;
+        this.matched = found.len();
+        this.computed = found.len() * PAGE_SIZE;
+        this.cachedTokens = this.computed;
+        var i = 0;
+        while (i < found.len()) {
+            sys.putI64(this.pageTable + 8 * i, found[i]);
+            i = i + 1;
+        }
+        this.active = true;
+    }
+
+    ## The next token, or -1 when the answer is complete. A stop token ends the answer and is not returned.
+    pub modifier func next(): int {
+        if (not this.active) {
+            return -1;
+        }
+        if (this.produced >= this.params.maxTokens or this.ids.len() >= this.context) {
+            return this.end("length");
+        }
+        let start = clock.monotonicNs();
+        this.advance();
+        var token = 0;
+        safe {
+            token = this.sampler.sample(this.model.logits, this.params);
+        }
+        let spent = clock.monotonicNs() - start;
+        if (this.produced == 0) {
+            this.prefillNs = spent;
+        } else {
+            this.decodeNs = this.decodeNs + spent;
+        }
+        this.produced = this.produced + 1;
+        if (not this.params.ignoreEos and this.config.stopTokens.contains(token)) {
+            return this.end("stop");
+        }
+        this.ids.push(token);
+        return token;
+    }
+
+    modifier func end(reason: string): int {
+        this.finish();
+        this.finishReason = reason;
+        return -1;
+    }
+
+    ## Tokens sampled so far, the stop token included.
+    pub func producedTokens(): int {
+        return this.produced;
+    }
+
+    ## End the request, also in the middle. Its whole KV pages stay for later requests.
+    pub modifier func finish(): void {
+        if (not this.active) {
+            return;
+        }
+        this.active = false;
+        safe {
+            this.pages.finish(this.ids, this.computed, this.held, this.matched);
+        }
+        this.held = [];
+    }
+
+    ## Run every token that has no KV yet.
+    modifier func advance(): void {
+        let total = this.ids.len();
+        while (this.computed < total) {
+            let left = total - this.computed;
+            let count = if (left < this.model.chunk) { left } else { this.model.chunk };
+            while (this.held.len() * PAGE_SIZE < this.computed + count) {
+                var page = 0;
+                safe {
+                    page = this.pages.allocate();
+                }
+                sys.putI64(this.pageTable + 8 * this.held.len(), page);
+                this.held.push(page);
+            }
+            var i = 0;
+            while (i < count) {
+                sys.putI64(this.idRow + 8 * i, this.ids[this.computed + i]);
+                i = i + 1;
+            }
+            this.model.forward(this.idRow, count, this.computed, this.pageTable, this.computed + count == total);
+            this.computed = this.computed + count;
+        }
+    }
+}

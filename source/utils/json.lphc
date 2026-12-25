@@ -1,0 +1,524 @@
+@mode(host.native)
+
+# A JSON reader over raw memory, for config.json, tokenizer.json (11 MB), safetensors headers and API requests.
+#
+# `system.json` builds a dict or list per value, which is too slow and too large for a tokenizer. This one writes 32
+# bytes a value: kind, two words, and the next value of the same parent. A string without escapes stays where it is in
+# the text, so the text has to outlive the document.
+
+import platform.sys as sys;
+
+pub const JSON_NULL: int = 0;
+pub const JSON_FALSE: int = 1;
+pub const JSON_TRUE: int = 2;
+pub const JSON_NUMBER: int = 3;
+pub const JSON_STRING: int = 4;
+pub const JSON_ARRAY: int = 5;
+pub const JSON_OBJECT: int = 6;
+
+pub class JsonError : Exception {}
+
+const NODE: int = 32;
+const MAX_DEPTH: int = 128;
+
+## A parsed document. A value is the number of its node; -1 stands for a value that is not there. The root is node 0.
+pub class JsonDoc {
+    let text: int;
+    let size: int;
+    var at: int = 0;
+    var nodes: int = 0;
+    var nodeBytes: int = 0;
+    var count: int = 0;
+    var strings: int = 0;
+    var stringsUsed: int = 0;
+
+    ## Parse the `size` bytes at `text`. Throws JsonError.
+    new(text: int, size: int) {
+        this.text = text;
+        this.size = size;
+        # every value but the root follows one of these bytes
+        var most = 2;
+        var i = 0;
+        while (i < size) {
+            let c = sys.getU8(text + i);
+            if (c == 44 or c == 58 or c == 91 or c == 123) {
+                most = most + 1;
+            }
+            i = i + 1;
+        }
+        this.nodeBytes = most * NODE;
+        this.nodes = sys.pagesAlloc(this.nodeBytes);
+        # what an escape stands for is never longer than the escape
+        this.strings = sys.pagesAlloc(size + 8);
+    }
+
+    ## Give the memory back. The document cannot be used afterwards.
+    pub modifier func release(): void {
+        if (this.nodes != 0) {
+            sys.pagesFree(this.nodes, this.nodeBytes);
+            sys.pagesFree(this.strings, this.size + 8);
+            this.nodes = 0;
+        }
+    }
+
+    pub modifier func parse(): void {
+        this.value(0);
+        this.blanks();
+        if (this.at != this.size) {
+            this.fail("text after the value");
+        }
+    }
+
+    func fail(what: string): void {
+        throw JsonError(i"invalid JSON at byte {$ this.at $}: {$ what $}");
+    }
+
+    func peek(): int {
+        return if (this.at < this.size) { sys.getU8(this.text + this.at) } else { -1 };
+    }
+
+    modifier func blanks(): void {
+        while (true) {
+            let c = this.peek();
+            if (c != 32 and c != 10 and c != 13 and c != 9) {
+                return;
+            }
+            this.at = this.at + 1;
+        }
+    }
+
+    modifier func node(kind: int, a: int, b: int): int {
+        let n = this.count;
+        if ((n + 1) * NODE > this.nodeBytes) {
+            this.fail("malformed");
+        }
+        this.count = n + 1;
+        let p = this.nodes + n * NODE;
+        sys.putI64(p, kind);
+        sys.putI64(p + 8, a);
+        sys.putI64(p + 16, b);
+        sys.putI64(p + 24, -1);
+        return n;
+    }
+
+    modifier func word(expected: string, kind: int): int {
+        let n = expected.byteLength();
+        if (this.at + n > this.size or not sys.bytesEqualString(this.text + this.at, n, expected)) {
+            this.fail("unknown word");
+        }
+        this.at = this.at + n;
+        return this.node(kind, 0, 0);
+    }
+
+    modifier func value(depth: int): int {
+        if (depth > MAX_DEPTH) {
+            this.fail("nested too deeply");
+        }
+        this.blanks();
+        let c = this.peek();
+        if (c == 34) {
+            return this.stringValue();
+        }
+        if (c == 123) {
+            return this.members(JSON_OBJECT, 125, depth);
+        }
+        if (c == 91) {
+            return this.members(JSON_ARRAY, 93, depth);
+        }
+        if (c == 116) {
+            return this.word("true", JSON_TRUE);
+        }
+        if (c == 102) {
+            return this.word("false", JSON_FALSE);
+        }
+        if (c == 110) {
+            return this.word("null", JSON_NULL);
+        }
+        return this.numberValue();
+    }
+
+    modifier func members(kind: int, close: int, depth: int): int {
+        let me = this.node(kind, -1, 0);
+        this.at = this.at + 1;
+        this.blanks();
+        if (this.peek() == close) {
+            this.at = this.at + 1;
+            return me;
+        }
+        var last = -1;
+        var entries = 0;
+        while (true) {
+            if (kind == JSON_OBJECT) {
+                this.blanks();
+                if (this.peek() != 34) {
+                    this.fail("expected a key");
+                }
+                let key = this.stringValue();
+                this.link(me, last, key);
+                last = key;
+                this.blanks();
+                if (this.peek() != 58) {
+                    this.fail("expected ':'");
+                }
+                this.at = this.at + 1;
+            }
+            let v = this.value(depth + 1);
+            this.link(me, last, v);
+            last = v;
+            entries = entries + 1;
+            this.blanks();
+            let c = this.peek();
+            this.at = this.at + 1;
+            if (c == close) {
+                break;
+            }
+            if (c != 44) {
+                this.fail("expected ',' or the end of a list or object");
+            }
+        }
+        sys.putI64(this.nodes + me * NODE + 16, entries);
+        return me;
+    }
+
+    func link(parent: int, last: int, child: int): void {
+        if (last < 0) {
+            sys.putI64(this.nodes + parent * NODE + 8, child);
+        } else {
+            sys.putI64(this.nodes + last * NODE + 24, child);
+        }
+    }
+
+    modifier func numberValue(): int {
+        let start = this.at;
+        if (this.peek() == 45) {
+            this.at = this.at + 1;
+        }
+        let whole = this.digits();
+        if (whole == 0) {
+            this.fail("expected a value");
+        }
+        if (this.peek() == 46) {
+            this.at = this.at + 1;
+            if (this.digits() == 0) {
+                this.fail("expected digits");
+            }
+        }
+        if (this.peek() == 101 or this.peek() == 69) {
+            this.at = this.at + 1;
+            if (this.peek() == 43 or this.peek() == 45) {
+                this.at = this.at + 1;
+            }
+            if (this.digits() == 0) {
+                this.fail("expected digits");
+            }
+        }
+        return this.node(JSON_NUMBER, this.text + start, this.at - start);
+    }
+
+    modifier func digits(): int {
+        var n = 0;
+        while (this.peek() >= 48 and this.peek() <= 57) {
+            this.at = this.at + 1;
+            n = n + 1;
+        }
+        return n;
+    }
+
+    modifier func stringValue(): int {
+        this.at = this.at + 1;
+        let start = this.at;
+        while (true) {
+            let c = this.peek();
+            if (c < 32) {
+                this.fail("unterminated string");
+            }
+            if (c == 34) {
+                this.at = this.at + 1;
+                return this.node(JSON_STRING, this.text + start, this.at - 1 - start);
+            }
+            if (c == 92) {
+                break;
+            }
+            this.at = this.at + 1;
+        }
+        let target = this.strings + this.stringsUsed;
+        var n = this.at - start;
+        sys.bytesCopy(target, this.text + start, n);
+        while (true) {
+            let c = this.peek();
+            if (c < 32) {
+                this.fail("unterminated string");
+            }
+            this.at = this.at + 1;
+            if (c == 34) {
+                break;
+            }
+            if (c == 92) {
+                n = n + this.escape(target + n);
+            } else {
+                sys.putU8(target + n, c);
+                n = n + 1;
+            }
+        }
+        this.stringsUsed = this.stringsUsed + n;
+        return this.node(JSON_STRING, target, n);
+    }
+
+    ## The bytes of the escape after a backslash, written to `target`; how many.
+    modifier func escape(target: int): int {
+        let c = this.peek();
+        this.at = this.at + 1;
+        if (c == 117) {
+            var scalar = this.hex4();
+            if (scalar >= 55296 and scalar < 56320 and this.peek() == 92 and this.at + 1 < this.size
+                    and sys.getU8(this.text + this.at + 1) == 117) {
+                let back = this.at;
+                this.at = this.at + 2;
+                let low = this.hex4();
+                if (low >= 56320 and low < 57344) {
+                    scalar = 65536 + ((scalar - 55296) << 10) + (low - 56320);
+                } else {
+                    this.at = back;
+                }
+            }
+            if (scalar >= 55296 and scalar < 57344) {
+                scalar = 65533;
+            }
+            return utf8Store(target, scalar);
+        }
+        var b = -1;
+        if (c == 34 or c == 92 or c == 47) {
+            b = c;
+        } else if (c == 110) {
+            b = 10;
+        } else if (c == 116) {
+            b = 9;
+        } else if (c == 114) {
+            b = 13;
+        } else if (c == 98) {
+            b = 8;
+        } else if (c == 102) {
+            b = 12;
+        } else {
+            this.fail("unknown escape");
+        }
+        sys.putU8(target, b);
+        return 1;
+    }
+
+    modifier func hex4(): int {
+        var v = 0;
+        var i = 0;
+        while (i < 4) {
+            let c = this.peek();
+            var d = -1;
+            if (c >= 48 and c <= 57) {
+                d = c - 48;
+            } else if (c >= 97 and c <= 102) {
+                d = c - 87;
+            } else if (c >= 65 and c <= 70) {
+                d = c - 55;
+            } else {
+                this.fail("expected four hexadecimal digits");
+            }
+            v = v * 16 + d;
+            this.at = this.at + 1;
+            i = i + 1;
+        }
+        return v;
+    }
+
+    # --- reading ---
+
+    pub func kindOf(n: int): int {
+        return if (n < 0) { JSON_NULL } else { sys.getI64(this.nodes + n * NODE) };
+    }
+
+    ## The first element of an array, or the first key of an object; -1 when it is empty.
+    pub func firstOf(n: int): int {
+        return if (this.kindOf(n) >= JSON_ARRAY) { sys.getI64(this.nodes + n * NODE + 8) } else { -1 };
+    }
+
+    ## The value after `n` in its parent: the next element, the value of a key, the key after a value.
+    pub func nextOf(n: int): int {
+        return sys.getI64(this.nodes + n * NODE + 24);
+    }
+
+    pub func sizeOf(n: int): int {
+        return if (this.kindOf(n) >= JSON_ARRAY) { sys.getI64(this.nodes + n * NODE + 16) } else { 0 };
+    }
+
+    pub func member(n: int, name: string): int {
+        if (this.kindOf(n) != JSON_OBJECT) {
+            return -1;
+        }
+        var key = this.firstOf(n);
+        var found = -1;
+        while (key >= 0) {
+            let v = this.nextOf(key);
+            if (sys.bytesEqualString(this.bytesAt(key), this.bytesLength(key), name)) {
+                # as in Python, the last of several equal keys counts
+                found = v;
+            }
+            key = this.nextOf(v);
+        }
+        return found;
+    }
+
+    ## Whether a member is there and not null.
+    pub func hasValue(n: int, name: string): bool {
+        return this.kindOf(this.member(n, name)) != JSON_NULL;
+    }
+
+    ## Where the bytes of a string or number are, and how many.
+    pub func bytesAt(n: int): int {
+        return sys.getI64(this.nodes + n * NODE + 8);
+    }
+
+    pub func bytesLength(n: int): int {
+        return sys.getI64(this.nodes + n * NODE + 16);
+    }
+
+    pub func textOf(n: int): string {
+        if (this.kindOf(n) != JSON_STRING) {
+            throw JsonError("expected a string");
+        }
+        return sys.stringLoad(this.bytesAt(n), this.bytesLength(n));
+    }
+
+    pub func intOf(n: int): int {
+        if (this.kindOf(n) != JSON_NUMBER) {
+            throw JsonError("expected an integer");
+        }
+        let a = this.bytesAt(n);
+        let size = this.bytesLength(n);
+        let negative = sys.getU8(a) == 45;
+        var i = if (negative) { 1 } else { 0 };
+        if (size - i > 18) {
+            throw JsonError("integer out of range");
+        }
+        var v = 0;
+        while (i < size) {
+            let c = sys.getU8(a + i);
+            if (c < 48 or c > 57) {
+                throw JsonError("expected an integer");
+            }
+            v = v * 10 + (c - 48);
+            i = i + 1;
+        }
+        return if (negative) { 0 - v } else { v };
+    }
+
+    pub func floatOf(n: int): float {
+        if (this.kindOf(n) != JSON_NUMBER) {
+            throw JsonError("expected a number");
+        }
+        let digits = sys.stringLoad(this.bytesAt(n), this.bytesLength(n));
+        return float.parse(digits);
+    }
+
+    pub func boolOf(n: int): bool {
+        let kind = this.kindOf(n);
+        if (kind != JSON_TRUE and kind != JSON_FALSE) {
+            throw JsonError("expected true or false");
+        }
+        return kind == JSON_TRUE;
+    }
+
+    pub func intMember(n: int, name: string, otherwise: int): int {
+        let v = this.member(n, name);
+        return if (this.kindOf(v) == JSON_NULL) { otherwise } else { this.intOf(v) };
+    }
+
+    pub func floatMember(n: int, name: string, otherwise: float): float {
+        let v = this.member(n, name);
+        return if (this.kindOf(v) == JSON_NULL) { otherwise } else { this.floatOf(v) };
+    }
+
+    pub func boolMember(n: int, name: string, otherwise: bool): bool {
+        let v = this.member(n, name);
+        return if (this.kindOf(v) == JSON_NULL) { otherwise } else { this.boolOf(v) };
+    }
+
+    pub func textMember(n: int, name: string, otherwise: string): string {
+        let v = this.member(n, name);
+        if (this.kindOf(v) == JSON_NULL) {
+            return otherwise;
+        }
+        return this.textOf(v);
+    }
+}
+
+## Write a Unicode scalar as UTF-8; how many bytes.
+pub func utf8Store(a: int, scalar: int): int {
+    if (scalar < 128) {
+        sys.putU8(a, scalar);
+        return 1;
+    }
+    if (scalar < 2048) {
+        sys.putU8(a, 192 | (scalar >> 6));
+        sys.putU8(a + 1, 128 | (scalar & 63));
+        return 2;
+    }
+    if (scalar < 65536) {
+        sys.putU8(a, 224 | (scalar >> 12));
+        sys.putU8(a + 1, 128 | ((scalar >> 6) & 63));
+        sys.putU8(a + 2, 128 | (scalar & 63));
+        return 3;
+    }
+    sys.putU8(a, 240 | (scalar >> 18));
+    sys.putU8(a + 1, 128 | ((scalar >> 12) & 63));
+    sys.putU8(a + 2, 128 | ((scalar >> 6) & 63));
+    sys.putU8(a + 3, 128 | (scalar & 63));
+    return 4;
+}
+
+## Map and parse a JSON file. The mapping stays: the document points into it.
+pub func jsonFile(path: string): JsonDoc {
+    let mapped = sys.fileMap(path);
+    let doc = JsonDoc(mapped.0, mapped.1);
+    try {
+        safe {
+            doc.parse();
+        }
+    } catch (JsonError as e) {
+        throw JsonError(i"{$ path $}: {$ e.message $}");
+    }
+    return doc;
+}
+
+const HEX: string = "0123456789abcdef";
+
+## A string as a JSON literal, quotes included.
+pub func jsonQuote(s: string): string {
+    let n = s.byteLength();
+    let a = sys.pagesAlloc(6 * n + 2);
+    var at = a + 1;
+    sys.putU8(a, 34);
+    var i = 0;
+    while (i < n) {
+        let c = s.byteAt(i) as int;
+        if (c == 34 or c == 92) {
+            sys.putU8(at, 92);
+            sys.putU8(at + 1, c);
+            at = at + 2;
+        } else if (c == 10) {
+            sys.putU8(at, 92);
+            sys.putU8(at + 1, 110);
+            at = at + 2;
+        } else if (c < 32) {
+            sys.stringStore(at, "\\u00");
+            sys.putU8(at + 4, HEX.byteAt(c >> 4) as int);
+            sys.putU8(at + 5, HEX.byteAt(c & 15) as int);
+            at = at + 6;
+        } else {
+            sys.putU8(at, c);
+            at = at + 1;
+        }
+        i = i + 1;
+    }
+    sys.putU8(at, 34);
+    let quoted = sys.stringLoad(a, at + 1 - a);
+    sys.pagesFree(a, 6 * n + 2);
+    return quoted;
+}

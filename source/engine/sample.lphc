@@ -1,0 +1,200 @@
+@mode(host.native)
+
+# Choosing the next token.
+# Upstream: python/freetoken/engine/sample.py (order of operations: penalties, softmax with temperature, top-k, top-p)
+# and python/freetoken/core.py (SamplingParams).
+
+import platform.sys as sys;
+from core.math import (exp);
+
+pub class SamplingParams {
+    ## 0 takes the most probable token.
+    pub var temperature: float = 0.0;
+    ## Less than 1: no limit.
+    pub var topK: int = -1;
+    pub var topP: float = 1.0;
+    pub var presencePenalty: float = 0.0;
+    pub var frequencyPenalty: float = 0.0;
+    pub var maxTokens: int = 1024;
+    pub var ignoreEos: bool = false;
+    pub var seed: int = 0;
+
+    ## As upstream's SamplingParams.is_greedy.
+    pub func greedy(): bool {
+        return this.temperature <= 0.0 or this.topK == 1;
+    }
+}
+
+pub class Sampler {
+    let vocab: int;
+    let counts: int;
+    let weights: int;
+    let heap: int;
+    var state: wrapping uint64 = 0;
+
+    new(vocab: int) {
+        this.vocab = vocab;
+        this.counts = sys.pagesAlloc(4 * vocab);
+        this.weights = sys.pagesAlloc(8 * vocab);
+        this.heap = sys.pagesAlloc(8 * vocab);
+    }
+
+    ## Begin a sequence: no token was chosen yet, and the random numbers follow from the seed.
+    pub modifier func reset(seed: int): void {
+        sys.bytesZero(this.counts, 4 * this.vocab);
+        this.state = (seed & 9223372036854775807) as wrapping uint64;
+    }
+
+    ## A number in [0, 1), from the splitmix64 generator.
+    modifier func uniform(): float {
+        this.state = this.state + 0x9E3779B97F4A7C15;
+        var z: wrapping uint64 = this.state;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EB;
+        z = z ^ (z >> 31);
+        return ((z >> 11) as int as float) / 9007199254740992.0;
+    }
+
+    ## Choose a token from the logits, which the penalties change in place.
+    pub modifier func sample(logits: int, p: SamplingParams): int {
+        if (p.presencePenalty != 0.0 or p.frequencyPenalty != 0.0) {
+            var i = 0;
+            while (i < this.vocab) {
+                let n = sys.getU32(this.counts + 4 * i);
+                if (n > 0) {
+                    let less = p.frequencyPenalty * (n as float) + p.presencePenalty;
+                    sys.putF32(logits + 4 * i, sys.getF32(logits + 4 * i) - less);
+                }
+                i = i + 1;
+            }
+        }
+        let token = if (p.greedy()) { largest(this.vocab, logits) } else { this.draw(logits, p) };
+        sys.putU32(this.counts + 4 * token, sys.getU32(this.counts + 4 * token) + 1);
+        return token;
+    }
+
+    modifier func draw(logits: int, p: SamplingParams): int {
+        let temperature = if (p.temperature > 0.000001) { p.temperature } else { 0.000001 };
+        let top = sys.getF32(logits + 4 * largest(this.vocab, logits));
+        var total = 0.0;
+        var i = 0;
+        while (i < this.vocab) {
+            let w = exp((sys.getF32(logits + 4 * i) - top) / temperature);
+            sys.putF64(this.weights + 8 * i, w);
+            total = total + w;
+            i = i + 1;
+        }
+        let limited = p.topK >= 1 and p.topK < this.vocab;
+        if (not limited and p.topP >= 1.0) {
+            var left = this.uniform() * total;
+            i = 0;
+            while (i < this.vocab - 1) {
+                left = left - sys.getF64(this.weights + 8 * i);
+                if (left < 0.0) {
+                    return i;
+                }
+                i = i + 1;
+            }
+            return largest(this.vocab, logits);
+        }
+        # take tokens from the most probable down until top-k and top-p are met; a heap avoids sorting the rest
+        i = 0;
+        while (i < this.vocab) {
+            sys.putI64(this.heap + 8 * i, i);
+            i = i + 1;
+        }
+        i = this.vocab / 2 - 1;
+        while (i >= 0) {
+            this.sink(i, this.vocab);
+            i = i - 1;
+        }
+        let most = if (limited) { p.topK } else { this.vocab };
+        # top-p counts within the top k, as upstream renormalises between the two
+        var kept = 0;
+        var mass = 0.0;
+        var pool = total;
+        if (limited and p.topP < 1.0) {
+            pool = this.topMass(most, total);
+        }
+        while (kept < most and (kept == 0 or p.topP >= 1.0 or mass < p.topP * pool)) {
+            let size = this.vocab - kept;
+            let best = sys.getI64(this.heap);
+            sys.putI64(this.heap, sys.getI64(this.heap + 8 * (size - 1)));
+            # the chosen gather at the end of the array, the most probable last
+            sys.putI64(this.heap + 8 * (size - 1), best);
+            this.sink(0, size - 1);
+            mass = mass + sys.getF64(this.weights + 8 * best);
+            kept = kept + 1;
+        }
+        var rest = this.uniform() * mass;
+        i = 0;
+        while (i < kept) {
+            let token = sys.getI64(this.heap + 8 * (this.vocab - 1 - i));
+            rest = rest - sys.getF64(this.weights + 8 * token);
+            if (rest < 0.0) {
+                return token;
+            }
+            i = i + 1;
+        }
+        return sys.getI64(this.heap + 8 * (this.vocab - 1));
+    }
+
+    ## The weight of the `k` most probable tokens. Leaves a heap of all tokens.
+    func topMass(k: int, total: float): float {
+        var mass = 0.0;
+        var i = 0;
+        while (i < k) {
+            let size = this.vocab - i;
+            let best = sys.getI64(this.heap);
+            sys.putI64(this.heap, sys.getI64(this.heap + 8 * (size - 1)));
+            sys.putI64(this.heap + 8 * (size - 1), best);
+            this.sink(0, size - 1);
+            mass = mass + sys.getF64(this.weights + 8 * best);
+            i = i + 1;
+        }
+        i = this.vocab / 2 - 1;
+        while (i >= 0) {
+            this.sink(i, this.vocab);
+            i = i - 1;
+        }
+        return mass;
+    }
+
+    func sink(start: int, size: int): void {
+        var i = start;
+        let moved = sys.getI64(this.heap + 8 * i);
+        let weight = sys.getF64(this.weights + 8 * moved);
+        while (2 * i + 1 < size) {
+            var c = 2 * i + 1;
+            if (c + 1 < size and this.weightAt(c + 1) > this.weightAt(c)) {
+                c = c + 1;
+            }
+            if (this.weightAt(c) <= weight) {
+                break;
+            }
+            sys.putI64(this.heap + 8 * i, sys.getI64(this.heap + 8 * c));
+            i = c;
+        }
+        sys.putI64(this.heap + 8 * i, moved);
+    }
+
+    func weightAt(i: int): float {
+        return sys.getF64(this.weights + 8 * sys.getI64(this.heap + 8 * i));
+    }
+}
+
+## The place of the largest value, the first of equals.
+pub func largest(n: int, x: int): int {
+    var best = 0;
+    var most = sys.getF32(x);
+    var i = 1;
+    while (i < n) {
+        let v = sys.getF32(x + 4 * i);
+        if (v > most) {
+            most = v;
+            best = i;
+        }
+        i = i + 1;
+    }
+    return best;
+}

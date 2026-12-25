@@ -1,0 +1,2 @@
+# The Loup toolchain this project is built with. tools/env.sh refuses another version.
+version: 1.36.1

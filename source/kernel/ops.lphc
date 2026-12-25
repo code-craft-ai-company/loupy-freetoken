@@ -1,0 +1,318 @@
+@mode(host.native)
+
+# The arithmetic kernels, over raw addresses of float32 and bf16 data.
+# Upstream: the roles of python/freetoken/kernel/csrc/cpu_moe/kernels (the CPU expert kernels) and layers/ (norm, rotary).
+#
+# Every heavy product has one shape, `y[j] += sum over k of c[k] * row_k[j]`: the loop over j has no reduction, so clang
+# vectorises it without being allowed to reorder additions, and a result does not depend on the thread count.
+
+from core.math import (sqrt, exp);
+
+## Output columns of one block of a packed matrix.
+pub const BLOCK: int = 512;
+## Rows of a packed block that are widened to float32 at a time: 8 x 512 x 4 bytes stay in the L1 cache.
+pub const ROWS: int = 8;
+
+## Widen `n` bf16 values to float32.
+pub func widenBf16(n: int, source: int, target: int): void {
+    @unsafe("overlay: the caller owns n bf16 values")
+    var s: buffer[uint16, 1073741824] = source;
+    @unsafe("overlay: the caller owns n float32 slots")
+    var t: buffer[uint32, 1073741824] = target;
+    var i = 0;
+    while (i < n) {
+        t[i] = ((s[i] as uint32) as wrapping uint32 << 16) as uint32;
+        i = i + 1;
+    }
+}
+
+## y[j] += c[0] * s[j] + ... + c[7] * s[7 * BLOCK + j], for the BLOCK columns j.
+func addRows8(y: int, c: int, s: int): void {
+    @unsafe("overlay: BLOCK float32 values")
+    var yy: buffer[float32, 512] = y;
+    @unsafe("overlay: ROWS coefficients")
+    var cc: buffer[float32, 8] = c;
+    @unsafe("overlay: ROWS x BLOCK float32 values")
+    var ss: buffer[float32, 4096] = s;
+    let c0 = cc[0];
+    let c1 = cc[1];
+    let c2 = cc[2];
+    let c3 = cc[3];
+    let c4 = cc[4];
+    let c5 = cc[5];
+    let c6 = cc[6];
+    let c7 = cc[7];
+    var j = 0;
+    while (j < 512) {
+        yy[j] = yy[j] + (((c0 * ss[j] + c1 * ss[512 + j]) + (c2 * ss[1024 + j] + c3 * ss[1536 + j]))
+            + ((c4 * ss[2048 + j] + c5 * ss[2560 + j]) + (c6 * ss[3072 + j] + c7 * ss[3584 + j])));
+        j = j + 1;
+    }
+}
+
+## y[j] += c * x[j]
+pub func addScaled(n: int, y: int, c: float32, x: int): void {
+    @unsafe("overlay: n float32 values")
+    var yy: buffer[float32, 1073741824] = y;
+    @unsafe("overlay: n float32 values")
+    var xx: buffer[float32, 1073741824] = x;
+    var j = 0;
+    while (j < n) {
+        yy[j] = yy[j] + c * xx[j];
+        j = j + 1;
+    }
+}
+
+## y[j] += c[0] * x[j] + ... + c[3] * x[3 * stride + j]
+func addScaled4(n: int, y: int, c: int, x: int, stride: int): void {
+    @unsafe("overlay: n float32 values")
+    var yy: buffer[float32, 1073741824] = y;
+    @unsafe("overlay: four coefficients")
+    var cc: buffer[float32, 4] = c;
+    @unsafe("overlay: n float32 values")
+    var x0: buffer[float32, 1073741824] = x;
+    @unsafe("overlay: n float32 values")
+    var x1: buffer[float32, 1073741824] = x + 4 * stride;
+    @unsafe("overlay: n float32 values")
+    var x2: buffer[float32, 1073741824] = x + 8 * stride;
+    @unsafe("overlay: n float32 values")
+    var x3: buffer[float32, 1073741824] = x + 12 * stride;
+    let c0 = cc[0];
+    let c1 = cc[1];
+    let c2 = cc[2];
+    let c3 = cc[3];
+    var j = 0;
+    while (j < n) {
+        yy[j] = yy[j] + ((c0 * x0[j] + c1 * x1[j]) + (c2 * x2[j] + c3 * x3[j]));
+        j = j + 1;
+    }
+}
+
+## y[j] += sum over i < rows of c[i] * x[i * stride + j]
+pub func addRows(rows: int, n: int, y: int, c: int, x: int, stride: int): void {
+    @unsafe("overlay: rows coefficients")
+    var cc: buffer[float32, 1073741824] = c;
+    var i = 0;
+    while (i + 4 <= rows) {
+        addScaled4(n, y, c + 4 * i, x + 4 * i * stride, stride);
+        i = i + 4;
+    }
+    while (i < rows) {
+        addScaled(n, y, cc[i], x + 4 * i * stride);
+        i = i + 1;
+    }
+}
+
+pub func zeroFloats(n: int, y: int): void {
+    @unsafe("overlay: n float32 values")
+    var yy: buffer[float32, 1073741824] = y;
+    var j = 0;
+    while (j < n) {
+        yy[j] = 0.0 as float32;
+        j = j + 1;
+    }
+}
+
+pub func copyFloats(n: int, y: int, x: int): void {
+    @unsafe("overlay: n float32 values")
+    var yy: buffer[float32, 1073741824] = y;
+    @unsafe("overlay: n float32 values")
+    var xx: buffer[float32, 1073741824] = x;
+    var j = 0;
+    while (j < n) {
+        yy[j] = xx[j];
+        j = j + 1;
+    }
+}
+
+## Bytes of one element of a packed matrix.
+pub func packedWidth(wide: bool): int {
+    return if (wide) { 4 } else { 2 };
+}
+
+pub func packedBlocks(outputs: int): int {
+    return (outputs + BLOCK - 1) / BLOCK;
+}
+
+## The bytes of a packed matrix. The inputs are rounded up to whole groups of ROWS, the outputs to whole blocks.
+pub func packedSize(outputs: int, inputs: int, wide: bool): int {
+    return packedBlocks(outputs) * BLOCK * ((inputs + ROWS - 1) / ROWS * ROWS) * packedWidth(wide);
+}
+
+## Pack block `b` of the row-major [outputs, inputs] matrix at `source`: element (o, i) goes to row i, column o - b *
+## BLOCK of the block. `wide` packs float32, else bf16; the source has the same width. The padding stays as it is and
+## has to be zero.
+pub func packBlock(b: int, outputs: int, inputs: int, source: int, packed: int, wide: bool): void {
+    let rows = (inputs + ROWS - 1) / ROWS * ROWS;
+    let first = b * BLOCK;
+    let count = if (outputs - first < BLOCK) { outputs - first } else { BLOCK };
+    let target = packed + b * BLOCK * rows * packedWidth(wide);
+    # squares of 32 x 32 keep both sides of the transposition in the cache
+    var o0 = 0;
+    while (o0 < count) {
+        let o1 = if (o0 + 32 < count) { o0 + 32 } else { count };
+        var i0 = 0;
+        while (i0 < inputs) {
+            let i1 = if (i0 + 32 < inputs) { i0 + 32 } else { inputs };
+            if (wide) {
+                packSquare32(source + 4 * (first + o0) * inputs, target, inputs, o0, o1, i0, i1);
+            } else {
+                packSquare16(source + 2 * (first + o0) * inputs, target, inputs, o0, o1, i0, i1);
+            }
+            i0 = i1;
+        }
+        o0 = o1;
+    }
+}
+
+func packSquare16(source: int, target: int, inputs: int, o0: int, o1: int, i0: int, i1: int): void {
+    @unsafe("overlay: the rows of the source from o0 on")
+    var s: buffer[uint16, 4294967295] = source;
+    @unsafe("overlay: one packed block")
+    var t: buffer[uint16, 4294967295] = target;
+    var o = o0;
+    while (o < o1) {
+        let row = (o - o0) * inputs;
+        var i = i0;
+        while (i < i1) {
+            t[i * 512 + o] = s[row + i];
+            i = i + 1;
+        }
+        o = o + 1;
+    }
+}
+
+func packSquare32(source: int, target: int, inputs: int, o0: int, o1: int, i0: int, i1: int): void {
+    @unsafe("overlay: the rows of the source from o0 on")
+    var s: buffer[uint32, 4294967295] = source;
+    @unsafe("overlay: one packed block")
+    var t: buffer[uint32, 4294967295] = target;
+    var o = o0;
+    while (o < o1) {
+        let row = (o - o0) * inputs;
+        var i = i0;
+        while (i < i1) {
+            t[i * 512 + o] = s[row + i];
+            i = i + 1;
+        }
+        o = o + 1;
+    }
+}
+
+## Block `b` of y = x W^T for `tokens` rows of x. `x` holds `inputs` rounded up to ROWS values a row, the padding zero;
+## y holds whole blocks. `scratch` has room for 2 * ROWS * BLOCK float32 values.
+pub func multiplyBlock(b: int, tokens: int, inputs: int, x: int, xStride: int, y: int, yStride: int, packed: int,
+        wide: bool, scratch: int): void {
+    let rows = (inputs + ROWS - 1) / ROWS * ROWS;
+    let source = packed + b * BLOCK * rows * packedWidth(wide);
+    let column = 4 * b * BLOCK;
+    var t = 0;
+    while (t < tokens) {
+        zeroFloats(BLOCK, y + 4 * t * yStride + column);
+        t = t + 1;
+    }
+    var i = 0;
+    while (i < rows) {
+        var s = source + i * BLOCK * 4;
+        if (not wide) {
+            widenBf16(ROWS * BLOCK, source + i * BLOCK * 2, scratch);
+            s = scratch;
+        }
+        t = 0;
+        while (t < tokens) {
+            addRows8(y + 4 * t * yStride + column, x + 4 * (t * xStride + i), s);
+            t = t + 1;
+        }
+        i = i + ROWS;
+    }
+}
+
+## The root mean square normalisation of one row, in place: x * weight / sqrt(mean(x^2) + eps).
+pub func rmsNorm(n: int, x: int, weight: int, eps: float): void {
+    @unsafe("overlay: n float32 values")
+    var xx: buffer[float32, 1073741824] = x;
+    @unsafe("overlay: n float32 values")
+    var ww: buffer[float32, 1073741824] = weight;
+    var sum = 0.0;
+    var j = 0;
+    while (j < n) {
+        let v = xx[j] as float;
+        sum = sum + v * v;
+        j = j + 1;
+    }
+    let scale = (1.0 / sqrt(sum / (n as float) + eps)) as float32;
+    j = 0;
+    while (j < n) {
+        xx[j] = xx[j] * scale * ww[j];
+        j = j + 1;
+    }
+}
+
+## Rotary embedding of one head: pairs (j, j + dim/2), as Hugging Face's rotate_half has them. `table` holds dim/2
+## cosines and then dim/2 sines of the position.
+pub func rotate(dim: int, x: int, table: int): void {
+    let half = dim / 2;
+    @unsafe("overlay: dim/2 float32 values")
+    var lo: buffer[float32, 1073741824] = x;
+    @unsafe("overlay: dim/2 float32 values")
+    var hi: buffer[float32, 1073741824] = x + 4 * half;
+    @unsafe("overlay: dim/2 cosines")
+    var c: buffer[float32, 1073741824] = table;
+    @unsafe("overlay: dim/2 sines")
+    var s: buffer[float32, 1073741824] = table + 4 * half;
+    var j = 0;
+    while (j < half) {
+        let a = lo[j];
+        let b = hi[j];
+        lo[j] = a * c[j] - b * s[j];
+        hi[j] = b * c[j] + a * s[j];
+        j = j + 1;
+    }
+}
+
+## The softmax of `n` values, in place.
+pub func softmax(n: int, x: int): void {
+    @unsafe("overlay: n float32 values")
+    var xx: buffer[float32, 1073741824] = x;
+    var top = xx[0];
+    var j = 1;
+    while (j < n) {
+        if (xx[j] > top) {
+            top = xx[j];
+        }
+        j = j + 1;
+    }
+    var sum = 0.0;
+    j = 0;
+    while (j < n) {
+        let e = exp((xx[j] - top) as float);
+        xx[j] = e as float32;
+        sum = sum + e;
+        j = j + 1;
+    }
+    let scale = (1.0 / sum) as float32;
+    j = 0;
+    while (j < n) {
+        xx[j] = xx[j] * scale;
+        j = j + 1;
+    }
+}
+
+## The gated activation of an MLP: up[j] *= silu(gate[j]), silu(v) = v / (1 + e^-v).
+pub func gateSilu(n: int, up: int, gate: int): void {
+    @unsafe("overlay: n float32 values")
+    var u: buffer[float32, 1073741824] = up;
+    @unsafe("overlay: n float32 values")
+    var g: buffer[float32, 1073741824] = gate;
+    var j = 0;
+    while (j < n) {
+        let v = g[j] as float;
+        u[j] = u[j] * ((v / (1.0 + exp(0.0 - v))) as float32);
+        j = j + 1;
+    }
+}
+
+## The length of a row that a packed matrix can write: `n` rounded up to whole blocks.
+pub func alignedWidth(n: int): int {
+    return packedBlocks(n) * BLOCK;
+}

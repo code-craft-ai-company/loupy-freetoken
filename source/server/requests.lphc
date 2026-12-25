@@ -1,0 +1,190 @@
+@mode(host.native)
+
+# The OpenAI request bodies.
+# Upstream: python/freetoken/server/api_models.py, openai_api.py (what is refused) and generation.py (defaults).
+
+import platform.sys as sys;
+from engine.engine import (RequestError);
+from engine.sample import (SamplingParams);
+from tokenizer.chat import (Message);
+from utils.json import (JsonDoc, jsonFile, JSON_ARRAY, JSON_FALSE, JSON_NULL, JSON_OBJECT, JSON_STRING);
+
+## As upstream's DEFAULT_MAX_OUTPUT_TOKENS; the context ends most answers before.
+const DEFAULT_MAX_TOKENS: int = 32768;
+const MAX_STOPS: int = 64;
+
+## What generation_config.json recommends, for requests that do not say.
+pub class SamplingDefaults {
+    pub var temperature: float = 0.0;
+    pub var topK: int = -1;
+    pub var topP: float = 1.0;
+}
+
+pub func samplingDefaults(directory: string): SamplingDefaults {
+    let d = SamplingDefaults();
+    let file = directory + "/generation_config.json";
+    if (sys.fileExists(file)) {
+        let doc = jsonFile(file);
+        safe {
+            d.temperature = doc.floatMember(0, "temperature", 0.0);
+            d.topK = doc.intMember(0, "top_k", -1);
+            d.topP = doc.floatMember(0, "top_p", 1.0);
+        }
+    }
+    return d;
+}
+
+## Refuse what would change the answer and is not ported.
+pub func refuseUnported(doc: JsonDoc, r: int): void {
+    if (doc.kindOf(r) != JSON_OBJECT) {
+        throw RequestError("the request body must be a JSON object");
+    }
+    if (doc.intMember(r, "n", 1) != 1) {
+        throw RequestError("Only n=1 is supported");
+    }
+    for (name in ["tools", "functions"]) {
+        if (doc.sizeOf(doc.member(r, name)) > 0) {
+            throw RequestError(name + " is not supported (tool calling is not ported)");
+        }
+    }
+    for (name in ["logit_bias", "suffix"]) {
+        if (doc.hasValue(r, name)) {
+            throw RequestError(name + " is not supported");
+        }
+    }
+    for (name in ["logprobs", "echo"]) {
+        let v = doc.member(r, name);
+        if (doc.kindOf(v) != JSON_NULL and doc.kindOf(v) != JSON_FALSE) {
+            throw RequestError(name + " is not supported");
+        }
+    }
+    let format = doc.member(r, "response_format");
+    if (doc.kindOf(format) != JSON_NULL and doc.textMember(format, "type", "text") != "text") {
+        throw RequestError("response_format json_object/json_schema is not supported (no constrained decoding)");
+    }
+}
+
+pub func readSampling(doc: JsonDoc, r: int, d: SamplingDefaults): SamplingParams {
+    let p = SamplingParams();
+    let most = doc.intMember(r, "max_completion_tokens", doc.intMember(r, "max_tokens", DEFAULT_MAX_TOKENS));
+    if (most < 1) {
+        throw RequestError(i"max_tokens must be at least 1, got {$ most $}");
+    }
+    let presence = doc.floatMember(r, "presence_penalty", 0.0);
+    let frequency = doc.floatMember(r, "frequency_penalty", 0.0);
+    if (presence < -2.0 or presence > 2.0 or frequency < -2.0 or frequency > 2.0) {
+        throw RequestError("presence_penalty and frequency_penalty must be between -2 and 2");
+    }
+    safe {
+        p.maxTokens = most;
+        p.temperature = doc.floatMember(r, "temperature", d.temperature);
+        p.topK = doc.intMember(r, "top_k", d.topK);
+        p.topP = doc.floatMember(r, "top_p", d.topP);
+        p.presencePenalty = presence;
+        p.frequencyPenalty = frequency;
+        p.ignoreEos = doc.boolMember(r, "ignore_eos", false);
+        p.seed = doc.intMember(r, "seed", sys.randomInt());
+    }
+    return p;
+}
+
+pub func readStops(doc: JsonDoc, r: int): list[string] {
+    let v = doc.member(r, "stop");
+    var out: list[string] = [];
+    if (doc.kindOf(v) == JSON_STRING) {
+        out.push(doc.textOf(v));
+    } else if (doc.kindOf(v) == JSON_ARRAY) {
+        if (doc.sizeOf(v) > MAX_STOPS) {
+            throw RequestError(i"at most {$ MAX_STOPS $} stop strings are supported");
+        }
+        var s = doc.firstOf(v);
+        while (s >= 0) {
+            out.push(doc.textOf(s));
+            s = doc.nextOf(s);
+        }
+    } else if (doc.kindOf(v) != JSON_NULL) {
+        throw RequestError("stop must be a string or a list of strings");
+    }
+    var kept: list[string] = [];
+    for (s in out) {
+        # an empty string would match everything
+        if (s != "") {
+            kept.push(s);
+        }
+    }
+    return kept;
+}
+
+pub func readMessages(doc: JsonDoc, r: int): list[Message] {
+    let all = doc.member(r, "messages");
+    if (doc.kindOf(all) != JSON_ARRAY or doc.sizeOf(all) == 0) {
+        throw RequestError("messages must be a list with at least one message");
+    }
+    var out: list[Message] = [];
+    var v = doc.firstOf(all);
+    while (v >= 0) {
+        let role = doc.textMember(v, "role", "");
+        let message = Message();
+        if (role != "system" and role != "developer" and role != "user" and role != "assistant") {
+            throw RequestError(i"messages with the role '{$ role $}' are not supported");
+        }
+        if (doc.sizeOf(doc.member(v, "tool_calls")) > 0) {
+            throw RequestError("tool_calls is not supported (tool calling is not ported)");
+        }
+        let content = readContent(doc, doc.member(v, "content"));
+        var reasoning = "";
+        for (name in ["thinking", "reasoning", "reasoning_content"]) {
+            let given = doc.textMember(v, name, "");
+            if (given != "") {
+                reasoning = given;
+            }
+        }
+        safe {
+            message.role = if (role == "developer") { "system" } else { role };
+            message.content = content;
+            message.reasoning = reasoning;
+            message.hasReasoning = reasoning != "";
+        }
+        out.push(message);
+        v = doc.nextOf(v);
+    }
+    return out;
+}
+
+## A string, or a list of text parts, which are joined.
+func readContent(doc: JsonDoc, v: int): string {
+    if (doc.kindOf(v) == JSON_NULL) {
+        return "";
+    }
+    if (doc.kindOf(v) != JSON_ARRAY) {
+        return doc.textOf(v);
+    }
+    var parts: list[string] = [];
+    var part = doc.firstOf(v);
+    while (part >= 0) {
+        let kind = doc.textMember(part, "type", "");
+        if (kind != "text") {
+            throw RequestError(i"content parts of the type '{$ kind $}' are not supported");
+        }
+        parts.push(doc.textMember(part, "text", ""));
+        part = doc.nextOf(part);
+    }
+    return parts.join("");
+}
+
+## Whether a request leaves thinking on, by any of the three switches upstream takes.
+pub func wantsThinking(doc: JsonDoc, r: int): bool {
+    let switches = doc.member(r, "chat_template_kwargs");
+    if (doc.hasValue(switches, "enable_thinking")) {
+        return doc.boolMember(switches, "enable_thinking", true);
+    }
+    let kind = doc.textMember(doc.member(r, "thinking"), "type", "");
+    if (kind != "") {
+        if (kind != "enabled" and kind != "disabled") {
+            throw RequestError(i"thinking.type must be 'enabled' or 'disabled'; got '{$ kind $}'");
+        }
+        return kind == "enabled";
+    }
+    let effort = doc.textMember(r, "reasoning_effort", "").toLowerCase();
+    return effort != "none" and effort != "off";
+}

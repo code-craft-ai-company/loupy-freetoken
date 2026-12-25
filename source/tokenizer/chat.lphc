@@ -1,0 +1,155 @@
+@mode(host.native)
+
+# Chat messages to prompt text.
+# Upstream runs the checkpoint's Jinja template (python/freetoken/tokenizer/renderers/jinja.py). Here the three
+# templates that the Qwen3 checkpoints ship are written out, and a template is recognised by its text: another one is
+# an error, not a guess. Tool definitions, tool calls and tool results are not ported.
+
+import platform.sys as sys;
+from utils.json import (JsonDoc, jsonFile);
+
+pub class ChatError : Exception {}
+
+pub class Message {
+    ## "system", "user" or "assistant"
+    pub var role: string = "";
+    pub var content: string = "";
+    ## Of an assistant message that came with `reasoning_content`.
+    pub var reasoning: string = "";
+    pub var hasReasoning: bool = false;
+}
+
+pub const TEMPLATE_UNKNOWN: int = 0;
+## Qwen3 of April 2025 (0.6B to 235B-A22B): thinks unless enable_thinking is false.
+pub const TEMPLATE_HYBRID: int = 1;
+## Qwen3-*-Thinking-2507: always thinks, and the prompt opens the block.
+pub const TEMPLATE_THINKING: int = 2;
+## Qwen3-*-Instruct-2507: never thinks.
+pub const TEMPLATE_INSTRUCT: int = 3;
+
+## Which of the known templates a model directory has.
+pub func templateOf(directory: string): int {
+    var file = directory + "/chat_template.jinja";
+    if (sys.fileExists(file)) {
+        let mapped = sys.fileMap(file);
+        return templateKind(mapped.0, mapped.1);
+    }
+    file = directory + "/tokenizer_config.json";
+    if (not sys.fileExists(file)) {
+        return TEMPLATE_UNKNOWN;
+    }
+    let doc = jsonFile(file);
+    let t = doc.member(0, "chat_template");
+    if (t < 0) {
+        return TEMPLATE_UNKNOWN;
+    }
+    doc.textOf(t);
+    return templateKind(doc.bytesAt(t), doc.bytesLength(t));
+}
+
+func templateKind(a: int, n: int): int {
+    let h = fingerprint(a, n);
+    if (h == HASH_HYBRID) {
+        return TEMPLATE_HYBRID;
+    }
+    if (h == HASH_THINKING) {
+        return TEMPLATE_THINKING;
+    }
+    if (h == HASH_INSTRUCT) {
+        return TEMPLATE_INSTRUCT;
+    }
+    return TEMPLATE_UNKNOWN;
+}
+
+# the low 63 bits of the FNV-1a hash of each template
+const HASH_HYBRID: int = 1556632836362626377;
+const HASH_THINKING: int = 5552166098146484609;
+const HASH_INSTRUCT: int = 3986247033798543531;
+
+func fingerprint(a: int, n: int): int {
+    var h: wrapping uint64 = 0xCBF29CE484222325;
+    var i = 0;
+    while (i < n) {
+        h = (h ^ (sys.getU8(a + i) as wrapping uint64)) * 0x100000001B3;
+        i = i + 1;
+    }
+    return (h & 0x7FFFFFFFFFFFFFFF) as int;
+}
+
+const OPEN: string = "<|im_start|>";
+const CLOSE: string = "<|im_end|>\n";
+
+## The prompt that asks for the next assistant message.
+pub func renderChat(kind: int, messages: list[Message], thinking: bool): string {
+    if (kind == TEMPLATE_UNKNOWN) {
+        throw ChatError("the chat template of this checkpoint is not ported; use /v1/completions");
+    }
+    if (messages.len() == 0) {
+        throw ChatError("messages must not be empty");
+    }
+    # reasoning is kept in the turns after the last question
+    var query = messages.len() - 1;
+    var i = messages.len() - 1;
+    while (i >= 0) {
+        let m: Message = messages[i];
+        if (m.role == "user" and not (m.content.startsWith("<tool_response>") and m.content.endsWith("</tool_response>"))) {
+            query = i;
+            break;
+        }
+        i = i - 1;
+    }
+    var parts: list[string] = [];
+    i = 0;
+    while (i < messages.len()) {
+        let m: Message = messages[i];
+        parts.push(OPEN);
+        parts.push(m.role);
+        parts.push("\n");
+        if (m.role != "assistant" or kind == TEMPLATE_INSTRUCT) {
+            parts.push(m.content);
+        } else {
+            var reasoning = m.reasoning;
+            var content = m.content;
+            if (not m.hasReasoning and content.contains("</think>")) {
+                let around: list[string] = content.split("</think>");
+                let inner: list[string] = dropNewlinesAfter(around[0]).split("<think>");
+                reasoning = dropNewlinesBefore(inner[inner.len() - 1]);
+                content = dropNewlinesBefore(around[around.len() - 1]);
+            }
+            if (i > query and (i == messages.len() - 1 or reasoning != "")) {
+                parts.push("<think>\n");
+                parts.push(dropNewlinesAfter(dropNewlinesBefore(reasoning)));
+                parts.push("\n</think>\n\n");
+                parts.push(dropNewlinesBefore(content));
+            } else {
+                parts.push(content);
+            }
+        }
+        parts.push(CLOSE);
+        i = i + 1;
+    }
+    parts.push("<|im_start|>assistant\n");
+    if (kind == TEMPLATE_THINKING) {
+        parts.push("<think>\n");
+    } else if (kind == TEMPLATE_HYBRID and not thinking) {
+        parts.push("<think>\n\n</think>\n\n");
+    }
+    return parts.join("");
+}
+
+func dropNewlinesBefore(s: string): string {
+    let n = s.byteLength();
+    var i = 0;
+    while (i < n and s.byteAt(i) as int == 10) {
+        i = i + 1;
+    }
+    return s.slice(i);
+}
+
+func dropNewlinesAfter(s: string): string {
+    var out = s;
+    while (out.endsWith("\n")) {
+        out = out.slice(0, out.len() - 1);
+    }
+    return out;
+}

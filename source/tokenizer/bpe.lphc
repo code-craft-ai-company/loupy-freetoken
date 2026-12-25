@@ -1,0 +1,654 @@
+@mode(host.native)
+
+# The byte-level BPE tokenizer of a tokenizer.json file (GPT-2's scheme with Qwen's splitting rule).
+# Upstream: python/freetoken/tokenizer/{tokenize,detokenize}.py, which call Hugging Face's `tokenizers`; this follows
+# that library's behaviour, checked against it by tests/parity.
+#
+# Not done: the NFC normalisation that Qwen's file asks for. Text that is not in NFC (rare: decomposed accents) gets
+# the tokens of its own bytes.
+
+import platform.sys as sys;
+from tokenizer.unicode_data import (LETTER_RANGES, NUMBER_RANGES);
+from utils.json import (JsonDoc, jsonFile, JSON_STRING);
+
+pub class TokenizerError : Exception {}
+
+const QWEN_SPLIT: string = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+
+const CLASS_OTHER: int = 0;
+const CLASS_LETTER: int = 1;
+const CLASS_NUMBER: int = 2;
+const CLASS_SPACE: int = 3;
+
+pub class Tokenizer {
+    # the number of ids, added tokens included
+    pub var size: int = 0;
+    # bytes of token i: where (int) and how many (int), 16 bytes an id
+    var tokens: int = 0;
+    var special: list[bool] = [];
+    # bytes -> id: open addressing, a word a slot, id + 1
+    var words: int = 0;
+    var wordMask: int = 0;
+    # (left id, right id) -> rank and merged id: open addressing, 24 bytes a slot, key + 1
+    var pairs: int = 0;
+    var pairMask: int = 0;
+    # the id of each single byte
+    var byteIds: int = 0;
+    # the class of each code point, a byte each
+    var classes: int = 0;
+    # tokens that are found in the text before anything else
+    var added: list[int] = [];
+
+    pub modifier func load(path: string): void {
+        let doc = jsonFile(path);
+        let model = doc.member(0, "model");
+        if (doc.textMember(model, "type", "") != "BPE") {
+            throw TokenizerError(i"{$ path $}: only BPE tokenizers are ported");
+        }
+        this.checkSplit(path, doc);
+        this.loadClasses();
+        this.loadVocabulary(doc, model);
+        this.loadMerges(doc, model);
+    }
+
+    func checkSplit(path: string, doc: JsonDoc): void {
+        let first = doc.firstOf(doc.member(doc.member(0, "pre_tokenizer"), "pretokenizers"));
+        let regex = doc.textMember(doc.member(first, "pattern"), "Regex", "");
+        if (regex != QWEN_SPLIT) {
+            throw TokenizerError(i"{$ path $}: this splitting rule is not ported: {$ regex $}");
+        }
+    }
+
+    modifier func loadClasses(): void {
+        this.classes = sys.pagesAlloc(1114112);
+        markRanges(this.classes, LETTER_RANGES, CLASS_LETTER);
+        markRanges(this.classes, NUMBER_RANGES, CLASS_NUMBER);
+        markRanges(this.classes, "9-d,20-20,85-85,a0-a0,1680-1680,2000-200a,2028-2029,202f-202f,205f-205f,3000-3000",
+            CLASS_SPACE);
+    }
+
+    modifier func loadVocabulary(doc: JsonDoc, model: int): void {
+        let vocab = doc.member(model, "vocab");
+        let extra = doc.member(0, "added_tokens");
+        var most = 0;
+        var bytesNeeded = 0;
+        var key = doc.firstOf(vocab);
+        while (key >= 0) {
+            let v = doc.nextOf(key);
+            most = maxOf(most, checkedId(doc.intOf(v)));
+            bytesNeeded = bytesNeeded + doc.bytesLength(key);
+            key = doc.nextOf(v);
+        }
+        var t = doc.firstOf(extra);
+        while (t >= 0) {
+            most = maxOf(most, checkedId(doc.intMember(t, "id", -1)));
+            t = doc.nextOf(t);
+        }
+        this.size = most + 1;
+        this.tokens = sys.pagesAlloc(16 * this.size);
+        let arena = sys.pagesAlloc(bytesNeeded);
+        let slots = powerAbove(2 * this.size);
+        this.words = sys.pagesAlloc(8 * slots);
+        this.wordMask = slots - 1;
+        let decode = byteDecoder();
+        var at = arena;
+        key = doc.firstOf(vocab);
+        while (key >= 0) {
+            let v = doc.nextOf(key);
+            let id = doc.intOf(v);
+            let n = decodeSymbols(decode, doc.bytesAt(key), doc.bytesLength(key), at);
+            this.setToken(id, at, n);
+            this.addWord(id, at, n);
+            at = at + n;
+            key = doc.nextOf(v);
+        }
+        sys.pagesFree(decode, 4096);
+        this.byteIds = sys.pagesAlloc(8 * 256);
+        let one = sys.pagesAlloc(8);
+        var b = 0;
+        while (b < 256) {
+            sys.putU8(one, b);
+            let id = this.wordId(one, 1);
+            if (id < 0) {
+                throw TokenizerError(i"the vocabulary has no token for byte {$ b $}");
+            }
+            sys.putI64(this.byteIds + 8 * b, id);
+            b = b + 1;
+        }
+        sys.pagesFree(one, 8);
+        var i = 0;
+        while (i < this.size) {
+            this.special.push(false);
+            i = i + 1;
+        }
+        t = doc.firstOf(extra);
+        while (t >= 0) {
+            let id = doc.intMember(t, "id", -1);
+            let content = doc.member(t, "content");
+            if (doc.kindOf(content) != JSON_STRING or doc.bytesLength(content) == 0) {
+                throw TokenizerError("an added token has no text");
+            }
+            if (doc.boolMember(t, "lstrip", false) or doc.boolMember(t, "rstrip", false)
+                    or doc.boolMember(t, "single_word", false)) {
+                throw TokenizerError("added tokens with lstrip, rstrip or single_word are not ported");
+            }
+            this.setToken(id, doc.bytesAt(content), doc.bytesLength(content));
+            this.special[id] = doc.boolMember(t, "special", false);
+            this.added.push(id);
+            t = doc.nextOf(t);
+        }
+    }
+
+    func setToken(id: int, a: int, n: int): void {
+        sys.putI64(this.tokens + 16 * id, a);
+        sys.putI64(this.tokens + 16 * id + 8, n);
+    }
+
+    func addWord(id: int, a: int, n: int): void {
+        var slot = hashBytes(a, n) & this.wordMask;
+        while (sys.getI64(this.words + 8 * slot) != 0) {
+            slot = (slot + 1) & this.wordMask;
+        }
+        sys.putI64(this.words + 8 * slot, id + 1);
+    }
+
+    ## The id of the token with these bytes, or -1.
+    func wordId(a: int, n: int): int {
+        var slot = hashBytes(a, n) & this.wordMask;
+        while (true) {
+            let id = sys.getI64(this.words + 8 * slot) - 1;
+            if (id < 0) {
+                return -1;
+            }
+            if (this.tokenLength(id) == n and sameBytes(this.tokenBytes(id), a, n)) {
+                return id;
+            }
+            slot = (slot + 1) & this.wordMask;
+        }
+        return -1;
+    }
+
+    modifier func loadMerges(doc: JsonDoc, model: int): void {
+        let merges = doc.member(model, "merges");
+        let slots = powerAbove(2 * doc.sizeOf(merges) + 2);
+        this.pairs = sys.pagesAlloc(24 * slots);
+        this.pairMask = slots - 1;
+        let decode = byteDecoder();
+        let roomSize = 1048576;
+        let room = sys.pagesAlloc(roomSize);
+        var rank = 0;
+        var m = doc.firstOf(merges);
+        while (m >= 0) {
+            var a = 0;
+            var aSize = 0;
+            var b = 0;
+            var bSize = 0;
+            if (doc.kindOf(m) == JSON_STRING) {
+                # older files: "left right"
+                a = doc.bytesAt(m);
+                let all = doc.bytesLength(m);
+                while (aSize < all and sys.getU8(a + aSize) != 32) {
+                    aSize = aSize + 1;
+                }
+                b = a + aSize + 1;
+                bSize = all - aSize - 1;
+            } else if (doc.sizeOf(m) == 2) {
+                let left = doc.firstOf(m);
+                let right = doc.nextOf(left);
+                a = doc.bytesAt(left);
+                aSize = doc.bytesLength(left);
+                b = doc.bytesAt(right);
+                bSize = doc.bytesLength(right);
+            }
+            if (aSize <= 0 or bSize <= 0 or aSize + bSize > roomSize) {
+                throw TokenizerError(i"merge {$ rank $} is malformed");
+            }
+            let n = decodeSymbols(decode, a, aSize, room);
+            let k = decodeSymbols(decode, b, bSize, room + n);
+            let left = this.wordId(room, n);
+            let right = this.wordId(room + n, k);
+            let merged = this.wordId(room, n + k);
+            if (left < 0 or right < 0 or merged < 0) {
+                throw TokenizerError(i"merge {$ rank $} names a token that is not in the vocabulary");
+            }
+            this.addPair(left, right, rank, merged);
+            rank = rank + 1;
+            m = doc.nextOf(m);
+        }
+        sys.pagesFree(room, roomSize);
+        sys.pagesFree(decode, 4096);
+    }
+
+    func addPair(left: int, right: int, rank: int, merged: int): void {
+        let key = (left << 32) + right + 1;
+        var slot = hashInt(key) & this.pairMask;
+        while (sys.getI64(this.pairs + 24 * slot) != 0) {
+            if (sys.getI64(this.pairs + 24 * slot) == key) {
+                return;
+            }
+            slot = (slot + 1) & this.pairMask;
+        }
+        sys.putI64(this.pairs + 24 * slot, key);
+        sys.putI64(this.pairs + 24 * slot + 8, rank);
+        sys.putI64(this.pairs + 24 * slot + 16, merged);
+    }
+
+    ## Where the rank and merged id of a pair are, or 0.
+    func pairAt(left: int, right: int): int {
+        let key = (left << 32) + right + 1;
+        var slot = hashInt(key) & this.pairMask;
+        while (true) {
+            let found = sys.getI64(this.pairs + 24 * slot);
+            if (found == key) {
+                return this.pairs + 24 * slot + 8;
+            }
+            if (found == 0) {
+                return 0;
+            }
+            slot = (slot + 1) & this.pairMask;
+        }
+        return 0;
+    }
+
+    # --- ids to bytes ---
+
+    pub func tokenBytes(id: int): int {
+        return sys.getI64(this.tokens + 16 * id);
+    }
+
+    ## 0 for an id without a token: a model may have more outputs than the tokenizer has tokens.
+    pub func tokenLength(id: int): int {
+        return if (id < 0 or id >= this.size) { 0 } else { sys.getI64(this.tokens + 16 * id + 8) };
+    }
+
+    ## Whether an answer leaves this token out: <|im_end|>, but not <think>.
+    pub func isSpecial(id: int): bool {
+        return id >= 0 and id < this.size and this.special[id];
+    }
+
+    ## The id of an added token by its text, or -1.
+    pub func addedId(text: string): int {
+        for (id in this.added) {
+            if (sys.bytesEqualString(this.tokenBytes(id), this.tokenLength(id), text)) {
+                return id;
+            }
+        }
+        return -1;
+    }
+
+    # --- text to ids ---
+
+    pub func encode(text: string): list[int] {
+        let n = text.byteLength();
+        let a = sys.pagesAlloc(n + 8);
+        sys.stringStore(a, text);
+        let ids: list[int] = this.encodeBytes(a, n);
+        sys.pagesFree(a, n + 8);
+        return ids;
+    }
+
+    func encodeBytes(text: int, size: int): list[int] {
+        var out: list[int] = [];
+        # per symbol: id, previous, next; and the heap of possible merges, at most three a symbol
+        let work = sys.pagesAlloc(48 * (size + 1));
+        let scalars = sys.pagesAlloc(8 * (size + 2));
+        let offsets = sys.pagesAlloc(8 * (size + 2));
+        var start = 0;
+        var at = 0;
+        while (at <= size) {
+            let found = if (at < size) { this.addedAt(text + at, size - at) } else { -1 };
+            if (found >= 0 or at == size) {
+                let pieces: list[int] = this.encodePlain(text + start, at - start, scalars, offsets, work);
+                for (id in pieces) {
+                    out.push(id);
+                }
+                if (found >= 0) {
+                    out.push(found);
+                    at = at + this.tokenLength(found);
+                    start = at;
+                    if (at == size) {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            at = at + 1;
+        }
+        sys.pagesFree(work, 48 * (size + 1));
+        sys.pagesFree(scalars, 8 * (size + 2));
+        sys.pagesFree(offsets, 8 * (size + 2));
+        return out;
+    }
+
+    ## The longest added token that the text begins with, or -1.
+    func addedAt(a: int, left: int): int {
+        var best = -1;
+        var i = 0;
+        let first = sys.getU8(a);
+        while (i < this.added.len()) {
+            let id = this.added[i];
+            let n = this.tokenLength(id);
+            let b = this.tokenBytes(id);
+            if (n <= left and sys.getU8(b) == first and n > this.tokenLength(best) and sameBytes(a, b, n)) {
+                best = id;
+            }
+            i = i + 1;
+        }
+        return best;
+    }
+
+    ## Text without added tokens: split by the rule, then merge each piece.
+    func encodePlain(text: int, size: int, scalars: int, offsets: int, work: int): list[int] {
+        var out: list[int] = [];
+        let count = decodeScalars(text, size, scalars, offsets);
+        var i = 0;
+        while (i < count) {
+            let next = this.pieceEnd(scalars, i, count);
+            let a = sys.getI64(offsets + 8 * i);
+            let n = sys.getI64(offsets + 8 * next) - a;
+            var s = this.merge(text + a, n, work);
+            while (s >= 0) {
+                out.push(sys.getI64(work + 24 * s));
+                s = sys.getI64(work + 24 * s + 16);
+            }
+            i = next;
+        }
+        return out;
+    }
+
+    func classAt(scalars: int, i: int, count: int): int {
+        return if (i < count) { sys.getU8(this.classes + sys.getI64(scalars + 8 * i)) } else { -1 };
+    }
+
+    ## Where the piece that begins at scalar `i` ends: QWEN_SPLIT, its alternatives in order.
+    func pieceEnd(scalars: int, i: int, count: int): int {
+        let c = sys.getI64(scalars + 8 * i);
+        let kind = this.classAt(scalars, i, count);
+        if (c == 39) {
+            let n = contraction(scalars, i, count);
+            if (n > 0) {
+                return i + n;
+            }
+        }
+        let newline = c == 10 or c == 13;
+        var j = i;
+        if (kind != CLASS_LETTER and kind != CLASS_NUMBER and not newline) {
+            j = i + 1;
+        }
+        if (this.classAt(scalars, j, count) == CLASS_LETTER) {
+            while (this.classAt(scalars, j, count) == CLASS_LETTER) {
+                j = j + 1;
+            }
+            return j;
+        }
+        if (kind == CLASS_NUMBER) {
+            return i + 1;
+        }
+        j = if (c == 32) { i + 1 } else { i };
+        if (this.classAt(scalars, j, count) == CLASS_OTHER) {
+            while (this.classAt(scalars, j, count) == CLASS_OTHER) {
+                j = j + 1;
+            }
+            while (j < count and isNewline(sys.getI64(scalars + 8 * j))) {
+                j = j + 1;
+            }
+            return j;
+        }
+        # white space: up to its last line break; else all but the last, which belongs to the next word
+        var end = i;
+        var afterBreak = i;
+        while (this.classAt(scalars, end, count) == CLASS_SPACE) {
+            end = end + 1;
+            if (isNewline(sys.getI64(scalars + 8 * (end - 1)))) {
+                afterBreak = end;
+            }
+        }
+        if (afterBreak > i) {
+            return afterBreak;
+        }
+        return if (end == count or end == i + 1) { end } else { end - 1 };
+    }
+
+    ## Merge the bytes of one piece. The symbols that are left are a list in `work` (id, previous, next); its first one.
+    ## A heap keeps this fast for a piece of any length.
+    func merge(a: int, n: int, work: int): int {
+        let heap = work + 24 * n;
+        var i = 0;
+        while (i < n) {
+            sys.putI64(work + 24 * i, sys.getI64(this.byteIds + 8 * sys.getU8(a + i)));
+            sys.putI64(work + 24 * i + 8, i - 1);
+            sys.putI64(work + 24 * i + 16, if (i + 1 < n) { i + 1 } else { -1 });
+            i = i + 1;
+        }
+        var size = 0;
+        i = 0;
+        while (i + 1 < n) {
+            size = this.offer(work, heap, size, i);
+            i = i + 1;
+        }
+        while (size > 0) {
+            # rank first, then the leftmost place
+            let top = sys.getI64(heap);
+            size = size - 1;
+            heapFix(heap, size, sys.getI64(heap + 8 * size));
+            let rank = top >> 32;
+            let left = top & 4294967295;
+            let leftId = sys.getI64(work + 24 * left);
+            let right = sys.getI64(work + 24 * left + 16);
+            if (leftId < 0 or right < 0) {
+                continue;
+            }
+            let pair = this.pairAt(leftId, sys.getI64(work + 24 * right));
+            if (pair == 0 or sys.getI64(pair) != rank) {
+                # an older offer: the symbols changed since
+                continue;
+            }
+            let after = sys.getI64(work + 24 * right + 16);
+            sys.putI64(work + 24 * left, sys.getI64(pair + 8));
+            sys.putI64(work + 24 * right, -1);
+            sys.putI64(work + 24 * left + 16, after);
+            if (after >= 0) {
+                sys.putI64(work + 24 * after + 8, left);
+                size = this.offer(work, heap, size, left);
+            }
+            let before = sys.getI64(work + 24 * left + 8);
+            if (before >= 0) {
+                size = this.offer(work, heap, size, before);
+            }
+        }
+        return if (n > 0) { 0 } else { -1 };
+    }
+
+    ## Put the merge of a symbol and its successor on the heap, if there is one; the new size of the heap.
+    func offer(work: int, heap: int, size: int, left: int): int {
+        let right = sys.getI64(work + 24 * left + 16);
+        let pair = this.pairAt(sys.getI64(work + 24 * left), sys.getI64(work + 24 * right));
+        if (pair == 0) {
+            return size;
+        }
+        let key = (sys.getI64(pair) << 32) + left;
+        var i = size;
+        while (i > 0 and sys.getI64(heap + 8 * ((i - 1) / 2)) > key) {
+            sys.putI64(heap + 8 * i, sys.getI64(heap + 8 * ((i - 1) / 2)));
+            i = (i - 1) / 2;
+        }
+        sys.putI64(heap + 8 * i, key);
+        return size + 1;
+    }
+}
+
+## Put `key` in the place of the least entry of a heap of `size` entries.
+func heapFix(heap: int, size: int, key: int): void {
+    var i = 0;
+    while (2 * i + 1 < size) {
+        var c = 2 * i + 1;
+        if (c + 1 < size and sys.getI64(heap + 8 * (c + 1)) < sys.getI64(heap + 8 * c)) {
+            c = c + 1;
+        }
+        if (sys.getI64(heap + 8 * c) >= key) {
+            break;
+        }
+        sys.putI64(heap + 8 * i, sys.getI64(heap + 8 * c));
+        i = c;
+    }
+    sys.putI64(heap + 8 * i, key);
+}
+
+func isNewline(c: int): bool {
+    return c == 10 or c == 13;
+}
+
+## The length of 's, 't, 're, 've, 'm, 'll or 'd at `i`, in either case; 0 when there is none.
+func contraction(scalars: int, i: int, count: int): int {
+    let a = if (i + 1 < count) { sys.getI64(scalars + 8 * (i + 1)) | 32 } else { 0 };
+    if (a == 115 or a == 116 or a == 109 or a == 100) {
+        return 2;
+    }
+    let b = if (i + 2 < count) { sys.getI64(scalars + 8 * (i + 2)) | 32 } else { 0 };
+    if ((a == 114 or a == 118) and b == 101 or a == 108 and b == 108) {
+        return 3;
+    }
+    return 0;
+}
+
+func maxOf(a: int, b: int): int {
+    return if (a > b) { a } else { b };
+}
+
+func checkedId(id: int): int {
+    if (id < 0 or id > 16777216) {
+        throw TokenizerError(i"token id {$ id $} is out of range");
+    }
+    return id;
+}
+
+func powerAbove(n: int): int {
+    var p = 16;
+    while (p < n) {
+        p = p * 2;
+    }
+    return p;
+}
+
+func sameBytes(a: int, b: int, n: int): bool {
+    var i = 0;
+    while (i < n) {
+        if (sys.getU8(a + i) != sys.getU8(b + i)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+func hashBytes(a: int, n: int): int {
+    var h: wrapping uint64 = 0xCBF29CE484222325;
+    var i = 0;
+    while (i < n) {
+        h = (h ^ (sys.getU8(a + i) as wrapping uint64)) * 0x100000001B3;
+        i = i + 1;
+    }
+    return ((h ^ (h >> 32)) & 0x7FFFFFFF) as int;
+}
+
+func hashInt(k: int): int {
+    var h: wrapping uint64 = k as wrapping uint64;
+    h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9;
+    return ((h >> 27) & 0x7FFFFFFF) as int;
+}
+
+## Set the class of every code point of ranges like "41-5a,61-7a".
+func markRanges(classes: int, ranges: string, kind: int): void {
+    let n = ranges.byteLength();
+    var first = 0;
+    var v = 0;
+    var i = 0;
+    while (i <= n) {
+        let c = if (i < n) { ranges.byteAt(i) as int } else { 44 };
+        if (c == 45) {
+            first = v;
+            v = 0;
+        } else if (c == 44) {
+            while (first <= v) {
+                sys.putU8(classes + first, kind);
+                first = first + 1;
+            }
+            v = 0;
+        } else {
+            v = v * 16 + (if (c >= 97) { c - 87 } else { c - 48 });
+        }
+        i = i + 1;
+    }
+}
+
+## GPT-2 writes every byte of a token as a printable character. The table gives the byte of a character below 512, + 1.
+func byteDecoder(): int {
+    let table = sys.pagesAlloc(4096);
+    var next = 256;
+    var b = 0;
+    while (b < 256) {
+        if (b >= 33 and b <= 126 or b >= 161 and b <= 172 or b >= 174) {
+            sys.putI64(table + 8 * b, b + 1);
+        } else {
+            sys.putI64(table + 8 * next, b + 1);
+            next = next + 1;
+        }
+        b = b + 1;
+    }
+    return table;
+}
+
+## The bytes that a token of the vocabulary stands for, written to `target`; how many.
+func decodeSymbols(table: int, a: int, n: int, target: int): int {
+    var i = 0;
+    var out = 0;
+    while (i < n) {
+        let c = sys.getU8(a + i);
+        var scalar = c;
+        if (c >= 192 and c < 224 and i + 1 < n) {
+            scalar = ((c & 31) << 6) | (sys.getU8(a + i + 1) & 63);
+            i = i + 1;
+        }
+        let b = if (scalar < 512) { sys.getI64(table + 8 * scalar) } else { 0 };
+        if (b == 0 or c >= 224) {
+            throw TokenizerError("the vocabulary is not in GPT-2's byte alphabet");
+        }
+        sys.putU8(target + out, b - 1);
+        out = out + 1;
+        i = i + 1;
+    }
+    return out;
+}
+
+## The code points of UTF-8 text and where each begins; the entry after the last is the end. Loup strings are always
+## well-formed UTF-8.
+func decodeScalars(a: int, n: int, scalars: int, offsets: int): int {
+    var count = 0;
+    var i = 0;
+    while (i < n) {
+        let c = sys.getU8(a + i);
+        var scalar = c;
+        var length = 1;
+        if (c >= 240) {
+            scalar = c & 7;
+            length = 4;
+        } else if (c >= 224) {
+            scalar = c & 15;
+            length = 3;
+        } else if (c >= 192) {
+            scalar = c & 31;
+            length = 2;
+        }
+        var k = 1;
+        while (k < length) {
+            scalar = (scalar << 6) | (sys.getU8(a + i + k) & 63);
+            k = k + 1;
+        }
+        sys.putI64(scalars + 8 * count, scalar);
+        sys.putI64(offsets + 8 * count, i);
+        count = count + 1;
+        i = i + length;
+    }
+    sys.putI64(offsets + 8 * count, n);
+    return count;
+}
