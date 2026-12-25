@@ -66,7 +66,7 @@ func attentionUnit(state: int, unit: int, scratch: int): void {
         p = p + 1;
     }
     scaleFloats(count, scores, scale as float32);
-    softmax(count, scores);
+    softmax(count, scores, scratch);
     let target = out + 4 * (t * outStride + h * dim);
     zeroFloats(dim, target);
     p = 0;
@@ -100,7 +100,7 @@ func runUnit(state: int, job: int, unit: int, scratch: int): void {
         attentionUnit(state, unit, scratch);
     } else if (job == JOB_SILU) {
         let stride = 4 * arg(state, 1);
-        gateSilu(arg(state, 0), arg(state, 2) + unit * stride, arg(state, 3) + unit * stride);
+        gateSilu(arg(state, 0), arg(state, 2) + unit * stride, arg(state, 3) + unit * stride, scratch);
     } else if (job == JOB_PACK) {
         packBlock(unit, arg(state, 0), arg(state, 1), arg(state, 2), arg(state, 3), arg(state, 4) != 0);
     }

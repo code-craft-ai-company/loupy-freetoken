@@ -88,13 +88,14 @@ pub class Sampler {
         if (not limited and p.topP >= 1.0) {
             var left = this.uniform() * total;
             i = 0;
-            while (i < this.vocab - 1) {
+            while (i < this.vocab) {
                 left = left - sys.getF64(this.weights + 8 * i);
                 if (left < 0.0) {
                     return i;
                 }
                 i = i + 1;
             }
+            # only rounding leads here
             return largest(this.vocab, logits);
         }
         # take tokens from the most probable down until top-k and top-p are met; a heap avoids sorting the rest

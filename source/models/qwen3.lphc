@@ -6,7 +6,7 @@
 
 import platform.sys as sys;
 from core.math import (cos, sin, pow, sqrt);
-from kernel.ops import (alignedWidth, rmsNorm, rotate, softmax, addScaled, copyFloats, zeroFloats);
+from kernel.ops import (EXP_SCRATCH, alignedWidth, rmsNorm, rotate, softmax, addScaled, copyFloats, zeroFloats);
 from kernel.parallel import (Pool, JOB_ATTENTION);
 from models.config import (ModelConfig);
 from models.packed import (PackedMatrix, readFloats, loadVector, packsWide);
@@ -141,6 +141,7 @@ pub class Qwen3Model {
     let result: int;
     let gathered: int;
     let router: int;
+    let scratch: int;
     let picks: int;
     let pickWeights: int;
     ## The logits of the last forward pass: `config.vocab` float32 values.
@@ -194,6 +195,7 @@ pub class Qwen3Model {
         this.middle = sys.pagesAlloc(4 * chunk * alignedWidth(widest));
         this.middle2 = sys.pagesAlloc(4 * chunk * alignedWidth(widest));
         this.router = sys.pagesAlloc(4 * chunk * alignedWidth(g.experts + 1));
+        this.scratch = sys.pagesAlloc(4 * EXP_SCRATCH);
         this.picks = sys.pagesAlloc(8 * chunk * (g.expertsPerToken + 1));
         this.pickWeights = sys.pagesAlloc(4 * chunk * (g.expertsPerToken + 1));
         this.logits = sys.pagesAlloc(4 * alignedWidth(g.vocab));
@@ -343,7 +345,7 @@ pub class Qwen3Model {
         var t = 0;
         while (t < count) {
             let row = this.router + 4 * t * routes;
-            softmax(g.experts, row);
+            softmax(g.experts, row, this.scratch);
             pickTop(g.experts, top, row, this.picks + 8 * t * top, this.pickWeights + 4 * t * top, g.normTopK);
             zeroFloats(g.hidden, this.result + 4 * t * stride);
             t = t + 1;

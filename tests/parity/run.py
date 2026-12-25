@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Compare the port with Hugging Face transformers and tokenizers: tests/parity/run.py QWEN3_DIR
+"""Compare the port with Hugging Face transformers and tokenizers: tests/parity/run.py QWEN3_DIR [PART]...
 
 QWEN3_DIR is a dense Qwen3 checkpoint, for example Qwen/Qwen3-0.6B. The MoE cases use a small random model that
-make_moe.py writes. Needs torch, transformers, tokenizers and jinja2, and `tools/build.sh tests/parity/probe.lphc
+make_moe.py writes. PART is text, sampler, moe or dense; all by default.
+Needs torch, transformers, tokenizers and jinja2, and `tools/build.sh tests/parity/probe.lphc
 build/probe` first.
 """
 
@@ -99,6 +100,28 @@ def check_chat(model: Path, tmp: Path) -> None:
     report(f"chat template: {len(requests)} requests", wrong)
 
 
+def check_sampler(tmp: Path) -> None:
+    n, draws = 50, 200000
+    logits = torch.randn(n, generator=torch.Generator().manual_seed(5)) * 2
+    (tmp / "logits").write_bytes(logits.numpy().tobytes())
+    for temperature, k, p in [(1.0, -1, 1.0), (0.6, 20, 0.95), (1.5, 7, 1.0), (1.0, -1, 0.5), (0.8, 10, 0.3)]:
+        # upstream's order: temperature, top-k, renormalise, top-p
+        probs = torch.softmax(logits / temperature, 0)
+        order = probs.argsort(descending=True)
+        kept = probs[order]
+        if k > 0:
+            kept[k:] = 0
+        kept = kept / kept.sum()
+        kept[kept.cumsum(0) - kept > p] = 0
+        want = torch.zeros(n)
+        want[order] = kept / kept.sum()
+        got = torch.tensor([int(x) for x in probe("sample", tmp / "logits", draws, temperature, k, p)[0].split()])
+        spread = (want * (1 - want) / draws).sqrt()
+        off = (got / draws - want).abs() > 5 * spread + 1e-9
+        wrong = [f"token {i}: drawn {got[i] / draws:.5f}, expected {want[i]:.5f}" for i in off.nonzero().flatten()]
+        report(f"sampler: temperature {temperature}, top-k {k}, top-p {p}", wrong)
+
+
 def answers(model: Path, prompts: list[list[int]], count: int) -> list[tuple[list[int], list[float]]]:
     """Greedy answers of the reference in float32, and by how much each token beat the next one."""
     net = AutoModelForCausalLM.from_pretrained(model, dtype=torch.float32, attn_implementation="eager").eval()
@@ -130,6 +153,8 @@ def check_generation(name: str, model: Path, tmp: Path, prompts, count: int, set
                 at = next((k for k, (a, b) in enumerate(zip(tokens, ids)) if a != b), min(len(tokens), len(ids)))
                 wrong.append(f"prompt {i}: token {at} of {count} differs; the reference preferred its own by "
                              f"{margins[min(at, count - 1)]:.4f}")
+        if len({t for ids, _ in want for t in ids}) < 10:
+            wrong.append("the reference repeats itself too much for this to be a test")
         report(f"{name}: threads {threads}, slots {slots or 'all'}, chunk {chunk}, cached {cached}", wrong)
 
 
@@ -137,20 +162,28 @@ def main() -> None:
     dense = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
-        check_tokenizer(dense, tmp)
-        check_chat(dense, tmp)
-        moe = tmp / "moe"
-        subprocess.run([sys.executable, Path(__file__).with_name("make_moe.py"), moe, dense], check=True,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        rng = random.Random(3)
-        long = [rng.randrange(1000, 100000) for _ in range(300)]
-        # the third and fourth prompt share whole pages with the second
-        prompts = [long[:1], long, long[:200] + long[:40], long, long[5:70]]
-        check_generation("MoE", moe, tmp, prompts, 24, [(1, 0, 256), (4, 0, 256), (4, 7, 256), (3, 1, 50)])
-        tok = Tokenizer.from_file(str(dense / "tokenizer.json"))
-        readme = tok.encode((ROOT / "LICENSE").read_text()).ids
-        prompts = [tok.encode("The capital of France is").ids, readme[:400], readme[:330] + readme[:30]]
-        check_generation("dense", dense, tmp, prompts, 24, [(4, 0, 256), (2, 0, 100)])
+        parts = sys.argv[2:] or ["text", "sampler", "moe", "dense"]
+        if "text" in parts:
+            check_tokenizer(dense, tmp)
+            check_chat(dense, tmp)
+        if "sampler" in parts:
+            check_sampler(tmp)
+        if "moe" in parts:
+            rng = random.Random(3)
+            long = [rng.randrange(1000, 100000) for _ in range(300)]
+            # the third and fourth prompt share whole pages with the second
+            prompts = [long[:1], long, long[:200] + long[:40], long, long[5:70]]
+            for kind, settings in {"bfloat16": [(1, 0, 256), (4, 0, 256), (4, 7, 256), (3, 1, 50)],
+                                   "float16": [(4, 0, 256)], "float32": [(4, 5, 256)]}.items():
+                moe = tmp / kind
+                subprocess.run([sys.executable, Path(__file__).with_name("make_moe.py"), moe, dense, kind],
+                               check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                check_generation(f"MoE in {kind}", moe, tmp, prompts, 24, settings)
+        if "dense" in parts:
+            tok = Tokenizer.from_file(str(dense / "tokenizer.json"))
+            text = tok.encode((ROOT / "LICENSE").read_text()).ids
+            prompts = [tok.encode("The capital of France is").ids, text[:400], text[:330] + text[:30]]
+            check_generation("dense", dense, tmp, prompts, 24, [(4, 0, 256), (2, 0, 100)])
     print("failed" if failures else "all passed")
     sys.exit(1 if failures else 0)
 

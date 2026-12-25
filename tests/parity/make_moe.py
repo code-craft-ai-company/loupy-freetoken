@@ -1,9 +1,9 @@
 """Write a small Qwen3-MoE checkpoint with random weights, to compare the port with transformers.
 
-    python tests/parity/make_moe.py OUTPUT_DIR TOKENIZER_DIR
+    python tests/parity/make_moe.py OUTPUT_DIR TOKENIZER_DIR [DTYPE]
 
 One dense layer among the MoE layers, an untied head, two safetensors files, and kv heads != heads, so every path of the
-loader and the model runs. TOKENIZER_DIR is any Qwen3 checkpoint; its tokenizer is copied.
+loader and the model runs. TOKENIZER_DIR is any Qwen3 checkpoint; its tokenizer is copied. DTYPE is bfloat16, float16 or float32.
 """
 
 import shutil
@@ -21,7 +21,7 @@ config = Qwen3MoeConfig(
     norm_topk_prob=True, decoder_sparse_step=1, mlp_only_layers=[1], max_position_embeddings=2048,
     rope_theta=1000000.0, tie_word_embeddings=False, initializer_range=0.2, eos_token_id=151645, bos_token_id=151643,
 )
-model = Qwen3MoeForCausalLM(config).to(torch.bfloat16)
+model = Qwen3MoeForCausalLM(config).to(getattr(torch, sys.argv[3] if len(sys.argv) > 3 else "bfloat16"))
 model.save_pretrained(out, max_shard_size="30MB")
 for name in ("tokenizer.json", "tokenizer_config.json"):
     shutil.copy(tokenizer / name, out / name)

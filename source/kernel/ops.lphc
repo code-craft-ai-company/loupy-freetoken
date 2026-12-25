@@ -6,7 +6,7 @@
 # Every heavy product has one shape, `y[j] += sum over k of c[k] * row_k[j]`: the loop over j has no reduction, so clang
 # vectorises it without being allowed to reorder additions, and a result does not depend on the thread count.
 
-from core.math import (sqrt, exp);
+from core.math import (sqrt);
 
 ## Output columns of one block of a packed matrix.
 pub const BLOCK: int = 512;
@@ -270,27 +270,97 @@ pub func rotate(dim: int, x: int, table: int): void {
     }
 }
 
-## The softmax of `n` values, in place.
-pub func softmax(n: int, x: int): void {
+## Values that `expStrip` takes at a time, and the float32 values of scratch that softmax and gateSilu need.
+const STRIP: int = 256;
+pub const EXP_SCRATCH: int = 512;
+
+## x[j] = e^x[j] for up to STRIP values, to about one unit in the last place; results below 2^-126 become that.
+##
+## The `exp` of core.math is a call per value, which was most of the time of a long prompt. Here x = n ln 2 + r; a
+## polynomial gives e^r, and 2^n is made from its bits. Loup has no cast between a float and its bits, so they pass
+## through memory: three loops, all of which clang vectorises.
+func expStrip(n: int, x: int, scratch: int): void {
+    @unsafe("overlay: n float32 values")
+    var xx: buffer[float32, 1073741824] = x;
+    @unsafe("overlay: STRIP float32 values of scratch")
+    var shifted: buffer[float32, 256] = scratch;
+    @unsafe("overlay: the same scratch as bits")
+    var bits: buffer[uint32, 256] = scratch;
+    let low = -87.0 as float32;
+    let high = 88.0 as float32;
+    let perLog2 = 1.4426950408889634 as float32;
+    # 1.5 * 2^23: adding it leaves the rounded value in the low bits
+    let magic = 12582912.0 as float32;
+    let log2High = 0.693359375 as float32;
+    let log2Low = -0.000212194440 as float32;
+    let c6 = 0.0013888889 as float32;
+    let c5 = 0.0083333333 as float32;
+    let c4 = 0.0416666667 as float32;
+    let c3 = 0.1666666667 as float32;
+    let c2 = 0.5 as float32;
+    let one = 1.0 as float32;
+    var j = 0;
+    while (j < n) {
+        let v = xx[j];
+        let above = if (v > low) { v } else { low };
+        let w = if (above < high) { above } else { high };
+        let t = w * perLog2 + magic;
+        let k = t - magic;
+        let r = (w - k * log2High) - k * log2Low;
+        shifted[j] = t;
+        xx[j] = one + r * (one + r * (c2 + r * (c3 + r * (c4 + r * (c5 + r * c6)))));
+        j = j + 1;
+    }
+    j = 0;
+    while (j < n) {
+        bits[j] = (((bits[j] as wrapping uint32) + (127 as wrapping uint32)) << 23) as uint32;
+        j = j + 1;
+    }
+    j = 0;
+    while (j < n) {
+        xx[j] = xx[j] * shifted[j];
+        j = j + 1;
+    }
+}
+
+## The softmax of `n` values, in place. `scratch`: EXP_SCRATCH float32 values.
+pub func softmax(n: int, x: int, scratch: int): void {
     @unsafe("overlay: n float32 values")
     var xx: buffer[float32, 1073741824] = x;
     var top = xx[0];
     var j = 1;
     while (j < n) {
-        if (xx[j] > top) {
-            top = xx[j];
-        }
+        let v = xx[j];
+        top = if (v > top) { v } else { top };
         j = j + 1;
     }
-    var sum = 0.0;
     j = 0;
     while (j < n) {
-        let e = exp((xx[j] - top) as float);
-        xx[j] = e as float32;
-        sum = sum + e;
+        xx[j] = xx[j] - top;
         j = j + 1;
     }
-    let scale = (1.0 / sum) as float32;
+    var i = 0;
+    while (i < n) {
+        expStrip(if (n - i < STRIP) { n - i } else { STRIP }, x + 4 * i, scratch);
+        i = i + STRIP;
+    }
+    var s0 = 0.0;
+    var s1 = 0.0;
+    var s2 = 0.0;
+    var s3 = 0.0;
+    j = 0;
+    while (j + 4 <= n) {
+        s0 = s0 + (xx[j] as float);
+        s1 = s1 + (xx[j + 1] as float);
+        s2 = s2 + (xx[j + 2] as float);
+        s3 = s3 + (xx[j + 3] as float);
+        j = j + 4;
+    }
+    while (j < n) {
+        s0 = s0 + (xx[j] as float);
+        j = j + 1;
+    }
+    let scale = (1.0 / ((s0 + s1) + (s2 + s3))) as float32;
     j = 0;
     while (j < n) {
         xx[j] = xx[j] * scale;
@@ -298,17 +368,30 @@ pub func softmax(n: int, x: int): void {
     }
 }
 
-## The gated activation of an MLP: up[j] *= silu(gate[j]), silu(v) = v / (1 + e^-v).
-pub func gateSilu(n: int, up: int, gate: int): void {
-    @unsafe("overlay: n float32 values")
-    var u: buffer[float32, 1073741824] = up;
-    @unsafe("overlay: n float32 values")
-    var g: buffer[float32, 1073741824] = gate;
-    var j = 0;
-    while (j < n) {
-        let v = g[j] as float;
-        u[j] = u[j] * ((v / (1.0 + exp(0.0 - v))) as float32);
-        j = j + 1;
+## The gated activation of an MLP: up[j] *= silu(gate[j]), silu(v) = v / (1 + e^-v). `scratch`: EXP_SCRATCH values.
+pub func gateSilu(n: int, up: int, gate: int, scratch: int): void {
+    @unsafe("overlay: STRIP float32 values of scratch")
+    var e: buffer[float32, 256] = scratch + 4 * STRIP;
+    let one = 1.0 as float32;
+    var i = 0;
+    while (i < n) {
+        let count = if (n - i < STRIP) { n - i } else { STRIP };
+        @unsafe("overlay: n float32 values")
+        var u: buffer[float32, 1073741824] = up + 4 * i;
+        @unsafe("overlay: n float32 values")
+        var g: buffer[float32, 1073741824] = gate + 4 * i;
+        var j = 0;
+        while (j < count) {
+            e[j] = -g[j];
+            j = j + 1;
+        }
+        expStrip(count, scratch + 4 * STRIP, scratch);
+        j = 0;
+        while (j < count) {
+            u[j] = u[j] * (g[j] / (one + e[j]));
+            j = j + 1;
+        }
+        i = i + STRIP;
     }
 }
 

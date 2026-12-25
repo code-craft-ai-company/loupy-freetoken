@@ -1,0 +1,199 @@
+@mode(host.native)
+
+# As much of HTTP/1.1 as an API server needs: one request a connection, bodies with a Content-Length, answers whole or
+# as server-sent events. Upstream uses uvicorn and FastAPI.
+
+import platform.sys as sys;
+import system.time as clock;
+from utils.writer import (Writer);
+
+pub const MAX_HEAD: int = 65536;
+pub const MAX_BODY: int = 33554432;
+## A request has to arrive within this time.
+const REQUEST_NS: int = 30000000000;
+
+pub class HttpError : Exception {}
+
+pub class HttpRequest {
+    pub let fd: int;
+    pub var method: string = "";
+    ## Without the query.
+    pub var path: string = "";
+    ## Where the body is and its size.
+    pub var body: int = 0;
+    pub var bodySize: int = 0;
+    var data: int = 0;
+    var room: int = 0;
+
+    new(fd: int) {
+        this.fd = fd;
+    }
+
+    pub modifier func release(): void {
+        if (this.data != 0) {
+            sys.pagesFree(this.data, this.room);
+            this.data = 0;
+        }
+    }
+
+    ## Read the request. False when the client sent nothing. Throws HttpError with the status in front of the message.
+    pub modifier func receive(): bool {
+        let deadline = clock.monotonicNs() + REQUEST_NS;
+        this.room = MAX_HEAD;
+        this.data = sys.pagesAlloc(MAX_HEAD);
+        var size = 0;
+        var head = -1;
+        while (head < 0) {
+            if (size == MAX_HEAD) {
+                throw HttpError("431 the request head is too large");
+            }
+            let n = readBefore(deadline, this.fd, this.data + size, MAX_HEAD - size);
+            if (n <= 0) {
+                if (size == 0) {
+                    return false;
+                }
+                throw HttpError("400 the request ended early");
+            }
+            let begin = if (size > 3) { size - 3 } else { 0 };
+            size = size + n;
+            head = headEnd(this.data, begin, size);
+        }
+        let lines: list[string] = sys.stringLoad(this.data, head).split("\r\n");
+        let words: list[string] = lines[0].split(" ");
+        if (words.len() != 3 or not words[2].startsWith("HTTP/1.")) {
+            throw HttpError("400 malformed request line");
+        }
+        this.method = words[0];
+        let target: list[string] = words[1].split("?");
+        this.path = target[0];
+        var length = 0;
+        var waits = false;
+        var i = 1;
+        while (i < lines.len()) {
+            let line = lines[i];
+            let colon = line.indexOf(":");
+            i = i + 1;
+            if (colon <= 0) {
+                continue;
+            }
+            let name = line.slice(0, colon).toLowerCase();
+            let value = line.slice(colon + 1).trim();
+            if (name == "content-length") {
+                length = parseLength(value);
+            } else if (name == "transfer-encoding") {
+                throw HttpError("411 a request body needs a Content-Length");
+            } else if (name == "expect" and value.toLowerCase() == "100-continue") {
+                waits = true;
+            }
+        }
+        if (length > MAX_BODY) {
+            throw HttpError(i"413 the request body is larger than {$ MAX_BODY $} bytes");
+        }
+        let have = size - head - 4;
+        if (head + 4 + length > this.room) {
+            let moved = sys.pagesAlloc(head + 4 + length);
+            sys.bytesCopy(moved, this.data, size);
+            sys.pagesFree(this.data, this.room);
+            this.data = moved;
+            this.room = head + 4 + length;
+        }
+        if (waits and have < length) {
+            sendText(this.fd, "HTTP/1.1 100 Continue\r\n\r\n");
+        }
+        this.body = this.data + head + 4;
+        this.bodySize = length;
+        var got = have;
+        while (got < length) {
+            let n = readBefore(deadline, this.fd, this.body + got, length - got);
+            if (n <= 0) {
+                throw HttpError("400 the request ended early");
+            }
+            got = got + n;
+        }
+        return true;
+    }
+}
+
+func readBefore(deadline: int, fd: int, a: int, n: int): int {
+    if (clock.monotonicNs() > deadline) {
+        throw HttpError("408 the request took too long");
+    }
+    return sys.fdRead(fd, a, n);
+}
+
+func headEnd(a: int, begin: int, size: int): int {
+    var i = begin;
+    while (i + 4 <= size) {
+        # CR LF CR LF
+        if (sys.getU32(a + i) == 168626701) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+func parseLength(s: string): int {
+    let n = s.byteLength();
+    if (n == 0 or n > 15) {
+        throw HttpError("400 malformed Content-Length");
+    }
+    var v = 0;
+    var i = 0;
+    while (i < n) {
+        let c = s.byteAt(i) as int;
+        if (c < 48 or c > 57) {
+            throw HttpError("400 malformed Content-Length");
+        }
+        v = v * 10 + (c - 48);
+        i = i + 1;
+    }
+    return v;
+}
+
+func reasonOf(status: int): string {
+    return match (status) {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        411 => "Length Required",
+        413 => "Content Too Large",
+        431 => "Request Header Fields Too Large",
+        _ => "Internal Server Error"
+    };
+}
+
+## Send a whole answer; false when the client is gone.
+pub func sendJson(fd: int, status: int, body: Writer): bool {
+    let w = Writer();
+    w.text("HTTP/1.1 ");
+    w.number(status);
+    w.text(" ");
+    w.text(reasonOf(status));
+    w.text("\r\nContent-Type: application/json\r\nContent-Length: ");
+    w.number(body.size());
+    w.text("\r\nConnection: close\r\n\r\n");
+    w.bytes(body.bytesAt(), body.size());
+    let ok = sendBytes(fd, w);
+    w.release();
+    return ok;
+}
+
+pub func sendBytes(fd: int, w: Writer): bool {
+    return sys.socketSend(fd, w.bytesAt(), w.size());
+}
+
+## Send the head of a stream of events; the end of the connection ends it.
+pub func beginEvents(fd: int): bool {
+    return sendText(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+}
+
+func sendText(fd: int, s: string): bool {
+    let w = Writer();
+    w.text(s);
+    let ok = sendBytes(fd, w);
+    w.release();
+    return ok;
+}

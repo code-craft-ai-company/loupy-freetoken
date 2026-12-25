@@ -1,0 +1,411 @@
+@mode(host.native)
+
+# The OpenAI-compatible server.
+# Upstream: python/freetoken/server/{api_server,openai_api,control_api}.py. Requests run one after another, in the
+# order they connect. Not ported: the Anthropic and Responses APIs, tool calls, metrics, the control plane.
+
+import platform.sys as sys;
+import system.time as clock;
+from engine.engine import (Engine, RequestError);
+from engine.sample import (SamplingParams);
+from server.http import (HttpError, HttpRequest, beginEvents, sendBytes, sendJson);
+from server.reasoning import (ReasoningSplit);
+from server.requests import (SamplingDefaults, readMessages, readSampling, readStops, refuseUnported, samplingDefaults,
+    wantsThinking);
+from tokenizer.bpe import (Tokenizer);
+from tokenizer.chat import (ChatError, TEMPLATE_THINKING, renderChat, templateOf);
+from tokenizer.text_stream import (TextStream);
+from utils.json import (JsonDoc, JsonError, JSON_ARRAY, JSON_STRING);
+from utils.writer import (Writer);
+
+## Seconds that a client may stay silent, or not read its answer.
+const CLIENT_SECONDS: int = 10;
+
+## Raised in the middle of an answer to end it: there is nobody to read the rest.
+class ClientGone : Exception {}
+
+pub class ApiServer {
+    let engine: Engine;
+    let tokenizer: Tokenizer;
+    let name: string;
+    let directory: string;
+    let templateId: int;
+    let defaults: SamplingDefaults;
+    var served: int = 0;
+
+    new(engine: Engine, tokenizer: Tokenizer, directory: string, name: string) {
+        this.engine = engine;
+        this.tokenizer = tokenizer;
+        this.directory = directory;
+        this.name = name;
+        this.templateId = templateOf(directory);
+        this.defaults = samplingDefaults(directory);
+    }
+
+    ## Serve until the process ends. `listener`: a socket of sys.socketListen.
+    pub modifier func serve(listener: int): void {
+        while (true) {
+            let fd = sys.socketAccept(listener, CLIENT_SECONDS);
+            if (fd < 0) {
+                # out of descriptors or memory: wait, do not spin
+                clock.sleepNs(100000000);
+                continue;
+            }
+            this.connection(fd);
+            sys.fdClose(fd);
+        }
+    }
+
+    modifier func connection(fd: int): void {
+        let request = HttpRequest(fd);
+        try {
+            var some = false;
+            safe {
+                some = request.receive();
+            }
+            if (some) {
+                this.route(request);
+            }
+        } catch (HttpError as e) {
+            sendError(fd, e.message.slice(0, 3).toInt(), e.message.slice(4));
+        } catch (JsonError as e) {
+            sendError(fd, 400, e.message);
+        } catch (RequestError as e) {
+            sendError(fd, 400, e.message);
+        } catch (ChatError as e) {
+            sendError(fd, 400, e.message);
+        } catch (ClientGone as e) {
+            printErr("the client closed the connection before its answer was complete");
+        } catch (Exception as e) {
+            # one failed request must not end the server
+            printErr(i"error: {$ e.message $}");
+            sendError(fd, 500, "internal error");
+        }
+        safe {
+            this.engine.finish();
+            request.release();
+        }
+    }
+
+    modifier func route(r: HttpRequest): void {
+        let known = r.path == "/health" or r.path == "/v1" or r.path == "/v1/models";
+        let post = r.path == "/v1/chat/completions" or r.path == "/v1/completions";
+        if (not known and not post) {
+            sendError(r.fd, 404, i"there is no {$ r.path $}");
+        } else if (post and r.method != "POST" or known and r.method != "GET") {
+            sendError(r.fd, 405, i"{$ r.method $} is not allowed for {$ r.path $}");
+        } else if (r.path == "/v1/models") {
+            this.models(r.fd);
+        } else if (known) {
+            let w = Writer();
+            w.text("{\"status\":\"ok\"}");
+            sendJson(r.fd, 200, w);
+            w.release();
+        } else {
+            let doc = JsonDoc(r.body, r.bodySize);
+            try {
+                safe {
+                    doc.parse();
+                }
+                this.served = this.served + 1;
+                refuseUnported(doc, 0);
+                if (r.path == "/v1/completions") {
+                    this.complete(r.fd, doc);
+                } else {
+                    this.chat(r.fd, doc);
+                }
+            } finally {
+                safe {
+                    doc.release();
+                }
+            }
+        }
+    }
+
+    func models(fd: int): void {
+        let w = Writer();
+        w.text("{\"object\":\"list\",\"data\":[{\"id\":");
+        w.quote(this.name);
+        w.text(",\"object\":\"model\",\"created\":");
+        w.number(seconds());
+        w.text(",\"owned_by\":\"FreeToken\",\"root\":");
+        w.quote(this.directory);
+        w.text(",\"max_model_len\":");
+        w.number(this.engine.context);
+        w.text(",\"context_length\":");
+        w.number(this.engine.context);
+        w.text("}]}");
+        sendJson(fd, 200, w);
+        w.release();
+    }
+
+    modifier func complete(fd: int, doc: JsonDoc): void {
+        var given = doc.member(0, "prompt");
+        if (doc.kindOf(given) == JSON_ARRAY) {
+            if (doc.sizeOf(given) != 1) {
+                throw RequestError("only one prompt a request is supported");
+            }
+            given = doc.firstOf(given);
+        }
+        if (doc.kindOf(given) != JSON_STRING) {
+            throw RequestError("prompt must be a string (token ids are not supported)");
+        }
+        this.run(fd, doc, doc.textOf(given), false);
+    }
+
+    modifier func chat(fd: int, doc: JsonDoc): void {
+        let prompt = renderChat(this.templateId, readMessages(doc, 0), wantsThinking(doc, 0));
+        this.run(fd, doc, prompt, true);
+    }
+
+    modifier func run(fd: int, doc: JsonDoc, prompt: string, chat: bool): void {
+        let answer = Answer(fd, doc, this.served, chat, chat and this.templateId == TEMPLATE_THINKING);
+        let params: SamplingParams = readSampling(doc, 0, this.defaults);
+        let stops: list[string] = readStops(doc, 0);
+        let ids: list[int] = this.tokenizer.encode(prompt);
+        let text = TextStream(this.tokenizer, stops);
+        var reason = "stop";
+        try {
+            safe {
+                this.engine.start(ids, params);
+                answer.begin();
+                while (not text.stopped) {
+                    let token = this.engine.next();
+                    if (token < 0) {
+                        reason = this.engine.finishReason;
+                        break;
+                    }
+                    answer.add(text.push(token));
+                }
+                answer.add(text.flush());
+                answer.end(reason, this.engine);
+            }
+        } finally {
+            safe {
+                text.release();
+            }
+            answer.out.release();
+        }
+        this.log();
+    }
+
+    func log(): void {
+        let e = this.engine;
+        let rest = e.producedTokens() - 1;
+        let w = Writer();
+        w.text("request ");
+        w.number(this.served);
+        w.text(": ");
+        w.number(e.promptTokens);
+        w.text(" prompt tokens (");
+        w.number(e.cachedTokens);
+        w.text(" cached), first token after ");
+        w.number(e.prefillNs / 1000000);
+        w.text(" ms, ");
+        w.number(e.producedTokens());
+        w.text(" tokens, ");
+        w.number(if (rest > 0) { e.decodeNs / rest / 1000000 } else { 0 });
+        w.text(" ms each\n");
+        w.print(2);
+        w.release();
+    }
+}
+
+## One answer on its way to the client, whole or in events, in the shape of either endpoint.
+class Answer {
+    let fd: int;
+    let number: int;
+    let chat: bool;
+    let stream: bool;
+    let wantsUsage: bool;
+    let model: string;
+    let created: int;
+    let split: ReasoningSplit;
+    ## The body or event that is being written; released by the maker of the answer.
+    pub let out: Writer;
+    var reasoning: list[string] = [];
+    var content: list[string] = [];
+
+    ## `inside`: the prompt opened the <think> block.
+    new(fd: int, doc: JsonDoc, number: int, chat: bool, inside: bool) {
+        this.fd = fd;
+        this.number = number;
+        this.chat = chat;
+        this.stream = doc.boolMember(0, "stream", false);
+        this.wantsUsage = doc.boolMember(doc.member(0, "stream_options"), "include_usage", false);
+        this.model = doc.textMember(0, "model", "");
+        this.created = seconds();
+        this.split = ReasoningSplit(inside);
+        this.out = Writer();
+    }
+
+    func begin(): void {
+        if (not this.stream) {
+            return;
+        }
+        if (not beginEvents(this.fd)) {
+            throw ClientGone("");
+        }
+        if (this.chat) {
+            this.open();
+            this.out.text("{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"}");
+            this.closeChoice("");
+            this.sendEvent();
+        }
+    }
+
+    ## Everything of a body or event before its choices.
+    func open(): void {
+        let w = this.out;
+        w.clear();
+        if (this.stream) {
+            w.text("data: ");
+        }
+        w.text(if (this.chat) { "{\"id\":\"chatcmpl-" } else { "{\"id\":\"cmpl-" });
+        w.number(this.number);
+        w.text(if (this.chat) { "\",\"object\":\"chat.completion" } else { "\",\"object\":\"text_completion" });
+        w.text(if (this.stream) { ".chunk\",\"created\":" } else { "\",\"created\":" });
+        w.number(this.created);
+        w.text(",\"model\":");
+        w.quote(this.model);
+        w.text(",\"choices\":[");
+    }
+
+    ## `reason`: "" while the answer goes on.
+    func closeChoice(reason: string): void {
+        let w = this.out;
+        w.text(if (this.chat) { ",\"finish_reason\":" } else { ",\"logprobs\":null,\"finish_reason\":" });
+        if (reason == "") {
+            w.text("null");
+        } else {
+            w.quote(reason);
+        }
+        w.text("}]");
+    }
+
+    func sendEvent(): void {
+        this.out.text("}\n\n");
+        if (not sendBytes(this.fd, this.out)) {
+            throw ClientGone("");
+        }
+    }
+
+    ## Text that arrived, possibly none: a good time to notice that the client left.
+    modifier func add(text: string): void {
+        if (sys.socketGone(this.fd)) {
+            throw ClientGone("");
+        }
+        if (text == "") {
+            return;
+        }
+        if (not this.chat) {
+            this.put("", text);
+            return;
+        }
+        safe {
+            this.split.push(text);
+        }
+        this.put(this.split.reasoning, this.split.content);
+    }
+
+    modifier func put(reasoning: string, content: string): void {
+        if (not this.stream) {
+            this.reasoning.push(reasoning);
+            this.content.push(content);
+            return;
+        }
+        if (reasoning != "") {
+            this.delta("{\"index\":0,\"delta\":{\"reasoning_content\":", reasoning, "}");
+        }
+        if (content != "" and this.chat) {
+            this.delta("{\"index\":0,\"delta\":{\"content\":", content, "}");
+        } else if (content != "") {
+            this.delta("{\"index\":0,\"text\":", content, "");
+        }
+    }
+
+    func delta(before: string, text: string, after: string): void {
+        this.open();
+        this.out.text(before);
+        this.out.quote(text);
+        this.out.text(after);
+        this.closeChoice("");
+        this.sendEvent();
+    }
+
+    func usage(engine: Engine): void {
+        let w = this.out;
+        w.text(",\"usage\":{\"prompt_tokens\":");
+        w.number(engine.promptTokens);
+        w.text(",\"completion_tokens\":");
+        w.number(engine.producedTokens());
+        w.text(",\"total_tokens\":");
+        w.number(engine.promptTokens + engine.producedTokens());
+        if (engine.cachedTokens > 0) {
+            w.text(",\"prompt_tokens_details\":{\"cached_tokens\":");
+            w.number(engine.cachedTokens);
+            w.text("}");
+        }
+        w.text("}");
+    }
+
+    modifier func end(reason: string, engine: Engine): void {
+        safe {
+            this.split.flush();
+        }
+        this.put(this.split.reasoning, this.split.content);
+        let w = this.out;
+        this.open();
+        if (this.stream) {
+            w.text(if (this.chat) { "{\"index\":0,\"delta\":{}" } else { "{\"index\":0,\"text\":\"\"" });
+            this.closeChoice(reason);
+            this.sendEvent();
+            if (this.wantsUsage) {
+                this.open();
+                w.text("]");
+                this.usage(engine);
+                this.sendEvent();
+            }
+            w.clear();
+            w.text("data: [DONE]\n\n");
+            sendBytes(this.fd, w);
+            return;
+        }
+        let reasoning: string = this.reasoning.join("");
+        let content: string = this.content.join("");
+        if (not this.chat) {
+            w.text("{\"index\":0,\"text\":");
+            w.quote(content);
+        } else {
+            w.text("{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
+            if (reasoning == "") {
+                w.quote(content);
+            } else {
+                # as upstream's one-shot parser
+                w.quote(content.trim());
+                w.text(",\"reasoning_content\":");
+                w.quote(reasoning.trim());
+            }
+            w.text("}");
+        }
+        this.closeChoice(reason);
+        this.usage(engine);
+        w.text("}");
+        sendJson(this.fd, 200, w);
+    }
+}
+
+func seconds(): int {
+    return clock.realtimeNs() / 1000000000;
+}
+
+func sendError(fd: int, status: int, message: string): void {
+    let w = Writer();
+    w.text("{\"error\":{\"message\":");
+    w.quote(message);
+    w.text(",\"type\":");
+    w.text(if (status >= 500) { "\"server_error\"" } else { "\"invalid_request_error\"" });
+    w.text(",\"param\":null,\"code\":null}}");
+    sendJson(fd, status, w);
+    w.release();
+}

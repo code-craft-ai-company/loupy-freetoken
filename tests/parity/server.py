@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""Drive `ft serve` over HTTP: tests/parity/server.py QWEN3_DIR (needs `tools/build.sh` first; no packages)."""
+
+import http.client
+import json
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+FT = Path(__file__).resolve().parents[2] / "build/ft"
+failures = 0
+
+
+def check(name: str, good: bool, seen="") -> None:
+    global failures
+    failures += not good
+    print(("ok    " if good else "FAIL  ") + name + ("" if good else f"\n      {seen!r}"[:600]), flush=True)
+
+
+def call(method: str, path: str, body=None, raw: bytes | None = None):
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=60)
+    c.request(method, path, raw if raw is not None else json.dumps(body) if body is not None else None)
+    r = c.getresponse()
+    data = r.read()
+    c.close()
+    return r.status, data
+
+
+def post(path: str, **body):
+    status, data = call("POST", path, {"model": "m", "temperature": 0, **body})
+    return status, json.loads(data)
+
+
+def events(path: str, **body) -> list:
+    status, data = call("POST", path, {"model": "m", "temperature": 0, "stream": True, **body})
+    parts = data.decode().split("\n\n")
+    assert status == 200 and parts[-1] == "" and all(p.startswith("data: ") for p in parts[:-1]), data
+    return [p[6:] if p == "data: [DONE]" else json.loads(p[6:]) for p in parts[:-1]]
+
+
+def raw(data: bytes, wait: float = 5) -> bytes:
+    with socket.create_connection(("127.0.0.1", PORT), timeout=wait) as s:
+        s.sendall(data)
+        out = b""
+        try:
+            while chunk := s.recv(65536):
+                out += chunk
+        except (TimeoutError, ConnectionResetError):
+            pass
+    return out
+
+
+def resident(pid: int) -> int:
+    return int(next(l for l in open(f"/proc/{pid}/status") if l.startswith("VmRSS")).split()[1])
+
+
+def run(pid: int) -> None:
+    chat, text = "/v1/chat/completions", "/v1/completions"
+    ask = [{"role": "user", "content": "What is the capital of France? One word."}]
+    calm = {"chat_template_kwargs": {"enable_thinking": False}}
+
+    check("health", call("GET", "/health")[0] == 200)
+    models = json.loads(call("GET", "/v1/models")[1])
+    check("models", models["data"][0]["id"] == "tiny" and models["data"][0]["context_length"] == 512, models)
+
+    s, a = post(chat, messages=ask, max_tokens=20, **calm)
+    check("chat", s == 200 and a["choices"][0]["message"] == {"role": "assistant", "content": "Paris."}
+          and a["choices"][0]["finish_reason"] == "stop" and a["usage"]["completion_tokens"] == 3, a)
+    parts = events(chat, messages=ask, max_tokens=20, stream_options={"include_usage": True}, **calm)
+    joined = "".join(p["choices"][0]["delta"].get("content", "") for p in parts[:-1] if p["choices"])
+    check("chat stream", joined == "Paris." and parts[-1] == "[DONE]" and parts[-2]["usage"]["completion_tokens"] == 3
+          and parts[-3]["choices"][0]["finish_reason"] == "stop", parts)
+
+    s, a = post(chat, messages=ask, max_tokens=24)
+    m = a["choices"][0]["message"]
+    check("thinking is cut by max_tokens", s == 200 and m["content"] == "" and m["reasoning_content"]
+          and a["choices"][0]["finish_reason"] == "length" and "<think>" not in m["reasoning_content"], a)
+    parts = events(chat, messages=ask, max_tokens=24)
+    joined = "".join(p["choices"][0]["delta"].get("reasoning_content", "") for p in parts[:-1])
+    check("thinking stream", joined.strip() == m["reasoning_content"], (joined, m))
+
+    s, a = post(text, prompt="1, 2, 3, 4,", max_tokens=12)
+    full = a["choices"][0]["text"]
+    check("completion", s == 200 and full.startswith(" 5, 6"), a)
+    s, a = post(text, prompt="1, 2, 3, 4,", max_tokens=12, stop=[", 7", "nothing"])
+    check("stop string", a["choices"][0]["text"] == " 5, 6" and a["choices"][0]["finish_reason"] == "stop", a)
+    parts = events(text, prompt="1, 2, 3, 4,", max_tokens=12, stop=", 7")
+    check("stop string stream", "".join(p["choices"][0]["text"] for p in parts[:-1]) == " 5, 6", parts)
+    parts = events(text, prompt="Emoji only: 😀 😃 😄 😁", max_tokens=16)
+    check("no split characters", "\ufffd" not in "".join(p["choices"][0]["text"] for p in parts[:-1]), parts)
+    long = "The quick brown fox jumps over the lazy dog. " * 30
+    post(text, prompt=long, max_tokens=1)
+    s, a = post(text, prompt=long, max_tokens=1)
+    check("cached tokens", a["usage"].get("prompt_tokens_details", {}).get("cached_tokens", 0) >= 256, a)
+    one = post(text, prompt="Once", max_tokens=8, temperature=1, seed=4)[1]["choices"][0]["text"]
+    two = post(text, prompt="Once", max_tokens=8, temperature=1, seed=4)[1]["choices"][0]["text"]
+    check("seed repeats", one == two, (one, two))
+
+    refused = {
+        "tools": dict(messages=ask, tools=[{"type": "function", "function": {"name": "f"}}]),
+        "n": dict(messages=ask, n=2),
+        "json format": dict(messages=ask, response_format={"type": "json_object"}),
+        "no messages": dict(messages=[]),
+        "messages of a wrong type": dict(messages=[1]),
+        "tool role": dict(messages=[{"role": "tool", "content": "x"}]),
+        "image": dict(messages=[{"role": "user", "content": [{"type": "image_url"}]}]),
+        "max_tokens 0": dict(messages=ask, max_tokens=0),
+        "max_tokens text": dict(messages=ask, max_tokens="9"),
+        "max_tokens huge": dict(messages=ask, max_tokens=10**30),
+        "penalty": dict(messages=ask, presence_penalty=3),
+        "too long": dict(messages=[{"role": "user", "content": "word " * 5000}]),
+    }
+    for name, body in refused.items():
+        s, a = post(chat, **body)
+        check(f"400: {name}", s == 400 and a["error"]["message"], a)
+    for name, data in {"empty body": b"", "broken JSON": b'{"a":', "not UTF-8": b'{"messages": "\xff\xfe"}',
+                       "deep": b"[" * 100000, "a number": b"3"}.items():
+        check(f"400: {name}", call("POST", chat, raw=data)[0] == 400)
+    check("404", call("GET", "/nope")[0] == 404)
+    check("405", call("GET", chat)[0] == 405)
+
+    head = b"POST /v1/completions HTTP/1.1\r\n"
+    check("malformed head", raw(b"hello\r\n\r\n").startswith(b"HTTP/1.1 400"))
+    check("negative length", raw(head + b"Content-Length: -5\r\n\r\n").startswith(b"HTTP/1.1 400"))
+    check("huge length", raw(head + b"Content-Length: 99999999999\r\n\r\n").startswith(b"HTTP/1.1 413"))
+    check("chunked", raw(head + b"Transfer-Encoding: chunked\r\n\r\n").startswith(b"HTTP/1.1 411"))
+    check("endless head", raw(b"GET / HTTP/1.1\r\nX: " + b"a" * 70000).startswith((b"HTTP/1.1 431", b"")))
+    body = json.dumps({"prompt": "a", "max_tokens": 1}).encode()
+    whole = head + b"Content-Length: %d\r\n\r\n" % len(body) + body
+    with socket.create_connection(("127.0.0.1", PORT)) as c:
+        for i in range(0, len(whole), 7):
+            c.sendall(whole[i:i + 7])
+            time.sleep(0.002)
+        check("request in small pieces", c.recv(100).startswith(b"HTTP/1.1 200"))
+
+    # a client that leaves must not keep the server busy
+    for stream in (True, False):
+        body = json.dumps({"prompt": "a", "max_tokens": 900, "ignore_eos": True, "stream": stream}).encode()
+        c = socket.create_connection(("127.0.0.1", PORT))
+        c.sendall(head + b"Content-Length: %d\r\n\r\n" % len(body) + body)
+        time.sleep(0.5)
+        c.close()
+        start = time.time()
+        s, _ = call("GET", "/health")
+        check(f"client left, stream {stream}", s == 200 and time.time() - start < 3, time.time() - start)
+
+    # touch every KV page and activation first: that memory is only counted once it is used
+    for i in range(2):
+        post(text, prompt=f"{i} " * 230, max_tokens=1)
+    small = [{"role": "user", "content": "hello"}]
+    for i in range(50):
+        if i == 10:
+            before = resident(pid)
+        post(chat, messages=small, max_tokens=1)
+        events(chat, messages=small, max_tokens=1)
+        call("POST", chat, raw=b'{"a":')
+    grown = resident(pid) - before
+    check("memory stays level over 120 requests", grown < 400, f"{grown} KiB")
+
+
+with socket.socket() as probe:
+    probe.bind(("127.0.0.1", 0))
+    PORT = probe.getsockname()[1]
+server = subprocess.Popen([FT, "serve", "--model", sys.argv[1], "--port", str(PORT), "--served-model-name", "tiny",
+                           "--max-seq-len-override", "512"], stderr=subprocess.PIPE, text=True)
+try:
+    for line in server.stderr:
+        if "ready" in line:
+            break
+    # keep the pipe empty
+    import threading
+    threading.Thread(target=lambda: [None for _ in server.stderr], daemon=True).start()
+    run(server.pid)
+    check("the server still runs", server.poll() is None)
+finally:
+    server.kill()
+print("failed" if failures else "all passed")
+sys.exit(1 if failures else 0)

@@ -486,39 +486,3 @@ pub func jsonFile(path: string): JsonDoc {
     }
     return doc;
 }
-
-const HEX: string = "0123456789abcdef";
-
-## A string as a JSON literal, quotes included.
-pub func jsonQuote(s: string): string {
-    let n = s.byteLength();
-    let a = sys.pagesAlloc(6 * n + 2);
-    var at = a + 1;
-    sys.putU8(a, 34);
-    var i = 0;
-    while (i < n) {
-        let c = s.byteAt(i) as int;
-        if (c == 34 or c == 92) {
-            sys.putU8(at, 92);
-            sys.putU8(at + 1, c);
-            at = at + 2;
-        } else if (c == 10) {
-            sys.putU8(at, 92);
-            sys.putU8(at + 1, 110);
-            at = at + 2;
-        } else if (c < 32) {
-            sys.stringStore(at, "\\u00");
-            sys.putU8(at + 4, HEX.byteAt(c >> 4) as int);
-            sys.putU8(at + 5, HEX.byteAt(c & 15) as int);
-            at = at + 6;
-        } else {
-            sys.putU8(at, c);
-            at = at + 1;
-        }
-        i = i + 1;
-    }
-    sys.putU8(at, 34);
-    let quoted = sys.stringLoad(a, at + 1 - a);
-    sys.pagesFree(a, 6 * n + 2);
-    return quoted;
-}

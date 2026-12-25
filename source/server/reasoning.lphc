@@ -1,0 +1,76 @@
+@mode(host.native)
+
+# Separates the <think> block of an answer from the rest, while the answer arrives.
+# Upstream: python/freetoken/server/reasoning_parser.py (BaseReasoningParser.parse_streaming_increment).
+
+const THINK: string = "<think>";
+const END_THINK: string = "</think>";
+
+pub class ReasoningSplit {
+    var inside: bool;
+    var opened: bool = false;
+    var held: string = "";
+    ## What the last `push` or `flush` found.
+    pub var reasoning: string = "";
+    pub var content: string = "";
+
+    ## `inside`: the prompt opened the block already.
+    new(inside: bool) {
+        this.inside = inside;
+    }
+
+    pub modifier func push(text: string): void {
+        this.reasoning = "";
+        this.content = "";
+        var now = this.held + text;
+        this.held = "";
+        if (not this.opened and now.contains(THINK)) {
+            let at = now.indexOf(THINK);
+            now = now.slice(0, at) + now.slice(at + THINK.len());
+            this.opened = true;
+            this.inside = true;
+        }
+        if (this.inside and now.contains(END_THINK)) {
+            let at = now.indexOf(END_THINK);
+            this.reasoning = now.slice(0, at).trimEnd();
+            this.content = now.slice(at + END_THINK.len());
+            this.inside = false;
+            return;
+        }
+        # a tag that has only begun waits for the rest of it
+        var keep = partialEnd(now, END_THINK);
+        if (not this.opened) {
+            let other = partialEnd(now, THINK);
+            keep = if (other > keep) { other } else { keep };
+        }
+        this.held = now.slice(now.len() - keep);
+        this.put(now.slice(0, now.len() - keep));
+    }
+
+    pub modifier func flush(): void {
+        this.reasoning = "";
+        this.content = "";
+        this.put(this.held);
+        this.held = "";
+    }
+
+    modifier func put(text: string): void {
+        if (this.inside) {
+            this.reasoning = text;
+        } else {
+            this.content = text;
+        }
+    }
+}
+
+## The length of the longest end of `text` that is a beginning of `tag`, but not all of it.
+func partialEnd(text: string, tag: string): int {
+    var k = tag.len() - 1;
+    while (k > 0) {
+        if (text.endsWith(tag.slice(0, k))) {
+            return k;
+        }
+        k = k - 1;
+    }
+    return 0;
+}

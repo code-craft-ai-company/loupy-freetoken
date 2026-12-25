@@ -1,0 +1,132 @@
+@mode(host.native)
+
+# A growing buffer of bytes for answers and log lines.
+#
+# Loup 1.36.1 does not free the strings that fill the holes of an interpolated string, so a server that interpolates
+# for every token grows for ever. This writes each part straight to raw memory. Its state is raw memory too, which
+# lets any holder of the writer use it.
+
+import platform.sys as sys;
+
+const DATA: int = 0;
+const ROOM: int = 8;
+const SIZE: int = 16;
+
+pub class Writer {
+    let state: int;
+
+    new() {
+        let state = sys.pagesAlloc(24);
+        sys.putI64(state + DATA, sys.pagesAlloc(4096));
+        sys.putI64(state + ROOM, 4096);
+        this.state = state;
+    }
+
+    ## Give the memory back. The writer cannot be used afterwards.
+    pub func release(): void {
+        sys.pagesFree(this.bytesAt(), sys.getI64(this.state + ROOM));
+        sys.pagesFree(this.state, 24);
+    }
+
+    pub func clear(): void {
+        sys.putI64(this.state + SIZE, 0);
+    }
+
+    pub func bytesAt(): int {
+        return sys.getI64(this.state + DATA);
+    }
+
+    pub func size(): int {
+        return sys.getI64(this.state + SIZE);
+    }
+
+    ## Room for `n` more bytes; where they go.
+    func more(n: int): int {
+        let size = this.size();
+        let room = sys.getI64(this.state + ROOM);
+        if (size + n > room) {
+            let larger = 2 * (size + n);
+            let moved = sys.pagesAlloc(larger);
+            sys.bytesCopy(moved, this.bytesAt(), size);
+            sys.pagesFree(this.bytesAt(), room);
+            sys.putI64(this.state + DATA, moved);
+            sys.putI64(this.state + ROOM, larger);
+        }
+        return this.bytesAt() + size;
+    }
+
+    func took(n: int): void {
+        sys.putI64(this.state + SIZE, this.size() + n);
+    }
+
+    pub func text(s: string): void {
+        let a = this.more(s.byteLength());
+        this.took(sys.stringStore(a, s));
+    }
+
+    pub func bytes(a: int, n: int): void {
+        let target = this.more(n);
+        sys.bytesCopy(target, a, n);
+        this.took(n);
+    }
+
+    pub func number(v: int): void {
+        let a = this.more(20);
+        var at = a;
+        var rest = v;
+        if (v < 0) {
+            sys.putU8(at, 45);
+            at = at + 1;
+            rest = 0 - v;
+        }
+        var unit = 1;
+        while (rest / unit >= 10) {
+            unit = unit * 10;
+        }
+        while (unit > 0) {
+            sys.putU8(at, 48 + rest / unit % 10);
+            at = at + 1;
+            unit = unit / 10;
+        }
+        this.took(at - a);
+    }
+
+    ## A string as a JSON literal, quotes included.
+    pub func quote(s: string): void {
+        let n = s.byteLength();
+        let a = this.more(6 * n + 2);
+        var at = a + 1;
+        sys.putU8(a, 34);
+        var i = 0;
+        while (i < n) {
+            let c = s.byteAt(i) as int;
+            if (c == 34 or c == 92) {
+                sys.putU8(at, 92);
+                sys.putU8(at + 1, c);
+                at = at + 2;
+            } else if (c == 10) {
+                sys.putU8(at, 92);
+                sys.putU8(at + 1, 110);
+                at = at + 2;
+            } else if (c < 32) {
+                # \u00XX
+                sys.putU32(at, 808482140);
+                sys.putU8(at + 4, 48 + (c >> 4));
+                sys.putU8(at + 5, (if ((c & 15) < 10) { 48 } else { 87 }) + (c & 15));
+                at = at + 6;
+            } else {
+                sys.putU8(at, c);
+                at = at + 1;
+            }
+            i = i + 1;
+        }
+        sys.putU8(at, 34);
+        this.took(at + 1 - a);
+    }
+
+    ## Write everything to a file descriptor and start again.
+    pub func print(fd: int): void {
+        sys.fdWrite(fd, this.bytesAt(), this.size());
+        this.clear();
+    }
+}
