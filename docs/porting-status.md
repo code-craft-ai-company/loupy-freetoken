@@ -41,7 +41,8 @@ the chat template, the stop tokens and the recommended sampling are read from it
 The chat template decides the format: one that mentions `<function=` asks for the XML of Qwen3-Coder, any other for
 Qwen3's JSON. `tests/parity/tools.py` compares the calls with those of upstream's parser for whole answers.
 Qwen3-Coder-30B-A3B-Instruct in Q4_K_M by Unsloth was run with tools: single and parallel calls, code, numbers, lists and
-objects as arguments, and a loop of six turns in which it read, corrected and tested a small Python project.
+objects as arguments, and a loop of six turns in which it read, corrected and tested a small Python project. In a file
+of 4,500 and of 13,000 tokens it found three planted functions, at the start, in the middle and at the end, and edited one.
 
 - `tool_choice` may be `none`, `auto`, or a function, which is then the only one that the model is told about.
   `required` is accepted and works as `auto`, as upstream: nothing forces the model to make a call.
@@ -62,7 +63,7 @@ objects as arguments, and a loop of six turns in which it read, corrected and te
 - **Other models**: DeepSeek, GLM, gpt-oss, MiniMax, Gemma, Llama, Mistral, Qwen2, Qwen3.5, the vision models and the
   rest of upstream's `models`. An unknown architecture is refused when it is loaded.
 - **Batching**: requests are served one after another. A client that leaves is noticed while tokens are generated, not
-  while its prompt is read.
+  while its prompt is read, which can take minutes.
 - **Tool calls of other models**: upstream's other parsers, `--tool-call-parser`, and the older `functions`.
 - **Protocols**: Anthropic Messages and OpenAI Responses.
 - **Speculative decoding, structured output, log probabilities, several choices.**

@@ -86,6 +86,17 @@ Each further token takes 300-500 ms. Right after the start, before the server ha
 of 18 tokens takes 14 s. The process uses 12.2 GiB besides the mapped file; `--moe-cache-mem` sets another size for the
 expert cache. Short prompts wait for the disk, long ones for the arithmetic.
 
+Long prompts take minutes. Qwen3-Coder-30B-A3B in Q4_K_M with `--max-seq-len-override 16384`, whose KV cache takes 3 GiB
+and leaves room for 3264 of the 6144 experts:
+
+| prompt | 4,531 tokens | 13,356 tokens |
+| --- | --- | --- |
+| first token after | 2 1/2 min | 10 min |
+| next request, which repeats all but some 130 tokens | 11 s | 16 s |
+| each further token | 0.6 s | 0.8 s |
+
+From some thousand tokens on, most of the time goes into attention, whose work grows with the square of the length.
+
 ## Testing
 
 ```bash
@@ -101,6 +112,8 @@ tools/build.sh tests/parity/probe.lphc build/probe
 ```bash
 python3 tests/parity/run.py QWEN3_DIR
 ```
+
+Its part `long`, with prompts of 12,000 tokens, takes some 8 minutes, most of them in PyTorch.
 
 ```bash
 python3 tests/parity/server.py QWEN3_DIR
