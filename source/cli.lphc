@@ -8,6 +8,8 @@ from engine.engine import (Engine, EngineArgs, RequestError);
 from engine.sample import (SamplingParams);
 from models.config import (ConfigError);
 from models.safetensors import (CheckpointError);
+from models.gguf import (GgufError);
+from models.model_files import (ModelFiles);
 from platform.threads import (processorCount);
 from server.api_server import (ApiServer);
 from server.requests import (SamplingDefaults, samplingDefaults);
@@ -19,16 +21,17 @@ from utils.json import (JsonError);
 const VERSION: string = "0.1.0";
 
 func usage(): string {
-    return """usage: ft serve --model DIR [options]
-       ft generate --model DIR --prompt TEXT [options]
+    return """usage: ft serve --model MODEL [options]
+       ft generate --model MODEL --prompt TEXT [options]
        ft --version
 
-DIR is a Qwen3 or Qwen3-MoE checkpoint in Hugging Face's format (safetensors).
+MODEL is a Qwen3 or Qwen3-MoE checkpoint: a directory in Hugging Face's format, whose weights may be quantised as FP8
+or NVFP4, or a GGUF file, of several the first.
 
 serve: an OpenAI-compatible server
   --host ADDRESS               IPv4 address to listen on (127.0.0.1)
   --port PORT                  (1919)
-  --served-model-name NAME     the model's id in /v1/models (DIR)
+  --served-model-name NAME     the model's id in /v1/models (MODEL)
 
 generate: one answer on standard output
   --prompt TEXT
@@ -176,18 +179,19 @@ func memorySize(s: string): int {
     return v << shift;
 }
 
-func modelDirectory(o: Options): string {
+func modelFiles(o: Options): ModelFiles {
     let directory = o.text("--model", "");
     if (directory == "") {
         throw UsageError("--model is missing");
     }
-    if (not sys.fileExists(directory + "/config.json")) {
-        throw UsageError(i"{$ directory $} is not a checkpoint directory: it has no config.json");
+    let files = ModelFiles(directory);
+    if (not files.has("config.json")) {
+        throw UsageError(i"{$ directory $} is neither a GGUF file nor a checkpoint directory: it has no config.json");
     }
-    return directory;
+    return files;
 }
 
-func openEngine(o: Options, directory: string): Engine {
+func openEngine(o: Options, files: ModelFiles): Engine {
     let a = EngineArgs();
     var ways = 0;
     for (name in ["--moe-cache-size", "--moe-cache-rate", "--moe-cache-mem"]) {
@@ -209,27 +213,27 @@ func openEngine(o: Options, directory: string): Engine {
         }
     }
     let start = clock.monotonicNs();
-    let engine = Engine(directory, a);
+    let engine = Engine(files, a);
     let ms = (clock.monotonicNs() - start) / 1000000;
-    printErr(i"loaded {$ directory $} ({$ engine.config.modelType $}, {$ engine.config.layers $} layers) in {$ ms $} ms; {$ a.threads $} threads, context {$ engine.context $}");
+    printErr(i"loaded {$ files.path $} ({$ engine.config.modelType $}, {$ engine.config.layers $} layers) in {$ ms $} ms; {$ a.threads $} threads, context {$ engine.context $}");
     for (cache in engine.model.expertCaches()) {
         printErr(i"expert cache: {$ cache.slots $} of {$ cache.total() $} experts, {$ cache.slots * cache.slotBytes / 1048576 $} MiB");
     }
     return engine;
 }
 
-func openTokenizer(directory: string): Tokenizer {
+func openTokenizer(files: ModelFiles): Tokenizer {
     let t = Tokenizer();
     safe {
-        t.load(directory + "/tokenizer.json");
+        t.load(files);
     }
     return t;
 }
 
-func openTemplate(directory: string): ChatTemplate {
+func openTemplate(files: ModelFiles): ChatTemplate {
     let t = ChatTemplate();
     safe {
-        t.load(directory);
+        t.load(files);
     }
     if (t.problem() != "") {
         printErr("no chat with this checkpoint: " + t.problem());
@@ -272,12 +276,12 @@ func serve(args: list[string]): void {
     if (not good) {
         throw UsageError(i"--host: expected an IPv4 address, got '{$ host $}'");
     }
-    let directory = modelDirectory(o);
+    let files = modelFiles(o);
     # before the model loads, so that a port in use is known at once
     let listener = sys.socketListen(address[0], address[1], address[2], address[3], port);
-    let tokenizer = openTokenizer(directory);
-    let engine = openEngine(o, directory);
-    let server = ApiServer(engine, tokenizer, openTemplate(directory), directory, o.text("--served-model-name", directory));
+    let tokenizer = openTokenizer(files);
+    let engine = openEngine(o, files);
+    let server = ApiServer(engine, tokenizer, openTemplate(files), files, o.text("--served-model-name", files.path));
     printErr(i"API server is ready to serve on {$ host $}:{$ port $}");
     safe {
         server.serve(listener);
@@ -287,12 +291,12 @@ func serve(args: list[string]): void {
 func generate(args: list[string]): void {
     let o = optionsOf(args, ["--prompt", "--max-tokens", "--temperature", "--top-k", "--top-p", "--seed"],
         ["--raw", "--no-think"]);
-    let directory = modelDirectory(o);
+    let files = modelFiles(o);
     var prompt = o.text("--prompt", "");
     if (prompt == "") {
         throw UsageError("--prompt is missing");
     }
-    let d: SamplingDefaults = samplingDefaults(directory);
+    let d: SamplingDefaults = samplingDefaults(files);
     let p = SamplingParams();
     safe {
         p.maxTokens = o.number("--max-tokens", 1024, 1, 1048576);
@@ -302,10 +306,10 @@ func generate(args: list[string]): void {
         p.seed = o.number("--seed", sys.randomInt(), 0, 999999999999999999);
     }
     if (not o.has("--raw")) {
-        prompt = openTemplate(directory).renderOne(prompt, not o.has("--no-think"));
+        prompt = openTemplate(files).renderOne(prompt, not o.has("--no-think"));
     }
-    let tokenizer = openTokenizer(directory);
-    let engine = openEngine(o, directory);
+    let tokenizer = openTokenizer(files);
+    let engine = openEngine(o, files);
     let text = TextStream(tokenizer, []);
     safe {
         engine.start(tokenizer.encode(prompt), p);
@@ -355,6 +359,8 @@ func command(args: list[string]): int {
     } catch (sys.FreeTokenError as e) {
         return fail(e.message);
     } catch (ConfigError as e) {
+        return fail(e.message);
+    } catch (GgufError as e) {
         return fail(e.message);
     } catch (CheckpointError as e) {
         return fail(e.message);

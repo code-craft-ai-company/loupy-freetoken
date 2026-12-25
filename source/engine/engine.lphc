@@ -11,6 +11,7 @@ from engine.sample import (Sampler, SamplingParams);
 from kernel.parallel import (Pool);
 from kvcache.page_cache import (PageCache);
 from models.config import (ModelConfig, loadConfig);
+from models.model_files import (ModelFiles);
 from models.qwen3 import (Qwen3Model);
 from models.safetensors import (Checkpoint, openCheckpoint);
 
@@ -55,9 +56,9 @@ pub class Engine {
     ## "stop" or "length" once `next` returned -1.
     pub var finishReason: string = "";
 
-    new(directory: string, args: EngineArgs) {
-        let config = loadConfig(directory);
-        let checkpoint: Checkpoint = openCheckpoint(directory);
+    new(files: ModelFiles, args: EngineArgs) {
+        let config = loadConfig(files);
+        let checkpoint: Checkpoint = openCheckpoint(files);
         let limit = if (args.context < config.maxPositions) { args.context } else { config.maxPositions };
         let numPages = (limit + PAGE_SIZE - 1) / PAGE_SIZE;
         let pool = Pool(args.threads, numPages * PAGE_SIZE, args.level);

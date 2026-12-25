@@ -12,9 +12,9 @@ from kernel.attention import (attentionUnits, A_COUNT, A_HEADS, A_KV_HEADS, A_DI
     A_KV_STRIDE, A_QUERY_NORM, A_KEY_NORM, A_EPS, A_ROPE);
 from kernel.parallel import (Pool, JOB_ATTENTION, JOB_HEADS, ROW_GROUP);
 from models.config import (ModelConfig);
-from models.packed import (PackedMatrix, readFloats, loadVector, packsWide);
-from models.safetensors import (Checkpoint, CheckpointError, Tensor);
-from moe.expert_cache import (ExpertCache);
+from models.packed import (PackedMatrix, RowReader, loadVector);
+from models.safetensors import (Checkpoint, Tensor);
+from moe.expert_cache import (ExpertCache, expertPools);
 
 class DecoderLayer {
     pub let inputNorm: int;
@@ -104,29 +104,19 @@ func expertSources(c: Checkpoint, g: ModelConfig): list[Tensor] {
     return sources;
 }
 
-## All experts have to be of one width, because every slot is.
-func checkSameWidth(sources: list[Tensor]): void {
-    var i = 0;
-    while (i < sources.len()) {
-        let t: Tensor = sources[i];
-        let first: Tensor = sources[0];
-        if (packsWide(t) != packsWide(first)) {
-            throw CheckpointError("the experts of the checkpoint mix BF16 with other types");
-        }
-        i = i + 1;
-    }
-}
-
 pub class Qwen3Model {
     pub let config: ModelConfig;
     pub let chunk: int;
     pub let pageSize: int;
     let pool: Pool;
-    let embedding: Tensor;
+    let embedding: RowReader;
     let head: PackedMatrix;
     let finalNorm: int;
     var layers: list[DecoderLayer] = [];
+    # the pools of experts, and for each MoE layer its pool and its place in it
     var experts: list[ExpertCache] = [];
+    var poolOf: list[int] = [];
+    var placeOf: list[int] = [];
     let keys: int;
     let values: int;
     # the KV of one layer, in float32 values
@@ -151,7 +141,7 @@ pub class Qwen3Model {
     pub let logits: int;
 
     ## `chunk`: the most tokens of one pass. `positions`: the longest sequence. `expertSlots` and
-    ## `expertBytes`: see ExpertCache.
+    ## `expertBytes`: see expertPools.
     new(pool: Pool, c: Checkpoint, g: ModelConfig, chunk: int, pageSize: int, numPages: int, positions: int,
             expertSlots: int, expertBytes: int) {
         this.pool = pool;
@@ -159,7 +149,7 @@ pub class Qwen3Model {
         this.chunk = chunk;
         this.pageSize = pageSize;
         let embedding: Tensor = c.tensor("model.embed_tokens.weight", g.vocab, g.hidden);
-        this.embedding = embedding;
+        this.embedding = RowReader(embedding);
         this.head = packedOf(pool, c, if (g.tiedEmbeddings) { "model.embed_tokens.weight" } else { "lm_head.weight" },
             g.vocab, g.hidden);
         this.finalNorm = vectorOf(c, "model.norm.weight", g.hidden);
@@ -177,9 +167,12 @@ pub class Qwen3Model {
         }
         if (moe > 0) {
             let sources = expertSources(c, g);
-            checkSameWidth(sources);
-            let cache = ExpertCache(sources, g.experts, g.expertIntermediate, g.hidden, expertSlots, expertBytes);
-            this.experts.push(cache);
+            var pools: list[int] = [];
+            var places: list[int] = [];
+            this.experts = expertPools(sources, g.experts, g.expertIntermediate, g.hidden, expertSlots, expertBytes,
+                edits: pools, edits: places);
+            this.poolOf = pools;
+            this.placeOf = places;
         }
         this.layerFloats = numPages * pageSize * g.kvHeads * g.headDim;
         this.keys = sys.pagesAlloc(4 * g.layers * numPages * pageSize * g.kvHeads * g.headDim);
@@ -204,7 +197,7 @@ pub class Qwen3Model {
         this.logits = sys.pagesAlloc(4 * alignedWidth(g.vocab));
     }
 
-    ## The expert cache; a list because a dense model has none.
+    ## The expert cache: a pool for each layout, none for a dense model.
     pub func expertCaches(): list[ExpertCache] {
         return this.experts;
     }
@@ -216,7 +209,7 @@ pub class Qwen3Model {
         let stride = alignedWidth(g.hidden);
         var t = 0;
         while (t < count) {
-            readFloats(this.embedding, sys.getI64(ids + 8 * t) * g.hidden, g.hidden, this.x + 4 * t * stride);
+            this.embedding.read(sys.getI64(ids + 8 * t), this.x + 4 * t * stride);
             t = t + 1;
         }
         var i = 0;
@@ -308,7 +301,7 @@ pub class Qwen3Model {
     func mixture(layer: DecoderLayer, count: int): void {
         let g: ModelConfig = this.config;
         let pool: Pool = this.pool;
-        let cache: ExpertCache = this.experts[0];
+        let cache: ExpertCache = this.experts[this.poolOf[layer.moeIndex]];
         let stride = alignedWidth(g.hidden);
         let routes = alignedWidth(g.experts);
         let top = g.expertsPerToken;
@@ -336,7 +329,7 @@ pub class Qwen3Model {
             if (rows > 0) {
                 var packed = 0;
                 safe {
-                    packed = cache.ensure(pool, layer.moeIndex, e);
+                    packed = cache.ensure(pool, this.placeOf[layer.moeIndex], e);
                 }
                 # the expert's output takes the place of its input
                 cache.apply(pool, packed, rows, this.gathered, stride, this.gathered, stride, this.middle, this.middle2);

@@ -5,9 +5,10 @@
 # that library's behaviour, checked against it by tests/parity.
 
 import platform.sys as sys;
+from models.model_files import (ModelFiles);
 from tokenizer.nfc import (Normalizer);
 from tokenizer.unicode_data import (LETTER_RANGES, NUMBER_RANGES);
-from utils.json import (JsonDoc, jsonFile, JSON_NULL, JSON_STRING);
+from utils.json import (JsonDoc, JSON_NULL, JSON_STRING);
 
 pub class TokenizerError : Exception {}
 
@@ -39,8 +40,9 @@ pub class Tokenizer {
     # tokens that are found in the text before anything else
     var added: list[int] = [];
 
-    pub modifier func load(path: string): void {
-        let doc = jsonFile(path);
+    pub modifier func load(files: ModelFiles): void {
+        let path = files.path;
+        let doc = files.json("tokenizer.json");
         let model = doc.member(0, "model");
         if (doc.textMember(model, "type", "") != "BPE") {
             throw TokenizerError(i"{$ path $}: only BPE tokenizers are ported");
@@ -63,6 +65,10 @@ pub class Tokenizer {
     }
 
     func checkSplit(path: string, doc: JsonDoc): void {
+        # a GGUF file has the name of the rule
+        if (doc.textMember(0, "split", "") == "qwen2") {
+            return;
+        }
         let first = doc.firstOf(doc.member(doc.member(0, "pre_tokenizer"), "pretokenizers"));
         let regex = doc.textMember(doc.member(first, "pattern"), "Regex", "");
         if (regex != QWEN_SPLIT) {

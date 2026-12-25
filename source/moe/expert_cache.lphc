@@ -6,26 +6,110 @@
 # Upstream keeps experts in host memory and the slots on the GPU; a miss crosses PCIe. Here the backing store is the
 # mapped checkpoint and the slots are main memory; a miss reads and packs three matrices. The policy is upstream's
 # default: one pool for all layers (`--moe-cache-scope unified`) and the least recently used expert leaves.
-# Not ported: per-layer pools, prefill staging buffers, hybrid placement.
+# Layers whose experts are stored in other formats have a pool of their own, as upstream: a slot fits one layout.
+# Not ported: a pool for every layer, prefill staging buffers, hybrid placement.
 
 import platform.sys as sys;
 from kernel.ops import (packedSize, alignedWidth);
 from kernel.parallel import (Pool);
-from models.packed import (packTensor, packsWide);
-from models.safetensors import (Tensor);
+from models.packed import (packTensor, packedFormat);
+from models.safetensors import (CheckpointError, Tensor);
 
 const EMPTY: int = -1;
+
+## The packed bytes of the expert whose gate, up and down begin at `at`.
+pub func expertBytes(sources: list[Tensor], at: int): int {
+    var sum = 0;
+    var i = at;
+    while (i < at + 3) {
+        let t: Tensor = sources[i];
+        sum = sum + packedSize(t.rows, t.columns, packedFormat(t));
+        i = i + 1;
+    }
+    return sum;
+}
+
+func layoutOf(sources: list[Tensor], at: int): int {
+    let gate: Tensor = sources[at];
+    let up: Tensor = sources[at + 1];
+    let down: Tensor = sources[at + 2];
+    return packedFormat(gate) * 10000 + packedFormat(up) * 100 + packedFormat(down);
+}
+
+## The pools for the experts of all MoE layers, and in `poolOf` and `placeOf` for each layer its pool and its place
+## there. `slots` and `bytes` are for all pools together, and each gets its part by its number of layers: see
+## ExpertCache.
+pub func expertPools(sources: list[Tensor], experts: int, intermediate: int, hidden: int, slots: int, bytes: int,
+        edits poolOf: list[int], edits placeOf: list[int]): list[ExpertCache] {
+    let layers = sources.len() / (3 * experts);
+    var layouts: list[int] = [];
+    var counts: list[int] = [];
+    # the bytes of one expert of every layer
+    var perLayer = 0;
+    var l = 0;
+    while (l < layers) {
+        let at = 3 * experts * l;
+        let layout = layoutOf(sources, at);
+        var e = 1;
+        while (e < experts) {
+            if (layoutOf(sources, at + 3 * e) != layout) {
+                throw CheckpointError(i"the experts of MoE layer {$ l $} are stored in different formats");
+            }
+            e = e + 1;
+        }
+        var pool = layouts.indexOf(layout);
+        if (pool < 0) {
+            pool = layouts.len();
+            layouts.push(layout);
+            counts.push(0);
+        }
+        poolOf.push(pool);
+        placeOf.push(counts[pool]);
+        counts[pool] = counts[pool] + 1;
+        perLayer = perLayer + expertBytes(sources, at);
+        l = l + 1;
+    }
+    var out: list[ExpertCache] = [];
+    var before = 0;
+    var pool = 0;
+    while (pool < layouts.len()) {
+        var own: list[Tensor] = [];
+        l = 0;
+        while (l < layers) {
+            var i = 0;
+            while (poolOf[l] == pool and i < 3 * experts) {
+                let t: Tensor = sources[3 * experts * l + i];
+                own.push(t);
+                i = i + 1;
+            }
+            l = l + 1;
+        }
+        let after = before + counts[pool];
+        # as many slots for a layer here as for one there
+        let share = if (slots > 0) { slots * after / layers - slots * before / layers }
+            else { bytes / perLayer * counts[pool] };
+        let none = slots == 0 and bytes == 0;
+        let cache = ExpertCache(own, experts, intermediate, hidden,
+            if (none) { 0 } else if (share < 1) { 1 } else { share });
+        out.push(cache);
+        before = after;
+        pool = pool + 1;
+    }
+    return out;
+}
 
 pub class ExpertCache {
     pub let slots: int;
     pub let slotBytes: int;
     let experts: int;
     let gateBytes: int;
-    let downBytes: int;
+    let upBytes: int;
     let intermediate: int;
     let hidden: int;
-    let wide: bool;
-    # gate, up and down of expert e of MoE layer l are at 3 * (l * experts + e)
+    let gateFormat: int;
+    let upFormat: int;
+    let downFormat: int;
+    # gate, up and down of expert e of layer l of this pool are at 3 * (l * experts + e)
     var sources: list[Tensor] = [];
     var slotOf: list[int] = [];
     var keyOf: list[int] = [];
@@ -36,31 +120,31 @@ pub class ExpertCache {
     pub var requests: int = 0;
     pub var misses: int = 0;
 
-    ## The number of slots is `slots`, or as many as fit in `bytes`; both 0 make one for every expert. At least one slot
-    ## is made, at most one an expert.
-    new(sources: list[Tensor], experts: int, intermediate: int, hidden: int, slots: int, bytes: int) {
+    ## `slots` 0 makes one for every expert; there are never more.
+    new(sources: list[Tensor], experts: int, intermediate: int, hidden: int, slots: int) {
         this.sources = sources;
         this.experts = experts;
         this.intermediate = intermediate;
         this.hidden = hidden;
         let first: Tensor = sources[0];
-        let isWide = packsWide(first);
-        this.wide = isWide;
-        let gate = packedSize(intermediate, hidden, isWide);
-        let down = packedSize(hidden, intermediate, isWide);
+        let second: Tensor = sources[1];
+        let third: Tensor = sources[2];
+        this.gateFormat = packedFormat(first);
+        this.upFormat = packedFormat(second);
+        this.downFormat = packedFormat(third);
+        let gate = packedSize(intermediate, hidden, packedFormat(first));
+        let up = packedSize(intermediate, hidden, packedFormat(second));
+        let whole = expertBytes(sources, 0);
         this.gateBytes = gate;
-        this.downBytes = down;
-        this.slotBytes = 2 * gate + down;
+        this.upBytes = up;
+        this.slotBytes = whole;
         let all = sources.len() / 3;
-        var n = if (slots > 0) { slots } else if (bytes > 0) { bytes / (2 * gate + down) } else { all };
+        var n = if (slots > 0) { slots } else { all };
         if (n > all) {
             n = all;
         }
-        if (n < 1) {
-            n = 1;
-        }
         this.slots = n;
-        this.data = sys.pagesAlloc(n * (2 * gate + down));
+        this.data = sys.pagesAlloc(n * whole);
         var i = 0;
         while (i < all) {
             this.slotOf.push(EMPTY);
@@ -90,7 +174,7 @@ pub class ExpertCache {
             let at = this.data + slot * this.slotBytes;
             this.load(pool, 3 * key, at);
             this.load(pool, 3 * key + 1, at + this.gateBytes);
-            this.load(pool, 3 * key + 2, at + 2 * this.gateBytes);
+            this.load(pool, 3 * key + 2, at + this.gateBytes + this.upBytes);
             this.slotOf[key] = slot;
             this.keyOf[slot] = key;
         }
@@ -124,10 +208,11 @@ pub class ExpertCache {
     pub func apply(pool: Pool, packed: int, tokens: int, x: int, xStride: int, y: int, yStride: int, gate: int,
             up: int): void {
         let middle = alignedWidth(this.intermediate);
-        pool.multiply(tokens, this.intermediate, this.hidden, x, xStride, gate, middle, packed, this.wide);
-        pool.multiply(tokens, this.intermediate, this.hidden, x, xStride, up, middle, packed + this.gateBytes, this.wide);
+        pool.multiply(tokens, this.intermediate, this.hidden, x, xStride, gate, middle, packed, this.gateFormat);
+        pool.multiply(tokens, this.intermediate, this.hidden, x, xStride, up, middle, packed + this.gateBytes,
+            this.upFormat);
         pool.silu(tokens, this.intermediate, middle, up, gate);
-        pool.multiply(tokens, this.hidden, this.intermediate, up, middle, y, yStride, packed + 2 * this.gateBytes,
-            this.wide);
+        pool.multiply(tokens, this.hidden, this.intermediate, up, middle, y, yStride, packed + this.gateBytes + this.upBytes,
+            this.downFormat);
     }
 }

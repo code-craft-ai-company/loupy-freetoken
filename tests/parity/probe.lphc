@@ -13,10 +13,15 @@
 import platform.sys as sys;
 from engine.engine import (Engine, EngineArgs);
 from engine.sample import (Sampler, SamplingParams);
-from kernel.ops import (PRODUCT_SCRATCH, alignedWidth, multiplyBlock, packBlock, packedBlocks, packedSize, packedWidth);
+from kernel.parallel import (Pool);
+from kernel.quant import (expandRows, isQuantized, F_BF16, F_F32, M_ADDRESS, M_FORMAT, M_INPUTS, M_OUTPUTS, M_WORDS);
+from kernel.ops import (BLOCK, widenBf16, PRODUCT_SCRATCH, alignedWidth, multiplyBlock, packBlock, packedBlocks, packedSize);
 from platform.cpu import (cpuLevel);
 from jinja.parser import (JinjaError, parseTemplate);
 from jinja.renderer import (Renderer);
+from models.packed import (RowReader, packTensor, packedFormat);
+from models.safetensors import (Checkpoint, Tensor, openCheckpoint);
+from models.model_files import (ModelFiles);
 from tokenizer.bpe import (Tokenizer);
 from tokenizer.chat import (ChatError, ChatTemplate);
 from utils.json import (jsonFile);
@@ -30,10 +35,15 @@ func joinIds(ids: list[int]): string {
     return parts.join(" ");
 }
 
+func opened(path: string): ModelFiles {
+    let files = ModelFiles(path);
+    return files;
+}
+
 func tokenize(directory: string, file: string): void {
     let tok = Tokenizer();
     safe {
-        tok.load(directory + "/tokenizer.json");
+        tok.load(opened(directory));
     }
     let mapped = sys.fileMap(file);
     var start = 0;
@@ -51,7 +61,7 @@ func tokenize(directory: string, file: string): void {
 func chat(directory: string, file: string): void {
     let t = ChatTemplate();
     safe {
-        t.load(directory);
+        t.load(opened(directory));
     }
     let doc = jsonFile(file);
     let out = Writer();
@@ -99,7 +109,8 @@ func jinja(file: string): void {
 ## Compare y = x W^T with a plain product in double precision, for one shape: the largest difference relative to the sum
 ## of the magnitudes. -1 when a row depends on the rows that are computed with it.
 func productError(level: int, rows: int, outputs: int, inputs: int, wide: bool): float {
-    let width = packedWidth(wide);
+    let width = if (wide) { 4 } else { 2 };
+    let format = if (wide) { F_F32 } else { F_BF16 };
     let w = sys.pagesAlloc(outputs * inputs * width);
     let x = sys.pagesAlloc(4 * rows * inputs);
     var seed = 7 * rows + 13 * outputs + inputs;
@@ -120,24 +131,29 @@ func productError(level: int, rows: int, outputs: int, inputs: int, wide: bool):
         sys.putF32(x + 4 * i, (seed / 65536 % 2001 - 1000) as float / 300.0);
         i = i + 1;
     }
-    let packed = sys.pagesAlloc(packedSize(outputs, inputs, wide));
+    let packed = sys.pagesAlloc(packedSize(outputs, inputs, format));
     let stride = alignedWidth(outputs);
     let y = sys.pagesAlloc(4 * rows * stride);
     let alone = sys.pagesAlloc(4 * stride);
     let scratch = sys.pagesAlloc(4 * PRODUCT_SCRATCH);
     let one = sys.pagesAlloc(8);
+    let words = sys.pagesAlloc(8 * M_WORDS);
+    sys.putI64(words + 8 * M_FORMAT, format);
+    sys.putI64(words + 8 * M_ADDRESS, w);
+    sys.putI64(words + 8 * M_OUTPUTS, outputs);
+    sys.putI64(words + 8 * M_INPUTS, inputs);
     var worst = 0.0;
     var b = 0;
     while (b < packedBlocks(outputs)) {
-        packBlock(b, outputs, inputs, w, packed, wide);
-        multiplyBlock(level, b, rows, inputs, x, inputs, y, stride, packed, wide, scratch);
+        packBlock(b, words, packed, scratch);
+        multiplyBlock(level, b, rows, inputs, x, inputs, y, stride, packed, format, scratch);
         b = b + 1;
     }
     var t = 0;
     while (t < rows) {
         b = 0;
         while (b < packedBlocks(outputs)) {
-            multiplyBlock(level, b, 1, inputs, x + 4 * t * inputs, inputs, alone, stride, packed, wide, scratch);
+            multiplyBlock(level, b, 1, inputs, x + 4 * t * inputs, inputs, alone, stride, packed, format, scratch);
             b = b + 1;
         }
         var o = 0;
@@ -189,6 +205,67 @@ func products(): void {
     }
 }
 
+## Write tensors as float32, once as the packed layout gives them and once as the embedding is read. `file`: a list of
+## [name, rows, columns].
+func weights(directory: string, file: string, level: int): void {
+    let c: Checkpoint = openCheckpoint(opened(directory));
+    let pool = Pool(4, 64, -1);
+    let scratch = sys.pagesAlloc(4 * PRODUCT_SCRATCH);
+    let doc = jsonFile(file);
+    var one = doc.firstOf(0);
+    while (one >= 0) {
+        let name = doc.firstOf(one);
+        let rows = doc.intOf(doc.nextOf(name));
+        let columns = doc.intOf(doc.nextOf(doc.nextOf(name)));
+        let t: Tensor = c.tensor(doc.textOf(name), rows, columns);
+        let format = packedFormat(t);
+        let size = packedSize(rows, columns, format);
+        let packed = sys.pagesAlloc(size);
+        packTensor(pool, t, packed);
+        let out = sys.pagesAlloc(4 * rows * columns);
+        let block = sys.pagesAlloc(4 * BLOCK * columns);
+        var b = 0;
+        while (b < packedBlocks(rows)) {
+            let source = packed + b * (size / packedBlocks(rows));
+            if (isQuantized(format)) {
+                # in pieces that do not fit the groups
+                var i = 0;
+                while (i < columns) {
+                    let n = if (columns - i < 77) { columns - i } else { 77 };
+                    expandRows(level, format, source, i, n, block + 4 * BLOCK * i, scratch);
+                    i = i + n;
+                }
+            } else if (format == F_F32) {
+                sys.bytesCopy(block, source, 4 * BLOCK * columns);
+            } else {
+                widenBf16(BLOCK * columns, source, block);
+            }
+            var o = b * BLOCK;
+            while (o < rows and o < (b + 1) * BLOCK) {
+                var i = 0;
+                while (i < columns) {
+                    sys.putU32(out + 4 * (o * columns + i), sys.getU32(block + 4 * (i * BLOCK + o % BLOCK)));
+                    i = i + 1;
+                }
+                o = o + 1;
+            }
+            b = b + 1;
+        }
+        sys.fdWrite(1, out, 4 * rows * columns);
+        let reader = RowReader(t);
+        var r = 0;
+        while (r < rows) {
+            reader.read(r, out + 4 * r * columns);
+            r = r + 1;
+        }
+        sys.fdWrite(1, out, 4 * rows * columns);
+        sys.pagesFree(packed, size);
+        sys.pagesFree(block, 4 * BLOCK * columns);
+        sys.pagesFree(out, 4 * rows * columns);
+        one = doc.nextOf(one);
+    }
+}
+
 func generate(directory: string, file: string, threads: int, slots: int, chunk: int, most: int, level: int): void {
     let args = EngineArgs();
     safe {
@@ -197,7 +274,7 @@ func generate(directory: string, file: string, threads: int, slots: int, chunk: 
         args.expertSlots = slots;
         args.chunk = chunk;
     }
-    let engine = Engine(directory, args);
+    let engine = Engine(opened(directory), args);
     let params = SamplingParams();
     safe {
         params.maxTokens = most;
@@ -267,6 +344,10 @@ func main(): int {
         chat(a[1], a[2]);
     } else if (what == "jinja") {
         jinja(a[1]);
+    } else if (what == "level") {
+        println(cpuLevel());
+    } else if (what == "weights") {
+        weights(a[1], a[2], a[3].toInt());
     } else if (what == "products") {
         products();
     } else if (what == "sample") {

@@ -3,9 +3,13 @@
 # Weight matrices in the layout of kernel/ops, and float32 vectors.
 
 import platform.sys as sys;
-from kernel.ops import (packedSize, widenBf16, copyFloats);
+from kernel.ops import (BLOCK, packedSize, widenBf16, copyFloats);
 from kernel.parallel import (Pool);
-from models.safetensors import (Tensor, DTYPE_BF16, DTYPE_F16, DTYPE_F32);
+from kernel.quant import (expandRows, isQuantized, packQuant, quantBlockBytes, EXPAND_SCRATCH, F_BF16, F_F16, F_F32,
+    M_ADDRESS, M_FORMAT, M_GLOBAL, M_INPUTS, M_OUTPUTS, M_SCALES, M_SCALE_COLUMNS, M_SCALE_FORMAT, M_SCALE_ROWS, M_WORDS,
+    PACK_SCRATCH);
+from models.safetensors import (Tensor);
+from platform.cpu import (cpuLevel);
 
 ## The value of a half-precision number.
 pub func halfToFloat(h: int): float {
@@ -24,11 +28,61 @@ pub func halfToFloat(h: int): float {
     return if ((h >> 15) != 0) { 0.0 - v } else { v };
 }
 
-## `n` elements of a tensor from element `first` on, as float32.
+## The words that describe a tensor to kernel/quant.
+func describe(t: Tensor, words: int): void {
+    sys.putI64(words + 8 * M_FORMAT, packedFormat(t));
+    sys.putI64(words + 8 * M_ADDRESS, t.address);
+    sys.putI64(words + 8 * M_OUTPUTS, t.rows);
+    sys.putI64(words + 8 * M_INPUTS, t.columns);
+    sys.putI64(words + 8 * M_SCALES, t.scales);
+    sys.putI64(words + 8 * M_SCALE_FORMAT, t.scaleFormat);
+    sys.putI64(words + 8 * M_SCALE_ROWS, t.scaleRows);
+    sys.putI64(words + 8 * M_SCALE_COLUMNS, t.scaleColumns);
+    sys.putF64(words + 8 * M_GLOBAL, t.whole);
+}
+
+## Rows of a matrix, such as an embedding, as float32.
+pub class RowReader {
+    let source: Tensor;
+    let words: int;
+    # of a quantised matrix: a block that holds one row, and its values
+    let block: int;
+    let values: int;
+    let scratch: int;
+    let level: int;
+
+    new(t: Tensor) {
+        this.level = cpuLevel();
+        this.source = t;
+        this.words = sys.pagesAlloc(8 * M_WORDS);
+        describe(t, this.words);
+        let quantized = isQuantized(t.format);
+        this.block = if (quantized) { sys.pagesAlloc(quantBlockBytes(t.format, t.columns)) } else { 0 };
+        this.values = if (quantized) { sys.pagesAlloc(4 * BLOCK * t.columns) } else { 0 };
+        this.scratch = sys.pagesAlloc(4 * EXPAND_SCRATCH + PACK_SCRATCH);
+    }
+
+    pub func read(row: int, target: int): void {
+        let t: Tensor = this.source;
+        if (this.block == 0) {
+            readFloats(t, row * t.columns, t.columns, target);
+            return;
+        }
+        packQuant(this.words, row, 1, this.block, this.scratch);
+        expandRows(this.level, t.format, this.block, 0, t.columns, this.values, this.scratch);
+        var i = 0;
+        while (i < t.columns) {
+            sys.putF32(target + 4 * i, sys.getF32(this.values + 4 * BLOCK * i));
+            i = i + 1;
+        }
+    }
+}
+
+## `n` elements of a tensor of plain numbers from element `first` on, as float32.
 pub func readFloats(t: Tensor, first: int, n: int, target: int): void {
-    if (t.dtype == DTYPE_BF16) {
+    if (t.format == F_BF16) {
         widenBf16(n, t.address + 2 * first, target);
-    } else if (t.dtype == DTYPE_F32) {
+    } else if (t.format == F_F32) {
         copyFloats(n, target, t.address + 4 * first);
     } else {
         var i = 0;
@@ -41,25 +95,29 @@ pub func readFloats(t: Tensor, first: int, n: int, target: int): void {
 
 pub func loadVector(t: Tensor): int {
     let a = sys.pagesAlloc(4 * t.columns);
-    readFloats(t, 0, t.columns, a);
+    let r = RowReader(t);
+    r.read(0, a);
     return a;
 }
 
-## Whether a tensor is packed as float32. bf16 stays bf16, half as large.
-pub func packsWide(t: Tensor): bool {
-    return t.dtype != DTYPE_BF16;
+## The format in which a tensor is kept in memory: its own, but halves become float32.
+pub func packedFormat(t: Tensor): int {
+    return if (t.format == F_F16) { F_F32 } else { t.format };
 }
 
 ## Pack a tensor into memory of packedSize bytes.
 pub func packTensor(pool: Pool, t: Tensor, target: int): void {
-    if (t.dtype != DTYPE_F16) {
-        pool.pack(t.rows, t.columns, t.address, target, packsWide(t));
+    let words = pool.packWords();
+    describe(t, words);
+    if (t.format != F_F16) {
+        pool.pack(target);
         return;
     }
     let bytes = 4 * t.rows * t.columns;
     let floats = sys.pagesAlloc(bytes);
     readFloats(t, 0, t.rows * t.columns, floats);
-    pool.pack(t.rows, t.columns, floats, target, true);
+    sys.putI64(words + 8 * M_ADDRESS, floats);
+    pool.pack(target);
     sys.pagesFree(floats, bytes);
 }
 
@@ -67,20 +125,18 @@ pub func packTensor(pool: Pool, t: Tensor, target: int): void {
 pub class PackedMatrix {
     pub let outputs: int;
     pub let inputs: int;
-    pub let bytes: int;
     let address: int;
-    let wide: bool;
+    let format: int;
 
     new(pool: Pool, t: Tensor) {
         this.outputs = t.rows;
         this.inputs = t.columns;
-        this.wide = packsWide(t);
-        this.bytes = packedSize(t.rows, t.columns, packsWide(t));
-        this.address = sys.pagesAlloc(packedSize(t.rows, t.columns, packsWide(t)));
+        this.format = packedFormat(t);
+        this.address = sys.pagesAlloc(packedSize(t.rows, t.columns, packedFormat(t)));
         packTensor(pool, t, this.address);
     }
 
     pub func apply(pool: Pool, tokens: int, x: int, xStride: int, y: int, yStride: int): void {
-        pool.multiply(tokens, this.outputs, this.inputs, x, xStride, y, yStride, this.address, this.wide);
+        pool.multiply(tokens, this.outputs, this.inputs, x, xStride, y, yStride, this.address, this.format);
     }
 }

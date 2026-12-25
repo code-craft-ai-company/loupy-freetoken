@@ -4,11 +4,12 @@ A port of [FreeToken](https://github.com/FlashML-org/FreeToken) to the Loup lang
 mixture-of-experts language models whose experts do not all fit in fast memory.
 
 This is a first milestone, not the whole of FreeToken. **It runs Qwen3 and Qwen3-MoE checkpoints on the CPU, one
-request at a time.** FreeToken's GPU backends, its other model families and its quantised formats are not ported.
+request at a time.** FreeToken's GPU backends and its other model families are not ported.
 [docs/porting-status.md](docs/porting-status.md) lists both sides.
 
-- One native program, `ft`, that links no third-party library: reading safetensors, the BPE tokenizer with NFC, the
-  Jinja2 chat templates, the HTTP server and the arithmetic are all Loup.
+- One native program, `ft`, that links no third-party library: reading safetensors and GGUF, the BPE tokenizer with
+  NFC, the Jinja2 chat templates, the HTTP server and the arithmetic are all Loup.
+- Quantised weights: FP8 and NVFP4 checkpoints, and GGUF files from Q4 to Q8.
 - An expert cache of a fixed size over the checkpoint on disk; the least recently used expert leaves.
 - The KV pages of earlier requests are reused when a prompt begins the same way.
 - An OpenAI-compatible server: `/v1/chat/completions` and `/v1/completions`, streamed or not, and `/v1/models`.
@@ -32,14 +33,16 @@ and still uses AVX-512 for the matrix products where it finds it.
 
 ## Using it
 
-`DIR` is a downloaded Qwen3 or Qwen3-MoE checkpoint: `config.json`, `tokenizer.json`, `*.safetensors`.
+`MODEL` is a downloaded Qwen3 or Qwen3-MoE checkpoint: a directory with `config.json`, `tokenizer.json` and
+`*.safetensors`, or a `.gguf` file, which needs nothing beside it. [docs/porting-status.md](docs/porting-status.md) lists
+the quantised formats.
 
 ```bash
-build/ft generate --model DIR --no-think --prompt "Name three rivers."
+build/ft generate --model MODEL --no-think --prompt "Name three rivers."
 ```
 
 ```bash
-build/ft serve --model DIR --moe-cache-mem 12GiB
+build/ft serve --model MODEL --moe-cache-mem 12GiB
 ```
 
 ```bash
@@ -62,13 +65,26 @@ some 15 %:
 The port computes in float32. PyTorch's bf16 is faster on prompts because it multiplies with AMX, which rounds the
 activations to bf16 as well; the port does not use AMX.
 
+Quantised weights save memory first, and some time for each token once the weights are what the processor waits for. The
+same model and prompt:
+
+| | bf16 | FP8 | Q8_0 | Q6_K | Q4_K_M |
+| --- | --- | --- | --- | --- | --- |
+| prompt of 970 tokens | 3.1 s | 2.9-3.1 s | 3.0-3.2 s | 3.0-3.1 s | 3.1-3.4 s |
+| each further token | 52-54 ms | 50-51 ms | 43-50 ms | 45-49 ms | 42-44 ms |
+| memory, without the mapped file | 1.27 GiB | 0.87 GiB | 0.75 GiB | 0.62 GiB | 0.53 GiB |
+
+Qwen3-30B-A3B in Q4_K_M, a file of 17.3 GiB, runs on the same machine with 15.7 GiB of memory: some 400 ms a token, and
+25 s for a first prompt of 23 tokens, which has to read and pack its experts. The expert cache held 2784 of the
+6144 experts, and the process used 8.8 GiB besides the mapped file.
+
 ## Testing
 
 ```bash
 tools/test.sh
 ```
 
-The tests in `tests/parity` compare with the Python implementations and need `torch`, `transformers` and `jinja2`:
+The tests in `tests/parity` compare with the Python implementations and need `torch`, `transformers`, `gguf` and `jinja2`:
 
 ```bash
 tools/build.sh tests/parity/probe.lphc build/probe

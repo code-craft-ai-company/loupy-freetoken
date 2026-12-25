@@ -8,6 +8,9 @@
 # thread count nor on the rows that are computed with it.
 
 from core.math import (sqrt);
+import platform.sys as sys;
+from kernel.quant import (expandRows, isQuantized, packQuant, quantBlockBytes, F_F32, M_ADDRESS, M_FORMAT,
+    M_INPUTS, M_OUTPUTS);
 from kernel.tiles import (tileAvx512, tileAvx2);
 from platform.cpu import (LEVEL_AVX2, LEVEL_AVX512);
 
@@ -20,7 +23,9 @@ const DEPTH: int = 256;
 ## The same for the rows of one tile only, where the widened values are used just once: they stay in the L1 cache.
 const SHORT_DEPTH: int = 64;
 ## float32 values of scratch that multiplyBlock needs.
-pub const PRODUCT_SCRATCH: int = 16384;
+pub const PRODUCT_SCRATCH: int = 16640;
+## Where the scratch for expanding begins, after DEPTH x BLOCK values.
+const EXPAND_AT: int = 16384;
 
 ## Widen `n` bf16 values to float32.
 pub func widenBf16(n: int, source: int, target: int): void {
@@ -146,27 +151,38 @@ pub func copyFloats(n: int, y: int, x: int): void {
     }
 }
 
-## Bytes of one element of a packed matrix.
-pub func packedWidth(wide: bool): int {
-    return if (wide) { 4 } else { 2 };
-}
-
 pub func packedBlocks(outputs: int): int {
     return (outputs + BLOCK - 1) / BLOCK;
 }
 
-## The bytes of a packed matrix. The outputs are rounded up to whole blocks.
-pub func packedSize(outputs: int, inputs: int, wide: bool): int {
-    return packedBlocks(outputs) * BLOCK * inputs * packedWidth(wide);
+## Bytes of one block of a packed matrix.
+func blockBytes(inputs: int, format: int): int {
+    if (isQuantized(format)) {
+        return quantBlockBytes(format, inputs);
+    }
+    return BLOCK * inputs * (if (format == F_F32) { 4 } else { 2 });
 }
 
-## Pack block `b` of the row-major [outputs, inputs] matrix at `source`: element (o, i) goes to row i, column o - b *
-## BLOCK of the block. `wide` packs float32, else bf16; the source has the same width. The padding stays as it is and
-## has to be zero.
-pub func packBlock(b: int, outputs: int, inputs: int, source: int, packed: int, wide: bool): void {
+## The bytes of a packed matrix. The outputs are rounded up to whole blocks.
+pub func packedSize(outputs: int, inputs: int, format: int): int {
+    return packedBlocks(outputs) * blockBytes(inputs, format);
+}
+
+## Pack block `b` of the matrix that the words at `matrix` describe (see kernel/quant). A plain matrix is row-major,
+## [output][input], and becomes [input][output] in each block; its padding stays as it is and has to be zero.
+## `scratch`: PACK_SCRATCH bytes.
+pub func packBlock(b: int, matrix: int, packed: int, scratch: int): void {
+    let format = sys.getI64(matrix + 8 * M_FORMAT);
+    let outputs = sys.getI64(matrix + 8 * M_OUTPUTS);
+    let inputs = sys.getI64(matrix + 8 * M_INPUTS);
+    let source = sys.getI64(matrix + 8 * M_ADDRESS);
     let first = b * BLOCK;
     let count = if (outputs - first < BLOCK) { outputs - first } else { BLOCK };
-    let target = packed + b * BLOCK * inputs * packedWidth(wide);
+    let target = packed + b * blockBytes(inputs, format);
+    if (isQuantized(format)) {
+        packQuant(matrix, first, count, target, scratch);
+        return;
+    }
     # squares of 32 x 32 keep both sides of the transposition in the cache
     var o0 = 0;
     while (o0 < count) {
@@ -174,7 +190,7 @@ pub func packBlock(b: int, outputs: int, inputs: int, source: int, packed: int, 
         var i0 = 0;
         while (i0 < inputs) {
             let i1 = if (i0 + 32 < inputs) { i0 + 32 } else { inputs };
-            if (wide) {
+            if (format == F_F32) {
                 packSquare32(source + 4 * (first + o0) * inputs, target, inputs, o0, o1, i0, i1);
             } else {
                 packSquare16(source + 2 * (first + o0) * inputs, target, inputs, o0, o1, i0, i1);
@@ -222,8 +238,8 @@ func packSquare32(source: int, target: int, inputs: int, o0: int, o1: int, i0: i
 ## Block `b` of y = x W^T for `rows` rows of x. The rows of y are whole blocks long. `scratch` has room for
 ## PRODUCT_SCRATCH float32 values.
 pub func multiplyBlock(level: int, b: int, rows: int, inputs: int, x: int, xStride: int, y: int, yStride: int,
-        packed: int, wide: bool, scratch: int): void {
-    let source = packed + b * BLOCK * inputs * packedWidth(wide);
+        packed: int, format: int, scratch: int): void {
+    let source = packed + b * blockBytes(inputs, format);
     let target = y + 4 * b * BLOCK;
     var t = 0;
     while (t < rows) {
@@ -235,9 +251,13 @@ pub func multiplyBlock(level: int, b: int, rows: int, inputs: int, x: int, xStri
     while (i < inputs) {
         let k = if (inputs - i < depth) { inputs - i } else { depth };
         var w = source + 4 * i * BLOCK;
-        if (not wide) {
-            widenBf16(k * BLOCK, source + 2 * i * BLOCK, scratch);
+        if (format != F_F32) {
             w = scratch;
+            if (isQuantized(format)) {
+                expandRows(level, format, source, i, k, w, scratch + 4 * EXPAND_AT);
+            } else {
+                widenBf16(k * BLOCK, source + 2 * i * BLOCK, w);
+            }
         }
         addProduct(level, rows, BLOCK, k, x + 4 * i, xStride, w, BLOCK, target, yStride);
         i = i + k;

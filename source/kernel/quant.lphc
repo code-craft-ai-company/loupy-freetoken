@@ -1,0 +1,679 @@
+@mode(host.native)
+
+# Quantised weights: from the blocks of a checkpoint to the packed layout, and from there to float32.
+# Upstream: python/freetoken/kernel/csrc/cpu_moe/kernels/{fp8_block,nvfp4,gguf}.cpp, layers/quantization/scheme.py and
+# the reference decoder third_party/gguf/quants.py.
+#
+# A packed matrix keeps the codes and scales of the checkpoint, arranged for the tiles: a block of BLOCK outputs is a
+# list of groups, one for a number of inputs that depends on the format, and a group is a head with the scales of the
+# BLOCK outputs followed by a row of BLOCK codes for each input. Before a multiplication `expandRows` turns a part of a
+# block into float32, to exactly the values that the reference decoder gives.
+
+import platform.sys as sys;
+from kernel.expanders import (expandBytes, expandFp8, expandNibbles, expandNibblesPlus, expandNvfp4, expandSixes,
+    expandSixesPlus);
+from platform.cpu import (LEVEL_AVX2, LEVEL_AVX512);
+
+# What a matrix is stored in. The first three are plain numbers.
+pub const F_OTHER: int = 0;
+pub const F_BF16: int = 1;
+pub const F_F32: int = 2;
+pub const F_F16: int = 3;
+## 8-bit floats (e4m3) with a scale for the matrix, for each output, or for each square of 128 x 128.
+pub const F_FP8: int = 4;
+## 4-bit floats (e2m1) with an e4m3 scale for 16 inputs and one scale for the matrix.
+pub const F_NVFP4: int = 5;
+# The types of GGUF files, named as there.
+pub const F_Q4_0: int = 6;
+pub const F_Q4_1: int = 7;
+pub const F_Q5_0: int = 8;
+pub const F_Q5_1: int = 9;
+pub const F_Q8_0: int = 10;
+pub const F_Q4_K: int = 11;
+pub const F_Q5_K: int = 12;
+pub const F_Q6_K: int = 13;
+
+const WIDE: int = 64;
+## float32 values of scratch that expandRows needs.
+pub const EXPAND_SCRATCH: int = 256;
+## Bytes of scratch that packQuant needs.
+pub const PACK_SCRATCH: int = 20480;
+
+# The words that describe a matrix in a checkpoint.
+pub const M_FORMAT: int = 0;
+pub const M_ADDRESS: int = 1;
+pub const M_OUTPUTS: int = 2;
+pub const M_INPUTS: int = 3;
+## Of F_FP8 and F_NVFP4: where the scales are, the format of the FP8 ones, and their rows and columns.
+pub const M_SCALES: int = 4;
+pub const M_SCALE_FORMAT: int = 5;
+pub const M_SCALE_ROWS: int = 6;
+pub const M_SCALE_COLUMNS: int = 7;
+## Of F_NVFP4: the scale of the matrix, a float.
+pub const M_GLOBAL: int = 8;
+pub const M_WORDS: int = 9;
+
+pub func isQuantized(format: int): bool {
+    return format >= F_FP8;
+}
+
+## Inputs of a group.
+pub func groupInputs(format: int): int {
+    if (format == F_FP8) {
+        return 128;
+    }
+    if (format == F_NVFP4) {
+        return 16;
+    }
+    return if (format >= F_Q4_K) { 256 } else { 32 };
+}
+
+## Inputs that share a scale.
+func scaleInputs(format: int): int {
+    if (format == F_FP8) {
+        return 128;
+    }
+    return if (format == F_NVFP4 or format == F_Q6_K) { 16 } else { 32 };
+}
+
+func hasMinimum(format: int): bool {
+    return format == F_Q4_1 or format == F_Q5_1 or format == F_Q4_K or format == F_Q5_K;
+}
+
+## What is subtracted from a code.
+func codeOffset(format: int): int {
+    if (format == F_Q4_0) {
+        return 8;
+    }
+    if (format == F_Q5_0) {
+        return 16;
+    }
+    return if (format == F_Q6_K) { 32 } else { 0 };
+}
+
+## Bytes of the scales of a group.
+func headBytes(format: int): int {
+    if (format == F_FP8) {
+        # a float32 for each output
+        return 4 * WIDE;
+    }
+    if (format == F_NVFP4) {
+        # an e4m3 for each output
+        return WIDE;
+    }
+    if (format >= F_Q4_K) {
+        # a float32 for the group, then a byte for each part of it; both again for the minimum
+        let one = 4 * WIDE + groupInputs(format) / scaleInputs(format) * WIDE;
+        return if (hasMinimum(format)) { 2 * one } else { one };
+    }
+    # a half for each output, and one for the minimum
+    return if (hasMinimum(format)) { 4 * WIDE } else { 2 * WIDE };
+}
+
+## Bytes of the codes of one input: 4, 6 or 8 bits each. 5-bit codes take 6.
+func rowBytes(format: int): int {
+    if (format == F_FP8 or format == F_Q8_0) {
+        return WIDE;
+    }
+    return if (format == F_Q5_0 or format == F_Q5_1 or format == F_Q5_K or format == F_Q6_K) { 48 } else { 32 };
+}
+
+func groupBytes(format: int): int {
+    return headBytes(format) + groupInputs(format) * rowBytes(format);
+}
+
+## Bytes of a packed block of a quantised matrix. It begins with the scale of the matrix, on a cache line of its own.
+pub func quantBlockBytes(format: int, inputs: int): int {
+    let g = groupInputs(format);
+    return 64 + (inputs + g - 1) / g * groupBytes(format);
+}
+
+## Bytes of one row of a GGUF matrix; 0 when `inputs` is not a whole number of groups.
+pub func ggufRowBytes(format: int, inputs: int): int {
+    let g = groupInputs(format);
+    return if (inputs % g != 0) { 0 } else { inputs / g * ggufGroupBytes(format) };
+}
+
+func ggufGroupBytes(format: int): int {
+    if (format == F_Q4_K) {
+        return 144;
+    }
+    if (format == F_Q5_K) {
+        return 176;
+    }
+    if (format == F_Q6_K) {
+        return 210;
+    }
+    if (format == F_Q8_0) {
+        return 34;
+    }
+    # Q4_0, Q4_1, Q5_0, Q5_1
+    return 18 + 2 * (format - F_Q4_0);
+}
+
+# --- expanding ---
+
+## The e4m3 values of `n` bytes, times `factor`. NaN codes become 480, as upstream has them.
+func decodeE4m3(n: int, codes: int, target: int, factor: float32): void {
+    @unsafe("overlay: n bytes")
+    var c: buffer[uint8, 1073741824] = codes;
+    @unsafe("overlay: n float32 values")
+    var f: buffer[float32, 1073741824] = target;
+    @unsafe("overlay: the same as bits")
+    var bits: buffer[uint32, 1073741824] = target;
+    # as a float32 the bits of a normal code are too small by 2^120; subnormal codes are counted in 2^-9
+    let up = 1329227995784915872903807060280344576.0 as float32;
+    let step = 0.001953125 as float32;
+    let none = 0.0 as float32;
+    var j = 0;
+    while (j < n) {
+        let v = c[j] as int32;
+        let normal: int32 = if ((v & 120) != 0) { v & 127 } else { 0 as int32 };
+        bits[j] = (((v & 128) as uint32) << 24) | ((normal as uint32) << 20);
+        j = j + 1;
+    }
+    j = 0;
+    while (j < n) {
+        let v = c[j] as int32;
+        let small = if ((v & 120) == 0) { ((v & 7) as float32) * step } else { none };
+        f[j] = (f[j] * up + (if ((v & 128) != 0) { -small } else { small })) * factor;
+        j = j + 1;
+    }
+}
+
+## `n` halves as float32.
+func decodeHalves(n: int, source: int, target: int): void {
+    @unsafe("overlay: n halves")
+    var h: buffer[uint16, 1073741824] = source;
+    @unsafe("overlay: n float32 values")
+    var f: buffer[float32, 1073741824] = target;
+    @unsafe("overlay: the same as bits")
+    var bits: buffer[uint32, 1073741824] = target;
+    # 2^112 moves the exponent from the one bias to the other
+    let up = 5192296858534827628530496329220096.0 as float32;
+    var j = 0;
+    while (j < n) {
+        let v = h[j] as int32;
+        bits[j] = (((v & 32768) as uint32) << 16) | (((v & 32767) as uint32) << 13);
+        j = j + 1;
+    }
+    j = 0;
+    while (j < n) {
+        f[j] = f[j] * up;
+        j = j + 1;
+    }
+}
+
+## target[j] = head[j] * parts[j]: the scales of a part of a group.
+func scaleParts(head: int, parts: int, target: int): void {
+    @unsafe("overlay: a float32 for each output")
+    var h: buffer[float32, 64] = head;
+    @unsafe("overlay: a signed byte for each output")
+    var p: buffer[int8, 64] = parts;
+    @unsafe("overlay: a float32 for each output")
+    var t: buffer[float32, 64] = target;
+    var j = 0;
+    while (j < 64) {
+        t[j] = h[j] * (p[j] as float32);
+        j = j + 1;
+    }
+}
+
+## The scales of a part of a group: a float32 for each output times a signed byte for each.
+func partScales(level: int, head: int, parts: int, target: int): void {
+    if (level >= LEVEL_AVX2) {
+        expandBytes(level >= LEVEL_AVX512, 1, parts, head, 0, 0, target);
+    } else {
+        scaleParts(head, parts, target);
+    }
+}
+
+## The float32 values of `count` inputs from input `first` on, of the packed block at `block`, with the
+## vector instructions of `level`.
+pub func expandRows(level: int, format: int, block: int, first: int, count: int, target: int, scratch: int): void {
+    let g = groupInputs(format);
+    let part = scaleInputs(format);
+    let head = headBytes(format);
+    let row = rowBytes(format);
+    let lows = hasMinimum(format);
+    let scales = scratch;
+    let minimums = scratch + 4 * WIDE;
+    let halves = scratch + 8 * WIDE;
+    let table = scratch + 12 * WIDE;
+    if (format == F_NVFP4) {
+        var j = 0;
+        while (j < WIDE) {
+            sys.putF32(halves + 4 * j, 0.5);
+            j = j + 1;
+        }
+        j = 0;
+        while (j < 16) {
+            sys.putF32(table + 4 * j, twiceE2m1(j as int32) as float);
+            j = j + 1;
+        }
+        sys.putF32(table + 64, sys.getF32(block));
+    }
+    var i = first;
+    while (i < first + count) {
+        let group = block + 64 + i / g * groupBytes(format);
+        let inside = i % g;
+        let left = part - inside % part;
+        let n = if (first + count - i < left) { first + count - i } else { left };
+        let codes = group + head + inside * row;
+        let out = target + 4 * (i - first) * WIDE;
+        let vector = level >= LEVEL_AVX2;
+        let widest = level >= LEVEL_AVX512;
+        if (format == F_FP8) {
+            if (vector) {
+                expandFp8(widest, n, codes, group, 0, 0, out);
+            } else {
+                plainFp8(n, codes, group, out);
+            }
+        } else if (format == F_NVFP4) {
+            if (vector) {
+                # half the scales, because the codes are decoded to twice their value
+                expandFp8(widest, 1, group, halves, 0, 0, scales);
+                expandNvfp4(widest, n, codes, scales, table, 0, out);
+            } else {
+                decodeE4m3(WIDE, group, scales, 0.5 as float32);
+                plainNvfp4(n, codes, scales, sys.getF32(block) as float32, out);
+            }
+        } else {
+            if (format >= F_Q4_K) {
+                let at = inside / part * WIDE;
+                let parts = g / part * WIDE;
+                partScales(level, group, group + (if (lows) { 8 } else { 4 }) * WIDE + at, scales);
+                if (lows) {
+                    partScales(level, group + 4 * WIDE, group + 8 * WIDE + parts + at, minimums);
+                    negate(minimums);
+                }
+            } else {
+                decodeHalves(WIDE, group, scales);
+                if (lows) {
+                    decodeHalves(WIDE, group + 2 * WIDE, minimums);
+                }
+            }
+            let less = codeOffset(format);
+            if (not vector) {
+                plainCodes(n, row, codes, scales, less, if (lows) { minimums } else { 0 }, out);
+            } else if (row == 64) {
+                expandBytes(widest, n, codes, scales, 0, 0, out);
+            } else if (row == 32 and lows) {
+                expandNibblesPlus(widest, n, codes, scales, minimums, less, out);
+            } else if (row == 32) {
+                expandNibbles(widest, n, codes, scales, 0, less, out);
+            } else if (lows) {
+                expandSixesPlus(widest, n, codes, scales, minimums, less, out);
+            } else {
+                expandSixes(widest, n, codes, scales, 0, less, out);
+            }
+        }
+        i = i + n;
+    }
+}
+
+func negate(x: int): void {
+    @unsafe("overlay: a float32 for each output")
+    var t: buffer[float32, 64] = x;
+    var j = 0;
+    while (j < 64) {
+        t[j] = -t[j];
+        j = j + 1;
+    }
+}
+
+func plainFp8(n: int, codes: int, scales: int, target: int): void {
+    decodeE4m3(n * WIDE, codes, target, 1.0 as float32);
+    @unsafe("overlay: a float32 for each output")
+    var s: buffer[float32, 64] = scales;
+    var i = 0;
+    while (i < n) {
+        @unsafe("overlay: a float32 for each output")
+        var t: buffer[float32, 64] = target + 4 * i * WIDE;
+        var j = 0;
+        while (j < 64) {
+            t[j] = t[j] * s[j];
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+func plainNvfp4(n: int, codes: int, scales: int, whole: float32, target: int): void {
+    @unsafe("overlay: a float32 for each output")
+    var s: buffer[float32, 64] = scales;
+    var i = 0;
+    while (i < n) {
+        @unsafe("overlay: a nibble for each output")
+        var c: buffer[uint8, 32] = codes + 32 * i;
+        @unsafe("overlay: a float32 for each output")
+        var t: buffer[float32, 64] = target + 4 * i * WIDE;
+        var j = 0;
+        while (j < 32) {
+            t[j] = (twiceE2m1((c[j] as int32) & 15) as float32) * s[j] * whole;
+            j = j + 1;
+        }
+        j = 0;
+        while (j < 32) {
+            t[32 + j] = (twiceE2m1((c[j] as int32) >> 4) as float32) * s[32 + j] * whole;
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+## 0 1 2 3 4 6 8 12 for the magnitudes 0 to 7; bit 3 is the sign. Without a table, so that it is vectorised.
+func twiceE2m1(c: int32): int32 {
+    let m = c & 7;
+    let above4 = if (m > 4) { m - 4 } else { 0 as int32 };
+    let last = if (m == 7) { 2 as int32 } else { 0 as int32 };
+    let v = m + above4 + last;
+    return if ((c & 8) != 0) { -v } else { v };
+}
+
+## (code - offset) * scale + minimum. `minimums` is 0 when there are none.
+func plainCodes(n: int, row: int, codes: int, scales: int, offset: int, minimums: int, target: int): void {
+    @unsafe("overlay: a float32 for each output")
+    var s: buffer[float32, 64] = scales;
+    let less = offset as int32;
+    var i = 0;
+    while (i < n) {
+        let at = codes + i * row;
+        let out = target + 4 * i * WIDE;
+        @unsafe("overlay: a float32 for each output")
+        var t: buffer[float32, 64] = out;
+        var j = 0;
+        if (row == 64) {
+            @unsafe("overlay: a signed byte for each output")
+            var c: buffer[int8, 64] = at;
+            while (j < 64) {
+                t[j] = (c[j] as float32) * s[j];
+                j = j + 1;
+            }
+        } else {
+            @unsafe("overlay: a nibble for each output, then two more bits for each")
+            var c: buffer[uint8, 48] = at;
+            if (row == 32) {
+                while (j < 32) {
+                    t[j] = (((c[j] as int32) & 15) - less) as float32 * s[j];
+                    j = j + 1;
+                }
+                j = 0;
+                while (j < 32) {
+                    t[32 + j] = (((c[j] as int32) >> 4) - less) as float32 * s[32 + j];
+                    j = j + 1;
+                }
+            } else {
+                while (j < 16) {
+                    let high = c[32 + j] as int32;
+                    let a = c[j] as int32;
+                    let b = c[16 + j] as int32;
+                    t[j] = (((a & 15) | ((high & 3) << 4)) - less) as float32 * s[j];
+                    t[16 + j] = (((b & 15) | ((high & 12) << 2)) - less) as float32 * s[16 + j];
+                    t[32 + j] = (((a >> 4) | (high & 48)) - less) as float32 * s[32 + j];
+                    t[48 + j] = (((b >> 4) | ((high & 192) >> 2)) - less) as float32 * s[48 + j];
+                    j = j + 1;
+                }
+            }
+        }
+        if (minimums != 0) {
+            addMinimums(minimums, out);
+        }
+        i = i + 1;
+    }
+}
+
+func addMinimums(minimums: int, target: int): void {
+    @unsafe("overlay: a float32 for each output")
+    var m: buffer[float32, 64] = minimums;
+    @unsafe("overlay: a float32 for each output")
+    var t: buffer[float32, 64] = target;
+    var j = 0;
+    while (j < 64) {
+        t[j] = t[j] + m[j];
+        j = j + 1;
+    }
+}
+
+# --- packing ---
+
+## Pack `count` outputs from output `first` on into the block at `block`; the rest of the block gets scales of zero.
+pub func packQuant(matrix: int, first: int, count: int, block: int, scratch: int): void {
+    let format = sys.getI64(matrix + 8 * M_FORMAT);
+    let inputs = sys.getI64(matrix + 8 * M_INPUTS);
+    let g = groupInputs(format);
+    let groups = (inputs + g - 1) / g;
+    sys.putF32(block, if (format == F_NVFP4) { sys.getF64(matrix + 8 * M_GLOBAL) } else { 1.0 });
+    var b = 0;
+    while (b < groups) {
+        let group = block + 64 + b * groupBytes(format);
+        if (count < WIDE) {
+            sys.bytesZero(group, groupBytes(format));
+            sys.bytesZero(scratch, g * WIDE);
+        }
+        var o = 0;
+        while (o < count) {
+            unpackGroup(matrix, format, first + o, b, o, group, scratch + o * g);
+            o = o + 1;
+        }
+        packCodes(g, rowBytes(format), scratch, group + headBytes(format), scratch + 16384);
+        b = b + 1;
+    }
+}
+
+## One output of one group: its codes, a byte each, to `codes`, and its scales to column `o` of the head at `group`.
+func unpackGroup(matrix: int, format: int, output: int, b: int, o: int, group: int, codes: int): void {
+    let inputs = sys.getI64(matrix + 8 * M_INPUTS);
+    let address = sys.getI64(matrix + 8 * M_ADDRESS);
+    if (format == F_FP8) {
+        let left = inputs - 128 * b;
+        let n = if (left < 128) { left } else { 128 };
+        sys.bytesCopy(codes, address + output * inputs + 128 * b, n);
+        if (n < 128) {
+            sys.bytesZero(codes + n, 128 - n);
+        }
+        sys.putF32(group + 4 * o, fp8Scale(matrix, output, b));
+        return;
+    }
+    if (format == F_NVFP4) {
+        nibblePairs(8, address + output * (inputs / 2) + 8 * b, codes);
+        sys.putU8(group + o, sys.getU8(sys.getI64(matrix + 8 * M_SCALES) + output * (inputs / 16) + b));
+        return;
+    }
+    let source = address + output * ggufRowBytes(format, inputs) + b * ggufGroupBytes(format);
+    if (format < F_Q4_K) {
+        sys.putU16(group + 2 * o, sys.getU16(source));
+        var at = source + 2;
+        if (hasMinimum(format)) {
+            sys.putU16(group + 2 * WIDE + 2 * o, sys.getU16(at));
+            at = at + 2;
+        }
+        if (format == F_Q8_0) {
+            sys.bytesCopy(codes, at, 32);
+            return;
+        }
+        let five = format == F_Q5_0 or format == F_Q5_1;
+        nibbleHalves(16, if (five) { at + 4 } else { at }, codes);
+        if (five) {
+            let high = sys.getU32(at);
+            var j = 0;
+            while (j < 32) {
+                sys.putU8(codes + j, sys.getU8(codes + j) | (((high >> j) & 1) << 4));
+                j = j + 1;
+            }
+        }
+        return;
+    }
+    if (format == F_Q6_K) {
+        halfTo(group + 4 * o, source + 208);
+        var p = 0;
+        while (p < 16) {
+            sys.putU8(group + 4 * WIDE + p * WIDE + o, sys.getU8(source + 192 + p));
+            p = p + 1;
+        }
+        sixBits(source, source + 128, codes);
+        sixBits(source + 64, source + 160, codes + 128);
+        return;
+    }
+    halfTo(group + 4 * o, source);
+    halfTo(group + 4 * WIDE + 4 * o, source + 2);
+    # eight scales and eight minimums of six bits each, in 12 bytes
+    var p = 0;
+    while (p < 8) {
+        let s = source + 4;
+        let scale = if (p < 4) { sys.getU8(s + p) & 63 }
+            else { (sys.getU8(s + p + 4) & 15) | ((sys.getU8(s + p - 4) >> 6) << 4) };
+        let least = if (p < 4) { sys.getU8(s + p + 4) & 63 }
+            else { (sys.getU8(s + p + 4) >> 4) | ((sys.getU8(s + p) >> 6) << 4) };
+        sys.putU8(group + 8 * WIDE + p * WIDE + o, scale);
+        sys.putU8(group + 16 * WIDE + p * WIDE + o, least);
+        p = p + 1;
+    }
+    let five = format == F_Q5_K;
+    let low = source + (if (five) { 48 } else { 16 });
+    p = 0;
+    while (p < 4) {
+        nibbleHalves(32, low + 32 * p, codes + 64 * p);
+        if (five) {
+            fifthBits(source + 16, 2 * p, codes + 64 * p);
+        }
+        p = p + 1;
+    }
+}
+
+func halfTo(target: int, source: int): void {
+    decodeHalves(1, source, target);
+}
+
+func fp8Scale(matrix: int, output: int, b: int): float {
+    let rows = sys.getI64(matrix + 8 * M_SCALE_ROWS);
+    let columns = sys.getI64(matrix + 8 * M_SCALE_COLUMNS);
+    let outputs = sys.getI64(matrix + 8 * M_OUTPUTS);
+    let r = if (rows == 1) { 0 } else if (rows == outputs) { output } else { output / 128 };
+    let at = sys.getI64(matrix + 8 * M_SCALES);
+    let i = r * columns + (if (columns == 1) { 0 } else { b });
+    if (sys.getI64(matrix + 8 * M_SCALE_FORMAT) == F_F32) {
+        return sys.getF32(at + 4 * i);
+    }
+    # a bf16 is the upper half of a float32
+    return bitsToFloat(sys.getU16(at + 2 * i) << 16);
+}
+
+## The value of the bits of a normal float32 or of zero.
+func bitsToFloat(bits: int): float {
+    let exponent = (bits >> 23) & 255;
+    var v = if (exponent == 0) { 0.0 } else { ((bits & 8388607) | 8388608) as float };
+    var e = exponent - 150;
+    while (e > 0) {
+        v = v * 2.0;
+        e = e - 1;
+    }
+    while (e < 0 and exponent != 0) {
+        v = v * 0.5;
+        e = e + 1;
+    }
+    return if ((bits >> 31) != 0) { 0.0 - v } else { v };
+}
+
+## `n` bytes to 2n codes: the lower nibble of each byte first.
+func nibblePairs(n: int, source: int, codes: int): void {
+    @unsafe("overlay: n bytes")
+    var s: buffer[uint8, 1073741824] = source;
+    @unsafe("overlay: 2n bytes")
+    var c: buffer[uint8, 1073741824] = codes;
+    var j = 0;
+    while (j < n) {
+        c[2 * j] = s[j] & 15;
+        c[2 * j + 1] = s[j] >> 4;
+        j = j + 1;
+    }
+}
+
+## `n` bytes to 2n codes: all lower nibbles first.
+func nibbleHalves(n: int, source: int, codes: int): void {
+    @unsafe("overlay: n bytes")
+    var s: buffer[uint8, 1073741824] = source;
+    @unsafe("overlay: n bytes")
+    var a: buffer[uint8, 1073741824] = codes;
+    @unsafe("overlay: n bytes")
+    var b: buffer[uint8, 1073741824] = codes + n;
+    var j = 0;
+    while (j < n) {
+        a[j] = s[j] & 15;
+        j = j + 1;
+    }
+    j = 0;
+    while (j < n) {
+        b[j] = s[j] >> 4;
+        j = j + 1;
+    }
+}
+
+## Bit `bit` of 32 bytes is the fifth bit of 32 codes, the next bit that of the 32 codes after them.
+func fifthBits(source: int, bit: int, codes: int): void {
+    @unsafe("overlay: 32 bytes")
+    var s: buffer[uint8, 32] = source;
+    @unsafe("overlay: 64 bytes")
+    var c: buffer[uint8, 64] = codes;
+    var j = 0;
+    while (j < 32) {
+        let v = s[j] as int32;
+        c[j] = ((c[j] as int32) | (((v >> bit) & 1) << 4)) as uint8;
+        c[32 + j] = ((c[32 + j] as int32) | (((v >> (bit + 1)) & 1) << 4)) as uint8;
+        j = j + 1;
+    }
+}
+
+## Half of a Q6_K block, 128 codes: 64 bytes of nibbles at `low`, 32 bytes of upper bits at `high`.
+func sixBits(low: int, high: int, codes: int): void {
+    @unsafe("overlay: 64 bytes")
+    var l: buffer[uint8, 64] = low;
+    @unsafe("overlay: 32 bytes")
+    var h: buffer[uint8, 32] = high;
+    @unsafe("overlay: 128 bytes")
+    var c: buffer[uint8, 128] = codes;
+    var j = 0;
+    while (j < 32) {
+        let v = h[j] as int32;
+        let a = l[j] as int32;
+        let b = l[32 + j] as int32;
+        c[j] = ((a & 15) | ((v & 3) << 4)) as uint8;
+        c[32 + j] = ((b & 15) | ((v & 12) << 2)) as uint8;
+        c[64 + j] = ((a >> 4) | (v & 48)) as uint8;
+        c[96 + j] = ((b >> 4) | ((v & 192) >> 2)) as uint8;
+        j = j + 1;
+    }
+}
+
+## Write the codes of WIDE outputs, `g` bytes each at `codes`, as `g` rows of `row` bytes. `line`: WIDE bytes of scratch.
+func packCodes(g: int, row: int, codes: int, target: int, line: int): void {
+    @unsafe("overlay: g x WIDE bytes")
+    var c: buffer[uint8, 1073741824] = codes;
+    var i = 0;
+    while (i < g) {
+        let to = if (row == 64) { target + i * row } else { line };
+        @unsafe("overlay: WIDE bytes")
+        var l: buffer[uint8, 64] = to;
+        var o = 0;
+        while (o < 64) {
+            l[o] = c[o * g + i];
+            o = o + 1;
+        }
+        if (row < 64) {
+            @unsafe("overlay: a nibble for each output, then two more bits for each")
+            var t: buffer[uint8, 48] = target + i * row;
+            o = 0;
+            while (o < 32) {
+                t[o] = (((l[o] as int32) & 15) | (((l[32 + o] as int32) & 15) << 4)) as uint8;
+                o = o + 1;
+            }
+            o = 0;
+            while (o < 16 and row == 48) {
+                t[32 + o] = (((l[o] as int32) >> 4) | (((l[16 + o] as int32) >> 4) << 2)
+                    | (((l[32 + o] as int32) >> 4) << 4) | (((l[48 + o] as int32) >> 4) << 6)) as uint8;
+                o = o + 1;
+            }
+        }
+        i = i + 1;
+    }
+}

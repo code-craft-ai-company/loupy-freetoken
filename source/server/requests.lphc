@@ -6,7 +6,8 @@
 import platform.sys as sys;
 from engine.engine import (RequestError);
 from engine.sample import (SamplingParams);
-from utils.json import (JsonDoc, jsonFile, JSON_ARRAY, JSON_FALSE, JSON_NULL, JSON_OBJECT, JSON_STRING);
+from models.model_files import (ModelFiles);
+from utils.json import (JsonDoc, JSON_ARRAY, JSON_FALSE, JSON_NULL, JSON_OBJECT, JSON_STRING);
 
 ## As upstream's DEFAULT_MAX_OUTPUT_TOKENS; the context ends most answers before.
 const DEFAULT_MAX_TOKENS: int = 32768;
@@ -19,13 +20,14 @@ pub class SamplingDefaults {
     pub var topP: float = 1.0;
 }
 
-pub func samplingDefaults(directory: string): SamplingDefaults {
+pub func samplingDefaults(files: ModelFiles): SamplingDefaults {
     let d = SamplingDefaults();
-    let file = directory + "/generation_config.json";
-    if (sys.fileExists(file)) {
-        let doc = jsonFile(file);
+    if (files.has("generation_config.json")) {
+        let doc = files.json("generation_config.json");
         safe {
-            d.temperature = doc.floatMember(0, "temperature", 0.0);
+            # greedy when the model says that it does not sample
+            let greedy = not doc.boolMember(0, "do_sample", true);
+            d.temperature = if (greedy) { 0.0 } else { doc.floatMember(0, "temperature", 0.0) };
             d.topK = doc.intMember(0, "top_k", -1);
             d.topP = doc.floatMember(0, "top_p", 1.0);
         }

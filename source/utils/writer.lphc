@@ -94,12 +94,20 @@ pub class Writer {
     ## A string as a JSON literal, quotes included.
     pub func quote(s: string): void {
         let n = s.byteLength();
+        # behind the longest literal that it can become, so that making room for that moves nothing
+        let a = this.more(7 * n + 10) + 6 * n + 2;
+        sys.stringStore(a, s);
+        this.quoteBytes(a, n);
+    }
+
+    ## The `n` bytes of UTF-8 at `s` as a JSON literal.
+    pub func quoteBytes(s: int, n: int): void {
         let a = this.more(6 * n + 2);
         var at = a + 1;
         sys.putU8(a, 34);
         var i = 0;
         while (i < n) {
-            let c = s.byteAt(i) as int;
+            let c = sys.getU8(s + i);
             if (c == 34 or c == 92) {
                 sys.putU8(at, 92);
                 sys.putU8(at + 1, c);

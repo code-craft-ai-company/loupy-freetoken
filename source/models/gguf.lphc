@@ -1,0 +1,344 @@
+@mode(host.native)
+
+# GGUF files, mapped: their metadata and where their tensors are.
+# Upstream: python/freetoken/models/gguf/reader.py and third_party/gguf/gguf_reader.py.
+#
+# A checkpoint is a file from a stranger: every count, length and offset is checked before it is used.
+
+import platform.sys as sys;
+from kernel.quant import (ggufRowBytes, isQuantized, F_OTHER, F_BF16, F_F32, F_F16, F_Q4_0, F_Q4_1, F_Q5_0, F_Q5_1,
+    F_Q8_0, F_Q4_K, F_Q5_K, F_Q6_K);
+
+pub class GgufError : Exception {}
+
+# The types of metadata values.
+const T_BOOL: int = 7;
+const T_STRING: int = 8;
+const T_ARRAY: int = 9;
+const MAGIC: int = 1179993927;
+const MOST: int = 1099511627776;
+const LONGEST_NAME: int = 256;
+
+## A value of the metadata: of an array the type and number of its elements, and where they begin.
+class GgufValue {
+    pub let kind: int;
+    pub let element: int;
+    pub let count: int;
+    pub let address: int;
+
+    new(kind: int, element: int, count: int, address: int) {
+        this.kind = kind;
+        this.element = element;
+        this.count = count;
+        this.address = address;
+    }
+}
+
+pub class GgufTensor {
+    pub let name: string;
+    pub let format: int;
+    pub let address: int;
+    pub let columns: int;
+    pub let rows: int;
+    ## The third dimension: experts.
+    pub let layers: int;
+    pub let typeName: string;
+
+    new(name: string, format: int, address: int, columns: int, rows: int, layers: int, typeName: string) {
+        this.typeName = typeName;
+        this.name = name;
+        this.format = format;
+        this.address = address;
+        this.columns = columns;
+        this.rows = rows;
+        this.layers = layers;
+    }
+}
+
+pub class GgufFile {
+    let path: string;
+    var base: int = 0;
+    var size: int = 0;
+    var at: int = 0;
+    var values: dict[string, GgufValue] = {};
+    pub var tensors: list[GgufTensor] = [];
+
+    new(path: string) {
+        this.path = path;
+    }
+
+    pub modifier func open(): void {
+        let mapped = sys.fileMap(this.path);
+        this.base = mapped.0;
+        this.size = mapped.1;
+        if (this.size < 24 or sys.getU32(this.base) != MAGIC) {
+            throw GgufError(this.path + " is not a GGUF file");
+        }
+        let version = sys.getU32(this.base + 4);
+        if (version != 2 and version != 3) {
+            throw GgufError(i"{$ this.path $}: GGUF version {$ version $} is not read");
+        }
+        let tensors = this.bounded(sys.getI64(this.base + 8));
+        let pairs = this.bounded(sys.getI64(this.base + 16));
+        this.at = 24;
+        var i = 0;
+        while (i < pairs) {
+            let name = this.takeName();
+            let v = this.takeValue();
+            this.values[name] = v;
+            i = i + 1;
+        }
+        this.readTensors(tensors);
+    }
+
+    ## A count or length that the file can hold.
+    func bounded(n: int): int {
+        if (n < 0 or n > this.size) {
+            throw GgufError(this.path + " is damaged or cut short");
+        }
+        return n;
+    }
+
+    ## Go `n` bytes on; the address of the first.
+    modifier func take(n: int): int {
+        let a = this.at;
+        if (n < 0 or n > this.size - a) {
+            throw GgufError(this.path + " is damaged or cut short");
+        }
+        this.at = a + n;
+        return this.base + a;
+    }
+
+    ## The name of a value or a tensor, which may end up in a message.
+    modifier func takeName(): string {
+        let n = sys.getI64(this.take(8));
+        let a = this.take(n);
+        var good = n <= LONGEST_NAME;
+        var i = 0;
+        while (good and i < n) {
+            let c = sys.getU8(a + i);
+            good = c > 32 and c < 127;
+            i = i + 1;
+        }
+        if (not good) {
+            throw GgufError(this.path + " is damaged: a name is not one");
+        }
+        return sys.stringLoad(a, n);
+    }
+
+    modifier func takeValue(): GgufValue {
+        let kind = sys.getU32(this.take(4));
+        var element = kind;
+        var count = 1;
+        if (kind == T_ARRAY) {
+            element = sys.getU32(this.take(4));
+            count = this.bounded(sys.getI64(this.take(8)));
+        }
+        let start = this.base + this.at;
+        if (element == T_STRING) {
+            var i = 0;
+            while (i < count) {
+                let n = sys.getI64(this.take(8));
+                this.take(n);
+                i = i + 1;
+            }
+        } else {
+            let width = numberBytes(element);
+            if (width == 0) {
+                throw GgufError(i"{$ this.path $}: a value of the unknown type {$ element $}");
+            }
+            this.take(count * width);
+        }
+        return GgufValue(kind, element, count, start);
+    }
+
+    modifier func readTensors(count: int): void {
+        var names: list[string] = [];
+        var shapes: list[int] = [];
+        var i = 0;
+        while (i < count) {
+            let name = this.takeName();
+            names.push(name);
+            let rank = sys.getU32(this.take(4));
+            if (rank < 1 or rank > 4) {
+                throw GgufError(i"{$ this.path $}: {$ name $} has {$ rank $} dimensions");
+            }
+            var d = 0;
+            while (d < 4) {
+                let n = if (d < rank) { sys.getI64(this.take(8)) } else { 1 };
+                if (n < 1 or n > 2147483647) {
+                    throw GgufError(i"{$ this.path $}: {$ name $} has an impossible shape");
+                }
+                shapes.push(n);
+                d = d + 1;
+            }
+            shapes.push(sys.getU32(this.take(4)));
+            shapes.push(sys.getI64(this.take(8)));
+            i = i + 1;
+        }
+        let align = this.intOf("general.alignment", 32);
+        if (align < 1 or align > 1048576) {
+            throw GgufError(this.path + " has an impossible alignment");
+        }
+        let data = (this.at + align - 1) / align * align;
+        i = 0;
+        while (i < count) {
+            let columns = shapes[6 * i];
+            let rows = shapes[6 * i + 1];
+            let layers = shapes[6 * i + 2];
+            let format = if (shapes[6 * i + 3] == 1) { formatOfType(shapes[6 * i + 4]) } else { F_OTHER };
+            let offset = shapes[6 * i + 5];
+            if (format != F_OTHER) {
+                let row = matrixRowBytes(format, columns);
+                if (row == 0 or offset < 0 or offset > this.size or rows * layers > MOST / row
+                        or row * rows * layers > this.size - data - offset) {
+                    throw GgufError(i"{$ this.path $}: {$ names[i] $} lies outside the file");
+                }
+            }
+            let t = GgufTensor(names[i], format, this.base + data + offset, columns, rows, layers,
+                nameOfType(shapes[6 * i + 4]));
+            this.tensors.push(t);
+            i = i + 1;
+        }
+    }
+
+    # --- metadata ---
+
+    pub func has(key: string): bool {
+        return this.values.containsKey(key);
+    }
+
+    ## A whole number, or `otherwise` when the file has none by that name.
+    pub func intOf(key: string, otherwise: int): int {
+        if (not this.has(key)) {
+            return otherwise;
+        }
+        let v: GgufValue = this.values[key];
+        return if (v.kind == T_ARRAY) { otherwise } else { this.intAt(v, 0) };
+    }
+
+    func intAt(v: GgufValue, i: int): int {
+        let width = numberBytes(v.element);
+        if (width == 0 or v.element == 6 or v.element == 12) {
+            throw GgufError(this.path + ": a number of the metadata is not whole");
+        }
+        let a = v.address + i * width;
+        let raw = if (width == 8) { sys.getI64(a) } else if (width == 4) { sys.getU32(a) }
+            else if (width == 2) { sys.getU16(a) } else { sys.getU8(a) };
+        # int8, int16 and int32
+        let signed = v.element == 1 or v.element == 3 or v.element == 5;
+        return if (signed and (raw >> (8 * width - 1)) != 0) { raw - (1 << (8 * width)) } else { raw };
+    }
+
+    pub func floatOf(key: string, otherwise: float): float {
+        if (not this.has(key)) {
+            return otherwise;
+        }
+        let v: GgufValue = this.values[key];
+        if (v.kind == 6) {
+            return sys.getF32(v.address);
+        }
+        return if (v.kind == 12) { sys.getF64(v.address) } else { this.intOf(key, 0) as float };
+    }
+
+    pub func boolOf(key: string, otherwise: bool): bool {
+        return this.intOf(key, if (otherwise) { 1 } else { 0 }) != 0;
+    }
+
+    pub func textOf(key: string, otherwise: string): string {
+        if (not this.has(key)) {
+            return otherwise;
+        }
+        let v: GgufValue = this.values[key];
+        if (v.kind != T_STRING) {
+            throw GgufError(i"{$ this.path $}: {$ key $} is not a text");
+        }
+        return sys.stringLoad(v.address + 8, sys.getI64(v.address));
+    }
+
+    ## The number of elements of an array, 0 when there is none.
+    pub func countOf(key: string): int {
+        if (not this.has(key)) {
+            return 0;
+        }
+        let v: GgufValue = this.values[key];
+        return if (v.kind == T_ARRAY) { v.count } else { 0 };
+    }
+
+    pub func intsOf(key: string): list[int] {
+        var out: list[int] = [];
+        let n = this.countOf(key);
+        if (n > 0) {
+            let v: GgufValue = this.values[key];
+            var i = 0;
+            while (i < n) {
+                out.push(this.intAt(v, i));
+                i = i + 1;
+            }
+        }
+        return out;
+    }
+
+    ## Where the first text of an array of texts is: its length in 8 bytes, then its bytes, then the next one. 0 if none.
+    pub func textsAt(key: string): int {
+        if (this.countOf(key) == 0) {
+            return 0;
+        }
+        let v: GgufValue = this.values[key];
+        if (v.element != T_STRING) {
+            throw GgufError(i"{$ this.path $}: {$ key $} is not a list of texts");
+        }
+        return v.address;
+    }
+}
+
+## Bytes of one number of a metadata type, 0 for the others.
+func numberBytes(kind: int): int {
+    if (kind == 0 or kind == 1 or kind == T_BOOL) {
+        return 1;
+    }
+    if (kind == 2 or kind == 3) {
+        return 2;
+    }
+    if (kind >= 4 and kind <= 6) {
+        return 4;
+    }
+    return if (kind >= 10 and kind <= 12) { 8 } else { 0 };
+}
+
+## The names of the common types that are not read.
+func nameOfType(kind: int): string {
+    return match (kind) {
+        10 => "Q2_K",
+        11 => "Q3_K",
+        22 => "IQ2_S",
+        23 => "IQ4_XS",
+        25 => "IQ4_NL",
+        26 => "IQ3_S",
+        _ => i"GGUF type {$ kind $}"
+    };
+}
+
+func formatOfType(kind: int): int {
+    return match (kind) {
+        0 => F_F32,
+        1 => F_F16,
+        2 => F_Q4_0,
+        3 => F_Q4_1,
+        6 => F_Q5_0,
+        7 => F_Q5_1,
+        8 => F_Q8_0,
+        12 => F_Q4_K,
+        13 => F_Q5_K,
+        14 => F_Q6_K,
+        30 => F_BF16,
+        _ => F_OTHER
+    };
+}
+
+pub func matrixRowBytes(format: int, columns: int): int {
+    if (isQuantized(format)) {
+        return ggufRowBytes(format, columns);
+    }
+    return columns * (if (format == F_F32) { 4 } else { 2 });
+}

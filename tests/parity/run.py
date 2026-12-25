@@ -2,13 +2,15 @@
 """Compare the port with Hugging Face transformers and tokenizers: tests/parity/run.py QWEN3_DIR [PART]...
 
 QWEN3_DIR is a dense Qwen3 checkpoint, for example Qwen/Qwen3-0.6B. The MoE cases use a small random model that
-make_moe.py writes. PART is products, text, sampler, moe or dense; all by default.
-Needs torch, transformers, tokenizers and jinja2, and `tools/build.sh tests/parity/probe.lphc
+make_moe.py writes. PART is products, text, sampler, moe, dense or quantized, or one kind of make_quantized.py;
+all by default.
+Needs torch, transformers, tokenizers, jinja2 and gguf, and `tools/build.sh tests/parity/probe.lphc
 build/probe` first.
 """
 
 import json
 import random
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -16,6 +18,8 @@ import unicodedata
 from pathlib import Path
 
 import torch
+from make_quantized import KINDS
+from safetensors.torch import load_file
 from tokenizers import Tokenizer
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -70,11 +74,12 @@ def corpus() -> list[str]:
     return [t.replace("\0", "") for t in texts]
 
 
-def check_tokenizer(model: Path, tmp: Path) -> None:
+def check_tokenizer(model: Path, tmp: Path, port: Path | None = None) -> None:
+    """`port`: a GGUF file with the same tokenizer."""
     texts = corpus()
     (tmp / "corpus").write_bytes("\0".join(texts).encode())
     reference = Tokenizer.from_file(str(model / "tokenizer.json"))
-    got = probe("tokenize", model, tmp / "corpus")
+    got = probe("tokenize", port or model, tmp / "corpus")
     wrong = [] if len(got) == len(texts) else [f"{len(got)} answers for {len(texts)} texts"]
     for text, line in zip(texts, got):
         want = reference.encode(text, add_special_tokens=False).ids
@@ -83,7 +88,7 @@ def check_tokenizer(model: Path, tmp: Path) -> None:
     report(f"tokenizer: {len(texts)} texts, {sum(map(len, texts))} characters", wrong)
 
 
-def check_chat(model: Path, tmp: Path) -> None:
+def check_chat(model: Path, tmp: Path, port: Path | None = None) -> None:
     def m(role, content, **more):
         return {"role": role, "content": content, **more}
 
@@ -104,7 +109,7 @@ def check_chat(model: Path, tmp: Path) -> None:
     (tmp / "chat.json").write_text(json.dumps(requests))
     reference = AutoTokenizer.from_pretrained(model)
     wrong = []
-    for r, line in zip(requests, probe("chat", model, tmp / "chat.json"), strict=True):
+    for r, line in zip(requests, probe("chat", port or model, tmp / "chat.json"), strict=True):
         want = reference.apply_chat_template(r["messages"], tokenize=False, add_generation_prompt=True,
                                              **r.get("chat_template_kwargs", {}))
         if json.loads(line) != want:
@@ -166,9 +171,10 @@ def check_products() -> None:
         report(f"products with {LEVELS[level]}: {len(lines) // len(wrong)} shapes", bad)
 
 
-def check_generation(name: str, model: Path, tmp: Path, prompts, count: int, settings) -> None:
+def check_generation(name: str, model: Path, tmp: Path, prompts, count: int, settings,
+                     reference: Path | None = None) -> None:
     (tmp / "ids.json").write_text(json.dumps(prompts))
-    want = answers(model, prompts, count)
+    want = answers(reference or model, prompts, count)
     for threads, slots, chunk, level in settings:
         got = probe("generate", model, tmp / "ids.json", threads, slots, chunk, count, level)
         wrong, cached = [], []
@@ -184,11 +190,55 @@ def check_generation(name: str, model: Path, tmp: Path, prompts, count: int, set
         report(f"{name}: threads {threads}, slots {slots or 'all'}, chunk {chunk}, {LEVELS[level]}, cached {cached}", wrong)
 
 
+def cpu_level() -> int:
+    """The best of LEVELS that this processor has."""
+    return int(probe("level")[0])
+
+
+def check_weights(name: str, model: Path, reference: Path, tmp: Path) -> None:
+    """Every matrix but the vocabulary's, bit for bit, as the kernels and as the embedding read it."""
+    want = {k: v for k, v in load_file(reference / "model.safetensors").items() if v.ndim == 2 and v.shape[0] < 9999}
+    (tmp / "names.json").write_text(json.dumps([[k, *v.shape] for k, v in want.items()]))
+    for level in range(cpu_level() + 1):
+        done = subprocess.run([PROBE, "weights", model, tmp / "names.json", str(level)], stdout=subprocess.PIPE,
+                              check=True)
+        got = torch.frombuffer(bytearray(done.stdout), dtype=torch.float32)
+        wrong, at = [], 0
+        for key, w in want.items():
+            for way in ("kernel", "row reader"):
+                mine = got[at:at + w.numel()].reshape(w.shape)
+                at += w.numel()
+                if not torch.equal(mine, w):
+                    off = (mine != w).nonzero()
+                    i, j = off[0].tolist()
+                    wrong.append(f"{key} by the {way}: {len(off)} of {w.numel()} differ, first [{i}, {j}] "
+                                 f"{mine[i, j]:.9g} for {w[i, j]:.9g}")
+        report(f"{name}: the values of {len(want)} matrices, {LEVELS[level]}", wrong)
+
+
+def check_quantized(dense: Path, tmp: Path, kinds: list[str]) -> None:
+    rng = random.Random(4)
+    prompts = [[rng.randrange(1000, 90000) for _ in range(n)] for n in (5, 150)]
+    for kind in kinds:
+        subprocess.run([sys.executable, Path(__file__).with_name("make_quantized.py"), tmp, dense, kind],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        model = tmp / kind if (tmp / kind).exists() else min(tmp.glob(kind + "*.gguf"))
+        check_weights(kind, model, tmp / (kind + "-float"), tmp)
+        check_generation(kind, model, tmp, prompts, 24, [(4, 0, 64, -1), (4, 10, 64, 1), (2, 10, 7, 0)],
+                         tmp / (kind + "-float"))
+        if kind == "Q4_K":
+            check_tokenizer(dense, tmp, model)
+            check_chat(dense, tmp, model)
+        # some hundred MB each
+        for path in tmp.glob(kind + "*"):
+            shutil.rmtree(path) if path.is_dir() else path.unlink()
+
+
 def main() -> None:
     dense = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
-        parts = sys.argv[2:] or ["products", "text", "sampler", "moe", "dense"]
+        parts = sys.argv[2:] or ["products", "text", "sampler", "moe", "dense", "quantized"]
         if "products" in parts:
             check_products()
         if "text" in parts:
@@ -196,6 +246,7 @@ def main() -> None:
             check_chat(dense, tmp)
         if "sampler" in parts:
             check_sampler(tmp)
+        check_quantized(dense, tmp, KINDS if "quantized" in parts else [p for p in parts if p in KINDS])
         if "moe" in parts:
             rng = random.Random(3)
             long = [rng.randrange(1000, 100000) for _ in range(300)]
@@ -216,4 +267,6 @@ def main() -> None:
     sys.exit(1 if failures else 0)
 
 
-main()
+if __name__ == "__main__":
+    main()
+

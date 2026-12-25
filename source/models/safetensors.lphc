@@ -1,34 +1,43 @@
 @mode(host.native)
 
-# Checkpoints in the safetensors format, mapped and never copied: a tensor is an address in a mapped file.
-# Upstream: python/freetoken/models/loader.py and utils/hf.py.
+# Checkpoints, mapped and never copied: a tensor is an address in a mapped safetensors or GGUF file.
+# Upstream: python/freetoken/models/loader.py, utils/hf.py, and for quantised weights layers/quantization/configs.
 #
 # A checkpoint is a file from a stranger. Every shape, offset and type is checked before an address is made of it.
 
 import platform.sys as sys;
-from utils.json import (JsonDoc, JsonError, jsonFile, JSON_STRING, JSON_ARRAY);
+from kernel.quant import (isQuantized, F_OTHER, F_BF16, F_F32, F_F16, F_FP8, F_NVFP4);
+from models.gguf import (GgufFile, GgufTensor, matrixRowBytes);
+from models.model_files import (ModelFiles);
+from utils.json import (JsonDoc, jsonFile, JSON_ARRAY);
 
-pub const DTYPE_BF16: int = 1;
-pub const DTYPE_F32: int = 2;
-pub const DTYPE_F16: int = 3;
-pub const DTYPE_OTHER: int = 0;
 
 pub class CheckpointError : Exception {}
 
 pub class Tensor {
     pub let name: string;
     pub let address: int;
-    pub let dtype: int;
+    ## One of the formats of kernel/quant. F_OTHER also for bytes that only make sense with their scales.
+    pub let format: int;
     pub let rows: int;
     pub let columns: int;
+    ## The type as the file names it.
+    pub let typeName: string;
+    # of F_FP8 and F_NVFP4: see the words M_SCALES to M_GLOBAL in kernel/quant
+    pub var scales: int = 0;
+    pub var scaleFormat: int = 0;
+    pub var scaleRows: int = 0;
+    pub var scaleColumns: int = 0;
+    pub var whole: float = 1.0;
 
     ## A vector has one row.
-    new(name: string, address: int, dtype: int, rows: int, columns: int) {
+    new(name: string, address: int, format: int, rows: int, columns: int, typeName: string) {
         this.name = name;
         this.address = address;
-        this.dtype = dtype;
+        this.format = format;
         this.rows = rows;
         this.columns = columns;
+        this.typeName = typeName;
     }
 }
 
@@ -44,20 +53,117 @@ pub class Checkpoint {
         return this.tensors.containsKey(name);
     }
 
-    ## A tensor of the expected shape, in a type the kernels read.
+    ## A tensor of the expected shape, in a format that the kernels read.
     pub func tensor(name: string, rows: int, columns: int): Tensor {
-        if (not this.tensors.containsKey(name)) {
+        # NVFP4 as Red Hat's tools write it has another name
+        let packedName = name + "_packed";
+        let own = if (not this.tensors.containsKey(name) and this.tensors.containsKey(packedName)) { packedName } else { name };
+        if (not this.tensors.containsKey(own)) {
             throw CheckpointError(i"the checkpoint has no tensor {$ name $}");
         }
-        let t: Tensor = this.tensors[name];
+        let t: Tensor = this.tensors[own];
+        if (t.typeName == "U8" and this.tensors.containsKey(name + "_scale")) {
+            return this.nvfp4(t, name, rows, columns);
+        }
         if (t.rows != rows or t.columns != columns) {
             throw CheckpointError(
                 i"{$ name $} is {$ t.rows $} x {$ t.columns $}, the config needs {$ rows $} x {$ columns $}");
         }
-        if (t.dtype == DTYPE_OTHER) {
-            throw CheckpointError(i"{$ name $} is quantized or of a type that is not served; want BF16, F16 or F32");
+        if (t.typeName == "F8_E4M3") {
+            return this.fp8(t, name);
+        }
+        if (t.format == F_OTHER) {
+            throw CheckpointError(i"{$ name $} is stored as {$ t.typeName $}, which is not served; see docs/porting-status.md");
         }
         return t;
+    }
+
+    ## A matrix of plain 8-bit floats and its scales. The scale is what a code is multiplied with, also under the name
+    ## that transformers gives it, weight_scale_inv.
+    func fp8(t: Tensor, name: string): Tensor {
+        let inverse = name + "_scale_inv";
+        let s: Tensor = this.companion(if (this.tensors.containsKey(inverse)) { inverse } else { name + "_scale" });
+        if (s.format != F_BF16 and s.format != F_F32) {
+            throw CheckpointError(i"{$ s.name $} is stored as {$ s.typeName $}, want BF16 or F32");
+        }
+        # a vector has one row here: one scale, or one for each output
+        let vector = s.rows == 1 and s.columns == t.rows and s.columns != (t.columns + 127) / 128;
+        let r = if (vector) { s.columns } else { s.rows };
+        let c = if (vector) { 1 } else { s.columns };
+        let each = c == 1 and (r == 1 or r == t.rows);
+        let squares = r == (t.rows + 127) / 128 and c == (t.columns + 127) / 128;
+        if (not each and not squares) {
+            throw CheckpointError(i"{$ s.name $} is {$ s.rows $} x {$ s.columns $}: not one scale for the matrix, for each output, or for each 128 x 128");
+        }
+        let out = Tensor(name, t.address, F_FP8, t.rows, t.columns, t.typeName);
+        safe {
+            out.scales = s.address;
+            out.scaleFormat = s.format;
+            out.scaleRows = r;
+            out.scaleColumns = c;
+        }
+        return out;
+    }
+
+    ## Two 4-bit floats a byte, an 8-bit scale for each 16, and one scale for all: weight_scale_2, or its inverse
+    ## weight_global_scale.
+    func nvfp4(t: Tensor, name: string, rows: int, columns: int): Tensor {
+        let s: Tensor = this.companion(name + "_scale");
+        let direct = this.tensors.containsKey(name + "_scale_2");
+        let g: Tensor = this.companion(name + (if (direct) { "_scale_2" } else { "_global_scale" }));
+        if (t.rows != rows or t.columns * 2 != columns or columns % 16 != 0 or s.typeName != "F8_E4M3"
+                or s.rows != rows or s.columns * 16 != columns or g.format != F_F32 or g.rows * g.columns != 1) {
+            throw CheckpointError(i"{$ name $} and its scales are not NVFP4 of {$ rows $} x {$ columns $}");
+        }
+        let v = sys.getF32(g.address);
+        if (not direct and v == 0.0) {
+            throw CheckpointError(i"{$ g.name $} is zero");
+        }
+        let out = Tensor(name, t.address, F_NVFP4, rows, columns, t.typeName);
+        safe {
+            out.scales = s.address;
+            # the inverse as a float32, as upstream has it
+            out.whole = if (direct) { v } else { ((1.0 / v) as float32) as float };
+        }
+        return out;
+    }
+
+    func companion(name: string): Tensor {
+        if (not this.tensors.containsKey(name)) {
+            throw CheckpointError(i"the checkpoint has no scales {$ name $}");
+        }
+        let t: Tensor = this.tensors[name];
+        return t;
+    }
+
+    ## The tensors of a GGUF file, under the names that they have in Hugging Face's format.
+    pub modifier func addGguf(g: GgufFile): void {
+        for (t in g.tensors) {
+            if (t.name.startsWith("prism.hadamard") or t.name.endsWith(".scale")) {
+                throw CheckpointError(i"the checkpoint needs {$ t.name $} to undo a change of its weights, which is not ported");
+            }
+            let name = plainName(t.name);
+            # the experts of a layer lie one after the other
+            let cut = name.indexOf(".experts.");
+            if (cut < 0 and t.layers == 1) {
+                let one = Tensor(name, t.address, t.format, t.rows, t.columns, t.typeName);
+                this.tensors[name] = one;
+                continue;
+            }
+            if (cut < 0) {
+                continue;
+            }
+            let before = name.slice(0, cut + 9);
+            let after = name.slice(cut + 8, name.len());
+            let bytes = matrixRowBytes(t.format, t.columns) * t.rows;
+            var e = 0;
+            while (e < t.layers) {
+                let own = i"{$ before $}{$ e $}{$ after $}";
+                let one = Tensor(own, t.address + e * bytes, t.format, t.rows, t.columns, t.typeName);
+                this.tensors[own] = one;
+                e = e + 1;
+            }
+        }
     }
 
     pub modifier func addFile(path: string): void {
@@ -127,27 +233,74 @@ func tensorEntry(path: string, doc: JsonDoc, name: string, entry: int, data: int
         d = doc.nextOf(d);
     }
     let typeName = doc.textMember(entry, "dtype", "");
-    var dtype = DTYPE_OTHER;
+    var format = F_OTHER;
     var width = 0;
     if (typeName == "BF16") {
-        dtype = DTYPE_BF16;
+        format = F_BF16;
         width = 2;
     } else if (typeName == "F16") {
-        dtype = DTYPE_F16;
+        format = F_F16;
         width = 2;
     } else if (typeName == "F32") {
-        dtype = DTYPE_F32;
+        format = F_F32;
         width = 4;
+    } else if (typeName == "U8" or typeName == "F8_E4M3") {
+        width = 1;
     }
-    if (dtype != DTYPE_OTHER and rows >= 0 and rows * columns * width != end - start) {
+    if (width > 0 and rows >= 0 and rows * columns * width != end - start) {
         throw CheckpointError(i"{$ path $}: {$ name $} has {$ end - start $} bytes, which its shape does not explain");
     }
-    return Tensor(name, data + start, dtype, rows, columns);
+    return Tensor(name, data + start, format, rows, columns, typeName);
 }
 
-## The files of a model directory: the ones the index names, or model.safetensors.
-pub func openCheckpoint(directory: string): Checkpoint {
+## `blk.3.attn_q.weight` is model.layers.3.self_attn.q_proj.weight. Names without a counterpart stay.
+func plainName(name: string): string {
+    if (name == "token_embd.weight") {
+        return "model.embed_tokens.weight";
+    }
+    if (name == "output.weight") {
+        return "lm_head.weight";
+    }
+    if (name == "output_norm.weight") {
+        return "model.norm.weight";
+    }
+    let parts: list[string] = name.split(".");
+    if (parts.len() != 4 or parts[0] != "blk" or parts[3] != "weight") {
+        return name;
+    }
+    let leaf = match (parts[2]) {
+        "attn_q" => "self_attn.q_proj",
+        "attn_k" => "self_attn.k_proj",
+        "attn_v" => "self_attn.v_proj",
+        "attn_output" => "self_attn.o_proj",
+        "attn_q_norm" => "self_attn.q_norm",
+        "attn_k_norm" => "self_attn.k_norm",
+        "attn_norm" => "input_layernorm",
+        "ffn_norm" => "post_attention_layernorm",
+        "ffn_gate" => "mlp.gate_proj",
+        "ffn_up" => "mlp.up_proj",
+        "ffn_down" => "mlp.down_proj",
+        "ffn_gate_inp" => "mlp.gate",
+        "ffn_gate_exps" => "mlp.experts.gate_proj",
+        "ffn_up_exps" => "mlp.experts.up_proj",
+        "ffn_down_exps" => "mlp.experts.down_proj",
+        _ => ""
+    };
+    return if (leaf == "") { name } else { "model.layers." + parts[1] + "." + leaf + ".weight" };
+}
+
+## The tensors of a GGUF model, or of the files that the index of a directory names, or of its model.safetensors.
+pub func openCheckpoint(files: ModelFiles): Checkpoint {
     let checkpoint = Checkpoint();
+    for (part in files.parts) {
+        safe {
+            checkpoint.addGguf(part);
+        }
+    }
+    if (files.isGguf()) {
+        return checkpoint;
+    }
+    let directory = files.path;
     let index = directory + "/model.safetensors.index.json";
     if (not sys.fileExists(index)) {
         safe {

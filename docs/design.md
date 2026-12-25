@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | `source/platform` | system calls, threads | - |
 | `source/kernel` | arithmetic, the thread pool | `kernel/csrc/cpu_moe`, `layers` |
-| `source/models` | safetensors, configuration, the Qwen3 forward pass | `models`, `checkpoint` |
+| `source/models` | safetensors and GGUF files, configuration, the Qwen3 forward pass | `models`, `checkpoint` |
 | `source/moe` | the expert cache | `moe` |
 | `source/kvcache` | which KV pages hold which prefix | `kvcache` |
 | `source/engine` | requests, sampling | `engine`, `scheduler` |
@@ -26,6 +26,12 @@ Tensors are raw addresses, not Loup objects. Every heavy product has the shape
 - **Layout.** A weight matrix is packed in blocks of 64 outputs, `[input][output]`, the order in which a tile reads it.
   bf16 weights stay bf16 and are widened to float32 a part of a block at a time, once for up to 48 tokens. A KV page
   has 64 positions and stores its keys as `[dim][position]`, so attention needs no packing.
+- **Quantised weights** keep the codes and scales of the checkpoint, in the same blocks of 64 outputs: a group of
+  inputs is a head with the scales of the 64 outputs and then a row of 64 codes for each input. `kernel/quant.lphc`
+  packs them and expands a part at a time to float32, like bf16, and the tiles do the rest. Codes take 4, 6 or 8 bits;
+  5-bit ones take 6. The expansion gives exactly the values of the reference decoder. It is also inline assembly,
+  `kernel/expanders.lphc` by `tools/make_expanders.py`, because Loup computes a float32 expression in 64 bits, which
+  made the plain loops up to three times slower than bf16.
 - **Results.** A tile adds the products of a sum in the order of the inputs, so a row does not depend on the number of
   threads or on the rows computed with it. It does depend on the instructions: FMA rounds once where plain loops round
   twice.
@@ -42,9 +48,16 @@ atomically.
 ## Expert cache
 
 The checkpoint is mapped, not read. A slot holds the three matrices of one expert, packed for the kernels. One pool
-serves all layers, and the least recently used expert leaves, as upstream's `unified` scope does. By default there is a
-slot for every expert, or as many as fit in half of the machine's memory. The number of slots changes the speed, never
-the output.
+serves all layers, and the least recently used expert leaves, as upstream's `unified` scope does. Files such as Q4_K_M
+store the experts of some layers in another format; each combination of formats has a pool of its own, with as many
+slots for a layer as the others. By default there is a slot for every expert, or as many as fit in half of the
+machine's memory. The number of slots changes the speed, never the output.
+
+## Model files
+
+`models/model_files.lphc` stands between the readers and the disk. For a directory it opens the JSON files. For a GGUF
+file it writes the same JSON documents from the metadata, so there is one reader for the configuration, the tokenizer
+and the template. A GGUF file is checked as it is read: every length, offset and shape has to lie inside the file.
 
 ## Text
 

@@ -11,6 +11,7 @@ import platform.sys as sys;
 from platform.threads import (atomicAdd, atomicLoad, futexSleep, futexWakeAll, spinPause);
 from platform.cpu import (cpuLevel);
 from kernel.attention import (attentionTile, headRow);
+from kernel.quant import (M_OUTPUTS, M_WORDS);
 from kernel.ops import (BLOCK, PRODUCT_SCRATCH, TILE, addScaled, copyFloats, packBlock, packedBlocks, multiplyBlock,
     gateSilu, rmsNorm);
 
@@ -71,7 +72,7 @@ func runUnit(state: int, job: int, unit: int, scratch: int): void {
         let end = if (blocks - b < share) { blocks } else { b + share };
         while (b < end) {
             multiplyBlock(level, b, count, arg(state, 1), arg(state, 2) + 4 * first * arg(state, 3), arg(state, 3),
-                arg(state, 4) + 4 * first * arg(state, 5), arg(state, 5), arg(state, 6), arg(state, 7) != 0, scratch);
+                arg(state, 4) + 4 * first * arg(state, 5), arg(state, 5), arg(state, 6), arg(state, 7), scratch);
             b = b + 1;
         }
     } else if (job == JOB_ATTENTION) {
@@ -89,10 +90,10 @@ func runUnit(state: int, job: int, unit: int, scratch: int): void {
         gateSilu(arg(state, 0), arg(state, 2) + unit * stride, arg(state, 3) + unit * stride, scratch);
     } else if (job == JOB_PACK) {
         var b = 8 * unit;
-        let blocks = packedBlocks(arg(state, 0));
+        let blocks = packedBlocks(arg(state, M_OUTPUTS));
         let end = if (blocks - b < 8) { blocks } else { b + 8 };
         while (b < end) {
-            packBlock(b, arg(state, 0), arg(state, 1), arg(state, 2), arg(state, 3), arg(state, 4) != 0);
+            packBlock(b, state + ARGS, arg(state, M_WORDS), scratch);
             b = b + 1;
         }
     }
@@ -183,7 +184,7 @@ pub class Pool {
 
     ## y = x W^T, both row-major with strides in elements. Rows of y are whole blocks long.
     pub func multiply(tokens: int, outputs: int, inputs: int, x: int, xStride: int, y: int, yStride: int, packed: int,
-            wide: bool): void {
+            format: int): void {
         let blocks = packedBlocks(outputs);
         this.setArg(0, tokens);
         this.setArg(1, inputs);
@@ -192,7 +193,7 @@ pub class Pool {
         this.setArg(4, y);
         this.setArg(5, yStride);
         this.setArg(6, packed);
-        this.setArg(7, if (wide) { 1 } else { 0 });
+        this.setArg(7, format);
         this.setArg(8, blocks);
         # about four units a thread, so that one that is late holds up little; at most 8 blocks, which is 512 outputs
         let groups = (tokens + TOKEN_GROUP - 1) / TOKEN_GROUP;
@@ -202,13 +203,14 @@ pub class Pool {
         this.run(JOB_MULTIPLY, (blocks + share - 1) / share * groups);
     }
 
-    pub func pack(outputs: int, inputs: int, source: int, packed: int, wide: bool): void {
-        this.setArg(0, outputs);
-        this.setArg(1, inputs);
-        this.setArg(2, source);
-        this.setArg(3, packed);
-        this.setArg(4, if (wide) { 1 } else { 0 });
-        this.run(JOB_PACK, (packedBlocks(outputs) + 7) / 8);
+    ## Where to describe the matrix that `pack` is to pack: M_WORDS words, see kernel/quant.
+    pub func packWords(): int {
+        return this.state + ARGS;
+    }
+
+    pub func pack(target: int): void {
+        this.setArg(M_WORDS, target);
+        this.run(JOB_PACK, (packedBlocks(sys.getI64(this.state + ARGS + 8 * M_OUTPUTS)) + 7) / 8);
     }
 
     ## y[t] = the RMS norm of x[t], for rows of `n` values

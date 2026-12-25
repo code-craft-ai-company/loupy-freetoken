@@ -8,6 +8,7 @@ import platform.sys as sys;
 import system.time as clock;
 from engine.engine import (Engine, RequestError);
 from engine.sample import (SamplingParams);
+from models.model_files import (ModelFiles);
 from server.http import (HttpError, HttpRequest, beginEvents, sendBytes, sendJson);
 from server.reasoning import (ReasoningSplit);
 from server.requests import (SamplingDefaults, readSampling, readStops, refuseUnported, samplingDefaults);
@@ -32,13 +33,13 @@ pub class ApiServer {
     let defaults: SamplingDefaults;
     var served: int = 0;
 
-    new(engine: Engine, tokenizer: Tokenizer, chat: ChatTemplate, directory: string, name: string) {
+    new(engine: Engine, tokenizer: Tokenizer, chat: ChatTemplate, files: ModelFiles, name: string) {
         this.engine = engine;
         this.tokenizer = tokenizer;
-        this.directory = directory;
+        this.directory = files.path;
         this.name = name;
         this.chatTemplate = chat;
-        this.defaults = samplingDefaults(directory);
+        this.defaults = samplingDefaults(files);
     }
 
     ## Serve until the process ends. `listener`: a socket of sys.socketListen.

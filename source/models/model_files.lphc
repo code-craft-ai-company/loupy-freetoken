@@ -1,0 +1,302 @@
+@mode(host.native)
+
+# The files of a model: a directory in Hugging Face's format, or a GGUF file.
+# Upstream: python/freetoken/models/gguf/{config,tokenizer}.py, models/qwen3/gguf.py and models/qwen3_moe/gguf.py.
+#
+# A GGUF file carries in its metadata what a directory has in several JSON files. It is turned into those files here, so
+# that the readers of the configuration, the tokenizer and the chat template know only one form.
+
+import platform.sys as sys;
+from models.gguf import (GgufFile, GgufError);
+from utils.json import (JsonDoc, jsonFile);
+from utils.writer import (Writer);
+
+pub class ModelFiles {
+    pub let path: string;
+    ## The parts of a GGUF model, in order; empty for a directory.
+    pub var parts: list[GgufFile] = [];
+
+    new(path: string) {
+        this.path = path;
+        if (path.toLowerCase().endsWith(".gguf")) {
+            let first = openPart(path);
+            this.parts.push(first);
+            let count = first.intOf("split.count", 1);
+            if (count > 1) {
+                let tail = "-00001-of-" + fiveDigits(count) + ".gguf";
+                if (count > 99999 or not path.endsWith(tail)) {
+                    throw GgufError(i"{$ path $} is one of {$ count $} files; give the first, named like name{$ tail $}");
+                }
+                let stem = path.slice(0, path.len() - tail.len());
+                var i = 2;
+                while (i <= count) {
+                    let next = openPart(stem + "-" + fiveDigits(i) + "-of-" + fiveDigits(count) + ".gguf");
+                    this.parts.push(next);
+                    i = i + 1;
+                }
+            }
+        }
+    }
+
+    pub func isGguf(): bool {
+        return this.parts.len() > 0;
+    }
+
+    ## Whether there is a file by this name, or a GGUF file has what it would hold.
+    pub func has(name: string): bool {
+        if (this.isGguf()) {
+            return name != "chat_template.jinja";
+        }
+        return sys.fileExists(this.path + "/" + name);
+    }
+
+    ## One of config.json, generation_config.json, tokenizer.json and tokenizer_config.json. The document stays valid.
+    pub func json(name: string): JsonDoc {
+        if (not this.isGguf()) {
+            return jsonFile(this.path + "/" + name);
+        }
+        let g: GgufFile = this.parts[0];
+        # stays, because the document points into it
+        let w = Writer();
+        if (name == "config.json") {
+            writeConfig(w, g, this.holds("output.weight"), this.path);
+        } else if (name == "generation_config.json") {
+            writeGeneration(w, g);
+        } else if (name == "tokenizer.json") {
+            writeTokenizer(w, g, this.path);
+        } else {
+            writeTokenizerConfig(w, g);
+        }
+        let n = w.size();
+        let a = sys.pagesAlloc(n);
+        sys.bytesCopy(a, w.bytesAt(), n);
+        w.release();
+        let doc = JsonDoc(a, n);
+        safe {
+            doc.parse();
+        }
+        return doc;
+    }
+
+    func holds(tensor: string): bool {
+        for (part in this.parts) {
+            for (t in part.tensors) {
+                if (t.name == tensor) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+}
+
+func openPart(path: string): GgufFile {
+    let g = GgufFile(path);
+    safe {
+        g.open();
+    }
+    return g;
+}
+
+func fiveDigits(n: int): string {
+    let text = i"{$ 100000 + n $}";
+    return text.slice(1, 6);
+}
+
+func writeInt(w: Writer, name: string, v: int): void {
+    w.quote(name);
+    w.text(":");
+    w.number(v);
+    w.text(",");
+}
+
+func writeFloat(w: Writer, name: string, v: float): void {
+    w.quote(name);
+    w.text(i":{$ v $},");
+}
+
+func writeText(w: Writer, name: string, v: string): void {
+    w.quote(name);
+    w.text(":");
+    w.quote(v);
+    w.text(",");
+}
+
+func writeConfig(w: Writer, g: GgufFile, untied: bool, path: string): void {
+    let kind = g.textOf("general.architecture", "");
+    if (kind != "qwen3" and kind != "qwen3moe") {
+        throw GgufError(i"{$ path $}: the architecture '{$ kind $}' is not ported yet; served: qwen3, qwen3moe");
+    }
+    let scaling = g.textOf(kind + ".rope.scaling.type", "none");
+    let moe = kind == "qwen3moe";
+    w.text("{");
+    writeText(w, "model_type", if (moe) { "qwen3_moe" } else { "qwen3" });
+    writeInt(w, "hidden_size", g.intOf(kind + ".embedding_length", 0));
+    writeInt(w, "num_hidden_layers", g.intOf(kind + ".block_count", 0));
+    writeInt(w, "num_attention_heads", g.intOf(kind + ".attention.head_count", 0));
+    writeInt(w, "num_key_value_heads",
+        g.intOf(kind + ".attention.head_count_kv", g.intOf(kind + ".attention.head_count", 0)));
+    if (g.has(kind + ".attention.key_length")) {
+        writeInt(w, "head_dim", g.intOf(kind + ".attention.key_length", 0));
+    }
+    writeInt(w, "max_position_embeddings", g.intOf(kind + ".context_length", 0));
+    writeFloat(w, "rms_norm_eps", g.floatOf(kind + ".attention.layer_norm_rms_epsilon", 0.000001));
+    writeInt(w, "vocab_size", vocabularySize(g));
+    writeInt(w, "intermediate_size", g.intOf(kind + ".feed_forward_length", 0));
+    if (moe) {
+        writeInt(w, "num_experts", g.intOf(kind + ".expert_count", 0));
+        writeInt(w, "num_experts_per_tok", g.intOf(kind + ".expert_used_count", 0));
+        writeInt(w, "moe_intermediate_size", g.intOf(kind + ".expert_feed_forward_length", 0));
+        # llama.cpp always makes the weights of the chosen experts add up to one
+        w.text("\"norm_topk_prob\":true,");
+    }
+    if (scaling != "none") {
+        w.text("\"rope_scaling\":\{\"rope_type\":");
+        w.quote(scaling);
+        w.text("\},");
+    }
+    writeFloat(w, "rope_theta", g.floatOf(kind + ".rope.freq_base", 0.0));
+    w.text("\"eos_token_id\":[");
+    var first = true;
+    for (id in stopIds(g)) {
+        w.text(if (first) { "" } else { "," });
+        w.number(id);
+        first = false;
+    }
+    w.text(if (untied) { "],\"tie_word_embeddings\":false\}" } else { "],\"tie_word_embeddings\":true\}" });
+}
+
+## The rows of the embedding, which may be more than the tokens.
+func vocabularySize(g: GgufFile): int {
+    for (t in g.tensors) {
+        if (t.name == "token_embd.weight") {
+            return t.rows;
+        }
+    }
+    return g.countOf("tokenizer.ggml.tokens");
+}
+
+## The tokens that end an answer, as llama.cpp finds them: by their ids, and by the names that Qwen's models use.
+func stopIds(g: GgufFile): list[int] {
+    var out: list[int] = [];
+    for (key in ["eos", "eot", "eom"]) {
+        let id = g.intOf("tokenizer.ggml." + key + "_token_id", -1);
+        if (id >= 0 and not out.contains(id)) {
+            out.push(id);
+        }
+    }
+    for (id in g.intsOf("tokenizer.ggml.eog_token_ids")) {
+        if (id >= 0 and not out.contains(id)) {
+            out.push(id);
+        }
+    }
+    let n = g.countOf("tokenizer.ggml.tokens");
+    var at = g.textsAt("tokenizer.ggml.tokens");
+    var i = 0;
+    while (i < n) {
+        let size = sys.getI64(at);
+        if (sys.bytesEqualString(at + 8, size, "<|im_end|>") or sys.bytesEqualString(at + 8, size, "<|endoftext|>")) {
+            if (not out.contains(i)) {
+                out.push(i);
+            }
+        }
+        at = at + 8 + size;
+        i = i + 1;
+    }
+    return out;
+}
+
+func writeGeneration(w: Writer, g: GgufFile): void {
+    w.text("{");
+    if (g.has("general.sampling.temp")) {
+        writeFloat(w, "temperature", g.floatOf("general.sampling.temp", 0.0));
+    }
+    if (g.has("general.sampling.top_k")) {
+        writeInt(w, "top_k", g.intOf("general.sampling.top_k", -1));
+    }
+    if (g.has("general.sampling.top_p")) {
+        writeFloat(w, "top_p", g.floatOf("general.sampling.top_p", 1.0));
+    }
+    w.text("\"from\":\"gguf\"}");
+}
+
+func writeTokenizer(w: Writer, g: GgufFile, path: string): void {
+    let model = g.textOf("tokenizer.ggml.model", "");
+    let pre = g.textOf("tokenizer.ggml.pre", "");
+    if (model != "gpt2" or pre != "qwen2") {
+        throw GgufError(i"{$ path $}: the tokenizer '{$ model $}' with the splitting rule '{$ pre $}' is not ported");
+    }
+    let n = g.countOf("tokenizer.ggml.tokens");
+    let kinds: list[int] = g.intsOf("tokenizer.ggml.token_type");
+    if (n == 0 or kinds.len() != n) {
+        throw GgufError(path + " has no complete vocabulary");
+    }
+    # every Qwen release normalises to NFC, which a GGUF file does not say
+    w.text("{\"normalizer\":\{\"type\":\"NFC\"\},\"split\":\"qwen2\",\"added_tokens\":[");
+    var at = g.textsAt("tokenizer.ggml.tokens");
+    var i = 0;
+    var first = true;
+    while (i < n) {
+        let size = sys.getI64(at);
+        # 3: control, 4: added by the user
+        if (kinds[i] == 3 or kinds[i] == 4) {
+            w.text(if (first) { "\{" } else { ",\{" });
+            writeInt(w, "id", i);
+            w.text(if (kinds[i] == 3) { "\"special\":true,\"content\":" } else { "\"special\":false,\"content\":" });
+            w.quoteBytes(at + 8, size);
+            w.text("\}");
+            first = false;
+        }
+        at = at + 8 + size;
+        i = i + 1;
+    }
+    w.text("],\"model\":\{\"type\":\"BPE\",\"vocab\":\{");
+    at = g.textsAt("tokenizer.ggml.tokens");
+    i = 0;
+    first = true;
+    while (i < n) {
+        let size = sys.getI64(at);
+        if (kinds[i] == 1) {
+            w.text(if (first) { "" } else { "," });
+            w.quoteBytes(at + 8, size);
+            w.text(":");
+            w.number(i);
+            first = false;
+        }
+        at = at + 8 + size;
+        i = i + 1;
+    }
+    w.text("\},\"merges\":[");
+    at = g.textsAt("tokenizer.ggml.merges");
+    i = 0;
+    while (i < g.countOf("tokenizer.ggml.merges")) {
+        let size = sys.getI64(at);
+        w.text(if (i == 0) { "" } else { "," });
+        w.quoteBytes(at + 8, size);
+        at = at + 8 + size;
+        i = i + 1;
+    }
+    w.text("]\}\}");
+}
+
+func writeTokenizerConfig(w: Writer, g: GgufFile): void {
+    w.text("{");
+    let texts = g.countOf("tokenizer.ggml.tokens");
+    for (pair in [("bos_token", "bos"), ("eos_token", "eos"), ("unk_token", "unknown"), ("pad_token", "padding")]) {
+        let id = g.intOf("tokenizer.ggml." + pair.1 + "_token_id", -1);
+        if (id >= 0 and id < texts) {
+            var at = g.textsAt("tokenizer.ggml.tokens");
+            var i = 0;
+            while (i < id) {
+                at = at + 8 + sys.getI64(at);
+                i = i + 1;
+            }
+            w.quote(pair.0);
+            w.text(":");
+            w.quoteBytes(at + 8, sys.getI64(at));
+            w.text(",");
+        }
+    }
+    writeText(w, "chat_template", g.textOf("tokenizer.chat_template", ""));
+    w.text("\"from\":\"gguf\"}");
+}

@@ -8,7 +8,8 @@
 import platform.sys as sys;
 from jinja.parser import (JinjaError, Template, parseTemplate);
 from jinja.renderer import (Renderer);
-from utils.json import (JsonDoc, JsonError, jsonFile, JSON_ARRAY, JSON_NULL, JSON_OBJECT, JSON_STRING);
+from models.model_files import (ModelFiles);
+from utils.json import (JsonDoc, JsonError, JSON_ARRAY, JSON_NULL, JSON_OBJECT, JSON_STRING);
 
 pub class ChatError : Exception {}
 
@@ -23,11 +24,10 @@ pub class ChatTemplate {
     var specialTexts: list[string] = [];
 
     ## A checkpoint without a template, or with one that cannot be read, still completes plain text.
-    pub modifier func load(directory: string): void {
+    pub modifier func load(files: ModelFiles): void {
         var source = "";
-        let config = directory + "/tokenizer_config.json";
-        if (sys.fileExists(config)) {
-            let doc = jsonFile(config);
+        if (files.has("tokenizer_config.json")) {
+            let doc = files.json("tokenizer_config.json");
             for (name in specialNames()) {
                 let v = doc.member(0, name);
                 let text = if (doc.kindOf(v) == JSON_OBJECT) { doc.textMember(v, "content", "") } else { doc.textMember(0, name, "") };
@@ -38,9 +38,8 @@ pub class ChatTemplate {
             }
             source = templateIn(doc);
         }
-        let file = directory + "/chat_template.jinja";
-        if (sys.fileExists(file)) {
-            let mapped = sys.fileMap(file);
+        if (files.has("chat_template.jinja")) {
+            let mapped = sys.fileMap(files.path + "/chat_template.jinja");
             source = sys.stringLoad(mapped.0, mapped.1);
         }
         if (source == "") {
