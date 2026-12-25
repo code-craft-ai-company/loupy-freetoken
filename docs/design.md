@@ -5,7 +5,7 @@
 | Directory | What | Upstream |
 | --- | --- | --- |
 | `source/platform` | system calls, threads | - |
-| `source/kernel` | arithmetic, the thread pool | `kernel/csrc/cpu_moe`, `layers` |
+| `source/kernel` | arithmetic, routing to experts, the thread pool | `kernel/csrc/cpu_moe`, `layers` |
 | `source/models` | safetensors and GGUF files, configuration, the Qwen3 forward pass | `models`, `checkpoint` |
 | `source/moe` | the expert cache | `moe` |
 | `source/kvcache` | which KV pages hold which prefix | `kvcache` |
@@ -48,10 +48,26 @@ atomically.
 ## Expert cache
 
 The checkpoint is mapped, not read. A slot holds the three matrices of one expert, packed for the kernels. One pool
-serves all layers, and the least recently used expert leaves, as upstream's `unified` scope does. Files such as Q4_K_M
-store the experts of some layers in another format; each combination of formats has a pool of its own, with as many
-slots for a layer as the others. By default there is a slot for every expert, or as many as fit in half of the
-machine's memory. The number of slots changes the speed, never the output.
+serves all layers, as upstream's `unified` scope does. Files such as Q4_K_M store the experts of some layers in another
+format; each combination of formats has a pool of its own, with as many slots for a layer as the others. By default there
+is a slot for every expert, or as many as fit in three quarters of the memory that is available when the model is loaded.
+The number of slots changes the speed, never the output.
+
+A model that does not fit is limited by the disk, so this is about reading little and letting nothing wait:
+
+- **One pass.** A prompt of some hundred tokens uses most experts of every layer. All of it runs in one pass of up to
+  2048 tokens, since each pass has to read what is missing again.
+- **What leaves.** While tokens are generated, the least recently used expert leaves, as upstream. In a pass that uses at
+  least a quarter of a layer's experts that would always be one that is needed next, because the layers come round in a
+  fixed order; there an expert of the layer whose turn is farthest away leaves.
+- **Reading.** Once a layer knows its experts, it asks the system for all that are missing (`madvise`), and computes those
+  that are there first. Touching the mapped pages instead reads a few of them at a time.
+- **Order.** The outputs of the experts are kept and added up in the order of the experts, so the sum does not depend on
+  which of them were in memory.
+- **Idle time.** The server fills free slots while no client waits, a few experts at a time.
+
+Tried and left out: reading experts of later layers during a prompt. Those that are missing are mostly the ones that
+prompts do not use, and also a guess from the previous prompt read more than it saved.
 
 ## Model files
 

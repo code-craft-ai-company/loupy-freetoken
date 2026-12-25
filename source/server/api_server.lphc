@@ -46,6 +46,8 @@ pub class ApiServer {
     ## Serve until the process ends. `listener`: a socket of sys.socketListen.
     pub modifier func serve(listener: int): void {
         while (true) {
+            while (not sys.socketWaiting(listener) and this.engine.loadAhead()) {
+            }
             let fd = sys.socketAccept(listener, CLIENT_SECONDS);
             if (fd < 0) {
                 # out of descriptors or memory: wait, do not spin

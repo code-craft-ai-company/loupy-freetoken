@@ -367,6 +367,8 @@ func generate(directory: string, file: string, threads: int, slots: int, chunk: 
         }
         var out: list[int] = [];
         safe {
+            # as a server between two requests
+            engine.loadAhead();
             engine.start(prompt, params);
             out.push(engine.cachedTokens);
             while (true) {

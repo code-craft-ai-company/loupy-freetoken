@@ -6,6 +6,7 @@ import platform.sys as sys;
 from kernel.ops import (BLOCK, packedSize, widenBf16, copyFloats);
 from kernel.parallel import (Pool);
 from kernel.quant import (expandRows, isQuantized, packQuant, quantBlockBytes, EXPAND_SCRATCH, F_BF16, F_F16, F_F32,
+    F_FP8, F_NVFP4, ggufRowBytes,
     M_ADDRESS, M_FORMAT, M_GLOBAL, M_INPUTS, M_OUTPUTS, M_SCALES, M_SCALE_COLUMNS, M_SCALE_FORMAT, M_SCALE_ROWS, M_WORDS,
     PACK_SCRATCH);
 from models.safetensors import (Tensor);
@@ -29,7 +30,7 @@ pub func halfToFloat(h: int): float {
 }
 
 ## The words that describe a tensor to kernel/quant.
-func describe(t: Tensor, words: int): void {
+pub func describe(t: Tensor, words: int): void {
     sys.putI64(words + 8 * M_FORMAT, packedFormat(t));
     sys.putI64(words + 8 * M_ADDRESS, t.address);
     sys.putI64(words + 8 * M_OUTPUTS, t.rows);
@@ -103,6 +104,21 @@ pub func loadVector(t: Tensor): int {
 ## The format in which a tensor is kept in memory: its own, but halves become float32.
 pub func packedFormat(t: Tensor): int {
     return if (t.format == F_F16) { F_F32 } else { t.format };
+}
+
+## The bytes of a matrix in its file, without the scales that some formats keep elsewhere.
+pub func storedBytes(t: Tensor): int {
+    let n = t.rows * t.columns;
+    if (t.format == F_F32) {
+        return 4 * n;
+    }
+    if (t.format == F_BF16 or t.format == F_F16) {
+        return 2 * n;
+    }
+    if (t.format == F_FP8) {
+        return n;
+    }
+    return if (t.format == F_NVFP4) { n / 2 } else { t.rows * ggufRowBytes(t.format, t.columns) };
 }
 
 ## Pack a tensor into memory of packedSize bytes.

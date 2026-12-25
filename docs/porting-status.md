@@ -8,7 +8,7 @@ Upstream is FreeToken 0.2.5, commit 7406070.
 | --- | --- |
 | Models | Qwen3 and Qwen3-MoE, weights in bf16, float16 or float32 |
 | Quantised weights | FP8 and NVFP4 in safetensors; GGUF files with Q4_0, Q4_1, Q4_K, Q5_0, Q5_1, Q5_K, Q6_K, Q8_0: see below |
-| Expert offloading | one LRU pool, or one for each format that experts are stored in; the store is the disk and the slots are main memory |
+| Expert offloading | one pool, or one for each format that experts are stored in; the store is the disk and the slots are main memory |
 | KV cache | paged, with reuse of common prefixes |
 | Sampling | greedy, temperature, top-k, top-p, seed, stop strings |
 | Server | `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`; streaming, reasoning content, usage |
@@ -78,7 +78,7 @@ itself was not run; its format was tried with its template on Qwen3-0.6B.
 | `jinja2` (through `transformers`) | ported: `jinja/` |
 | `fastapi`, `uvicorn`, `pydantic` | ported as far as used: `server/`, `utils/json.lphc` |
 | `torch`, `numpy`, `einops` | ported as far as CPU inference of Qwen3 needs: `kernel/`, `models/` |
-| `flashlib` (LRU admission on the GPU) | its policy: `moe/expert_cache.lphc` |
+| `flashlib` (LRU admission on the GPU) | its policy, with another for prompts: `moe/expert_cache.lphc` |
 | `msgpack`, `pyzmq`, `filelock` | not needed: one process |
 | `tqdm`, `prompt_toolkit` | not ported, with the shell and progress bars |
 | `huggingface_hub`, `modelscope` | not ported: they need TLS; download a checkpoint first |

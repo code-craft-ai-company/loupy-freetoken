@@ -4,18 +4,26 @@
 # Upstream: python/freetoken/moe/offload_cache.py (OffloadMoeCache) and moe/pool_policy.py.
 #
 # Upstream keeps experts in host memory and the slots on the GPU; a miss crosses PCIe. Here the backing store is the
-# mapped checkpoint and the slots are main memory; a miss reads and packs three matrices. The policy is upstream's
-# default: one pool for all layers (`--moe-cache-scope unified`) and the least recently used expert leaves.
+# mapped checkpoint and the slots are main memory; a miss reads and packs three matrices. As in upstream's default there
+# is one pool for all layers (`--moe-cache-scope unified`) and the least recently used expert leaves. Unlike upstream, a
+# pass that uses much of every layer, which is a prompt, drops experts of the layer that comes round last instead: when
+# the slots do not hold a whole pass, the least recently used expert is always the next one to be needed.
 # Layers whose experts are stored in other formats have a pool of their own, as upstream: a slot fits one layout.
 # Not ported: a pool for every layer, prefill staging buffers, hybrid placement.
 
 import platform.sys as sys;
 from kernel.ops import (packedSize, alignedWidth);
-from kernel.parallel import (Pool);
-from models.packed import (packTensor, packedFormat);
+from kernel.parallel import (PackList, Pool);
+from kernel.quant import (M_WORDS, F_F16);
+from models.packed import (describe, packTensor, packedFormat, storedBytes);
 from models.safetensors import (CheckpointError, Tensor);
 
 const EMPTY: int = -1;
+# The most experts that are read in together: enough to keep all threads busy, and few, so that the first of them is
+# computed while the disk still works for the last.
+const MOST_LOADS: int = 8;
+# How many experts `fill` asks of the disk before they are packed.
+const FILL_AHEAD: int = 32;
 
 ## The packed bytes of the expert whose gate, up and down begin at `at`.
 pub func expertBytes(sources: list[Tensor], at: int): int {
@@ -101,6 +109,12 @@ pub func expertPools(sources: list[Tensor], experts: int, intermediate: int, hid
 pub class ExpertCache {
     pub let slots: int;
     pub let slotBytes: int;
+    ## The most experts of one call of `ensure`.
+    pub let batch: int;
+    # the matrices that are to be packed; of those in halves, their number in `sources` and their address
+    let loads: PackList;
+    let words: int;
+    var halves: list[int] = [];
     let experts: int;
     let gateBytes: int;
     let upBytes: int;
@@ -117,6 +131,12 @@ pub class ExpertCache {
     var data: int = 0;
     var used: int = 0;
     var clock: int = 0;
+    # the layer of the running pass, and whether the pass uses much of it
+    var layer: int = 0;
+    var wide: bool = false;
+    # how many experts `fill` has looked at, and how many it has asked of the disk
+    var filled: int = 0;
+    var asked: int = 0;
     pub var requests: int = 0;
     pub var misses: int = 0;
 
@@ -144,6 +164,9 @@ pub class ExpertCache {
             n = all;
         }
         this.slots = n;
+        this.batch = if (n < MOST_LOADS) { n } else { MOST_LOADS };
+        this.loads = PackList(3 * MOST_LOADS, if (hidden > intermediate) { hidden } else { intermediate });
+        this.words = sys.pagesAlloc(8 * M_WORDS);
         this.data = sys.pagesAlloc(n * whole);
         var i = 0;
         while (i < all) {
@@ -162,41 +185,156 @@ pub class ExpertCache {
         return this.slotOf.len();
     }
 
-    ## The address of the packed expert, read in when it is not there. It stays valid until the next call.
-    pub modifier func ensure(pool: Pool, layer: int, expert: int): int {
-        let key = layer * this.experts + expert;
+    ## Say which experts of a layer a pass is about to use. Those that are missing are asked of the disk all at once.
+    ## Returns the order in which to `ensure` them: those that are there first, so that they are computed meanwhile.
+    pub modifier func expect(layer: int, wanted: list[int]): list[int] {
+        var there: list[int] = [];
+        var missing: list[int] = [];
         this.clock = this.clock + 1;
-        this.requests = this.requests + 1;
-        var slot = this.slotOf[key];
-        if (slot == EMPTY) {
-            this.misses = this.misses + 1;
-            slot = this.takeSlot();
-            let at = this.data + slot * this.slotBytes;
-            this.load(pool, 3 * key, at);
-            this.load(pool, 3 * key + 1, at + this.gateBytes);
-            this.load(pool, 3 * key + 2, at + this.gateBytes + this.upBytes);
-            this.slotOf[key] = slot;
-            this.keyOf[slot] = key;
+        this.layer = layer;
+        this.wide = 4 * wanted.len() >= this.experts;
+        for (expert in wanted) {
+            let key = layer * this.experts + expert;
+            let slot = this.slotOf[key];
+            if (slot == EMPTY) {
+                this.readAhead(key);
+                missing.push(expert);
+            } else {
+                this.stamps[slot] = this.clock;
+                there.push(expert);
+            }
         }
+        for (expert in missing) {
+            there.push(expert);
+        }
+        return there;
+    }
+
+    ## Read in and pack those of the experts `wanted[first .. end - 1]` that are missing, at most `batch` of them. Their
+    ## addresses stay valid until the next call.
+    pub modifier func ensure(pool: Pool, layer: int, wanted: list[int], first: int, end: int): void {
+        this.clock = this.clock + 1;
+        this.requests = this.requests + end - first;
+        var i = first;
+        while (i < end) {
+            let slot = this.slotOf[layer * this.experts + wanted[i]];
+            if (slot != EMPTY) {
+                this.stamps[slot] = this.clock;
+            }
+            i = i + 1;
+        }
+        i = first;
+        while (i < end) {
+            let key = layer * this.experts + wanted[i];
+            if (this.slotOf[key] == EMPTY) {
+                this.misses = this.misses + 1;
+                this.addLoad(key, this.takeSlot());
+            }
+            i = i + 1;
+        }
+        this.finishLoads(pool);
+    }
+
+    ## Load some experts into slots that are still free, before they are needed; false when there is nothing to do. The
+    ## first experts of every layer come first, so that each layer has its share.
+    pub modifier func fill(pool: Pool): bool {
+        let all = this.total();
+        var loaded = 0;
+        while (loaded < this.batch and this.used < this.slots and this.filled < all) {
+            while (this.asked < all and this.asked < this.filled + FILL_AHEAD) {
+                let next = this.fillKey(this.asked);
+                if (this.slotOf[next] == EMPTY) {
+                    this.readAhead(next);
+                }
+                this.asked = this.asked + 1;
+            }
+            let key = this.fillKey(this.filled);
+            this.filled = this.filled + 1;
+            if (this.slotOf[key] == EMPTY) {
+                let slot = this.takeSlot();
+                this.addLoad(key, slot);
+                # as if it had been used before all others
+                this.stamps[slot] = 0;
+                loaded = loaded + 1;
+            }
+        }
+        if (loaded == 0) {
+            return false;
+        }
+        this.finishLoads(pool);
+        return true;
+    }
+
+    func fillKey(i: int): int {
+        let layers = this.total() / this.experts;
+        return i % layers * this.experts + i / layers;
+    }
+
+    pub func addressOf(layer: int, expert: int): int {
+        return this.data + this.slotOf[layer * this.experts + expert] * this.slotBytes;
+    }
+
+    func readAhead(key: int): void {
+        var i = 0;
+        while (i < 3) {
+            let t: Tensor = this.sources[3 * key + i];
+            sys.fileExpect(t.address, storedBytes(t));
+            i = i + 1;
+        }
+    }
+
+    modifier func addLoad(key: int, slot: int): void {
+        let at = this.data + slot * this.slotBytes;
+        this.addMatrix(3 * key, at);
+        this.addMatrix(3 * key + 1, at + this.gateBytes);
+        this.addMatrix(3 * key + 2, at + this.gateBytes + this.upBytes);
+        this.slotOf[key] = slot;
+        this.keyOf[slot] = key;
         this.stamps[slot] = this.clock;
-        return this.data + slot * this.slotBytes;
     }
 
-    func load(pool: Pool, source: int, target: int): void {
+    modifier func addMatrix(source: int, target: int): void {
         let t: Tensor = this.sources[source];
-        packTensor(pool, t, target);
+        if (t.format == F_F16) {
+            # these become float32 on the way, one at a time
+            this.halves.push(source);
+            this.halves.push(target);
+            return;
+        }
+        describe(t, this.words);
+        this.loads.add(this.words, target);
     }
 
+    modifier func finishLoads(pool: Pool): void {
+        pool.packMany(this.loads);
+        this.loads.clear();
+        var i = 0;
+        while (i < this.halves.len()) {
+            let t: Tensor = this.sources[this.halves[i]];
+            packTensor(pool, t, this.halves[i + 1]);
+            i = i + 2;
+        }
+        this.halves = [];
+    }
+
+    ## A slot that is free, or that of the expert to drop; not one of the running call.
     modifier func takeSlot(): int {
         if (this.used < this.slots) {
             this.used = this.used + 1;
             return this.used - 1;
         }
-        var best = 0;
-        var i = 1;
+        let layers = this.total() / this.experts;
+        var best = -1;
+        var bestTurns = 0;
+        var i = 0;
         while (i < this.slots) {
-            if (this.stamps[i] < this.stamps[best]) {
+            # how many layers pass before that of this expert has its turn again; in this layer the experts that are
+            # there have been used before others are loaded
+            let turns = if (this.wide) { (this.keyOf[i] / this.experts - this.layer - 1 + layers) % layers } else { 0 };
+            if (this.stamps[i] != this.clock and (best < 0 or turns > bestTurns
+                    or turns == bestTurns and this.stamps[i] < this.stamps[best])) {
                 best = i;
+                bestTurns = turns;
             }
             i = i + 1;
         }

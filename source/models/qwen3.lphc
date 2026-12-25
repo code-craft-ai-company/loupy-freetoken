@@ -6,11 +6,13 @@
 
 import platform.sys as sys;
 from core.math import (cos, sin, pow, sqrt);
-from kernel.ops import (EXP_SCRATCH, alignedWidth, rmsNorm, softmax, addScaled, copyFloats, zeroFloats);
+from kernel.ops import (EXP_SCRATCH, alignedWidth, rmsNorm);
 from kernel.attention import (attentionUnits, A_COUNT, A_HEADS, A_KV_HEADS, A_DIM, A_PAGE_SIZE, A_QUERIES,
     A_QUERY_STRIDE, A_KEYS, A_VALUES, A_PAGE_TABLE, A_FIRST, A_OUT, A_OUT_STRIDE, A_SCALE, A_KEY_ROWS, A_VALUE_ROWS,
     A_KV_STRIDE, A_QUERY_NORM, A_KEY_NORM, A_EPS, A_ROPE);
-from kernel.parallel import (Pool, JOB_ATTENTION, JOB_HEADS, ROW_GROUP);
+from kernel.mixture import (X_COUNT, X_EXPERTS, X_FIRST, X_HIDDEN, X_INPUT, X_NORMALIZE, X_ORDER, X_PICKS, X_RESULT,
+    X_ROWS, X_ROW_OF, X_SCORES, X_SCORE_STRIDE, X_STRIDE, X_TOKENS, X_TOP, X_WEIGHTS);
+from kernel.parallel import (Pool, JOB_ATTENTION, JOB_BLEND, JOB_GATHER, JOB_HEADS, JOB_ROUTE, ROW_GROUP);
 from models.config import (ModelConfig);
 from models.packed import (PackedMatrix, RowReader, loadVector);
 from models.safetensors import (Checkpoint, Tensor);
@@ -132,11 +134,17 @@ pub class Qwen3Model {
     let middle: int;
     let middle2: int;
     let result: int;
-    let gathered: int;
+    ## The rows of the experts: a token has one for each expert that it picked.
+    let expertRows: int;
     let router: int;
     let scratch: int;
     let picks: int;
     let pickWeights: int;
+    # the picks sorted by expert: see `group`
+    let starts: int;
+    let filled: int;
+    let order: int;
+    let rowOf: int;
     ## The logits of the last forward pass: `config.vocab` float32 values.
     pub let logits: int;
 
@@ -182,7 +190,7 @@ pub class Qwen3Model {
         this.x = sys.pagesAlloc(hidden);
         this.normed = sys.pagesAlloc(hidden);
         this.result = sys.pagesAlloc(hidden);
-        this.gathered = sys.pagesAlloc(hidden);
+        this.expertRows = sys.pagesAlloc(if (moe > 0) { hidden * g.expertsPerToken } else { 0 });
         this.queries = sys.pagesAlloc(4 * chunk * alignedWidth(g.heads * g.headDim));
         this.attended = sys.pagesAlloc(4 * chunk * alignedWidth(g.heads * g.headDim));
         this.keyRows = sys.pagesAlloc(4 * chunk * alignedWidth(g.kvHeads * g.headDim));
@@ -194,12 +202,30 @@ pub class Qwen3Model {
         this.scratch = sys.pagesAlloc(4 * EXP_SCRATCH);
         this.picks = sys.pagesAlloc(8 * chunk * (g.expertsPerToken + 1));
         this.pickWeights = sys.pagesAlloc(4 * chunk * (g.expertsPerToken + 1));
+        this.starts = sys.pagesAlloc(8 * (g.experts + 1));
+        this.filled = sys.pagesAlloc(8 * (g.experts + 1));
+        this.order = sys.pagesAlloc(8 * chunk * (g.expertsPerToken + 1));
+        this.rowOf = sys.pagesAlloc(8 * chunk * (g.expertsPerToken + 1));
         this.logits = sys.pagesAlloc(4 * alignedWidth(g.vocab));
     }
 
     ## The expert cache: a pool for each layout, none for a dense model.
     pub func expertCaches(): list[ExpertCache] {
         return this.experts;
+    }
+
+    ## Load a few experts ahead of their use; false when the cache is full or holds every expert.
+    pub func loadAhead(): bool {
+        for (cache in this.experts) {
+            var some = false;
+            safe {
+                some = cache.fill(this.pool);
+            }
+            if (some) {
+                return true;
+            }
+        }
+        return false;
     }
 
     ## Run `count` tokens (int words at `ids`) at positions `first`, `first` + 1, ...; `pageTable` holds the KV page of
@@ -297,7 +323,8 @@ pub class Qwen3Model {
         down.apply(pool, count, this.middle2, wide, this.result, stride);
     }
 
-    ## Route every token to its best experts, then run the experts one after the other, each on all of its tokens.
+    ## Route every token to its best experts, then run the experts one after the other, each on all of its tokens. Those in memory come
+    ## first, while the others are read from the disk; `blendToken` adds their outputs in a fixed order.
     func mixture(layer: DecoderLayer, count: int): void {
         let g: ModelConfig = this.config;
         let pool: Pool = this.pool;
@@ -307,75 +334,98 @@ pub class Qwen3Model {
         let top = g.expertsPerToken;
         let gate: PackedMatrix = layer.mlp[0];
         gate.apply(pool, count, this.normed, stride, this.router, routes);
-        var t = 0;
-        while (t < count) {
-            let row = this.router + 4 * t * routes;
-            softmax(g.experts, row, this.scratch);
-            pickTop(g.experts, top, row, this.picks + 8 * t * top, this.pickWeights + 4 * t * top, g.normTopK);
-            zeroFloats(g.hidden, this.result + 4 * t * stride);
-            t = t + 1;
+        pool.setArg(X_TOKENS, count);
+        pool.setArg(X_EXPERTS, g.experts);
+        pool.setArg(X_TOP, top);
+        pool.setArg(X_SCORES, this.router);
+        pool.setArg(X_SCORE_STRIDE, routes);
+        pool.setArg(X_PICKS, this.picks);
+        pool.setArg(X_WEIGHTS, this.pickWeights);
+        pool.setArg(X_NORMALIZE, if (g.normTopK) { 1 } else { 0 });
+        pool.run(JOB_ROUTE, (count + ROW_GROUP - 1) / ROW_GROUP);
+        let place = this.placeOf[layer.moeIndex];
+        let picked = this.group(count * top);
+        var wanted: list[int] = [];
+        safe {
+            wanted = cache.expect(place, picked);
         }
+        var first = 0;
+        while (first < wanted.len()) {
+            let end = if (wanted.len() - first < cache.batch) { wanted.len() } else { first + cache.batch };
+            safe {
+                cache.ensure(pool, place, wanted, first, end);
+            }
+            while (first < end) {
+                this.runExpert(cache, wanted[first], cache.addressOf(place, wanted[first]), top, stride);
+                first = first + 1;
+            }
+        }
+        pool.setArg(X_TOKENS, count);
+        this.setRows(top, stride);
+        pool.setArg(X_PICKS, this.picks);
+        pool.setArg(X_WEIGHTS, this.pickWeights);
+        pool.setArg(X_RESULT, this.result);
+        pool.setArg(X_ROW_OF, this.rowOf);
+        pool.run(JOB_BLEND, (count + ROW_GROUP - 1) / ROW_GROUP);
+    }
+
+    func setRows(top: int, stride: int): void {
+        this.pool.setArg(X_TOP, top);
+        this.pool.setArg(X_HIDDEN, this.config.hidden);
+        this.pool.setArg(X_STRIDE, stride);
+        this.pool.setArg(X_ROWS, this.expertRows);
+    }
+
+    ## Sort the first `n` picks by their expert into `order`, whose part of expert e begins at `starts[e]`. `rowOf` has
+    ## the place of every pick there. Returns the experts that were picked.
+    func group(n: int): list[int] {
+        let experts = this.config.experts;
         var e = 0;
-        while (e < g.experts) {
-            var rows = 0;
-            var i = 0;
-            while (i < count * top) {
-                if (sys.getI64(this.picks + 8 * i) == e) {
-                    copyFloats(g.hidden, this.gathered + 4 * rows * stride, this.normed + 4 * (i / top) * stride);
-                    rows = rows + 1;
-                }
-                i = i + 1;
-            }
-            if (rows > 0) {
-                var packed = 0;
-                safe {
-                    packed = cache.ensure(pool, this.placeOf[layer.moeIndex], e);
-                }
-                # the expert's output takes the place of its input
-                cache.apply(pool, packed, rows, this.gathered, stride, this.gathered, stride, this.middle, this.middle2);
-                rows = 0;
-                i = 0;
-                while (i < count * top) {
-                    if (sys.getI64(this.picks + 8 * i) == e) {
-                        addScaled(g.hidden, this.result + 4 * (i / top) * stride,
-                            sys.getF32(this.pickWeights + 4 * i) as float32, this.gathered + 4 * rows * stride);
-                        rows = rows + 1;
-                    }
-                    i = i + 1;
-                }
-            }
+        while (e <= experts) {
+            sys.putI64(this.starts + 8 * e, 0);
             e = e + 1;
         }
-    }
-}
-
-## The `top` largest of `n` probabilities: their places and values. The values are renormalised if asked.
-func pickTop(n: int, top: int, p: int, picks: int, weights: int, renormalize: bool): void {
-    var sum = 0.0;
-    var k = 0;
-    while (k < top) {
-        var best = 0;
-        var most = -1.0;
         var i = 0;
         while (i < n) {
-            let v = sys.getF32(p + 4 * i);
-            if (v > most) {
-                most = v;
-                best = i;
-            }
+            let at = this.starts + 8 * (sys.getI64(this.picks + 8 * i) + 1);
+            sys.putI64(at, sys.getI64(at) + 1);
             i = i + 1;
         }
-        sys.putI64(picks + 8 * k, best);
-        sys.putF32(weights + 4 * k, most);
-        sum = sum + most;
-        # taken: probabilities are never negative
-        sys.putF32(p + 4 * best, -2.0);
-        k = k + 1;
+        var wanted: list[int] = [];
+        e = 0;
+        while (e < experts) {
+            let before = sys.getI64(this.starts + 8 * e);
+            let rows = sys.getI64(this.starts + 8 * (e + 1));
+            if (rows > 0) {
+                wanted.push(e);
+            }
+            sys.putI64(this.starts + 8 * (e + 1), before + rows);
+            sys.putI64(this.filled + 8 * e, before);
+            e = e + 1;
+        }
+        i = 0;
+        while (i < n) {
+            let at = this.filled + 8 * sys.getI64(this.picks + 8 * i);
+            sys.putI64(this.order + 8 * sys.getI64(at), i);
+            sys.putI64(this.rowOf + 8 * i, sys.getI64(at));
+            sys.putI64(at, sys.getI64(at) + 1);
+            i = i + 1;
+        }
+        return wanted;
     }
-    k = 0;
-    while (renormalize and k < top) {
-        sys.putF32(weights + 4 * k, sys.getF32(weights + 4 * k) / sum);
-        k = k + 1;
+
+    ## Run one expert on the tokens that picked it. Its output takes the place of its input in `expertRows`.
+    func runExpert(cache: ExpertCache, expert: int, packed: int, top: int, stride: int): void {
+        let first = sys.getI64(this.starts + 8 * expert);
+        let rows = sys.getI64(this.starts + 8 * (expert + 1)) - first;
+        this.setRows(top, stride);
+        this.pool.setArg(X_INPUT, this.normed);
+        this.pool.setArg(X_ORDER, this.order);
+        this.pool.setArg(X_FIRST, first);
+        this.pool.setArg(X_COUNT, rows);
+        this.pool.run(JOB_GATHER, (rows + ROW_GROUP - 1) / ROW_GROUP);
+        let at = this.expertRows + 4 * first * stride;
+        cache.apply(this.pool, packed, rows, at, stride, at, stride, this.middle, this.middle2);
     }
 }
 

@@ -224,7 +224,7 @@ def check_quantized(dense: Path, tmp: Path, kinds: list[str]) -> None:
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         model = tmp / kind if (tmp / kind).exists() else min(tmp.glob(kind + "*.gguf"))
         check_weights(kind, model, tmp / (kind + "-float"), tmp)
-        check_generation(kind, model, tmp, prompts, 24, [(4, 0, 64, -1), (4, 10, 64, 1), (2, 10, 7, 0)],
+        check_generation(kind, model, tmp, prompts, 24, [(4, 0, 64, -1), (4, 10, 64, 1), (2, 10, 7, 0), (3, 30, 0, -1)],
                          tmp / (kind + "-float"))
         if kind == "Q4_K":
             check_tokenizer(dense, tmp, model)
@@ -252,8 +252,8 @@ def main() -> None:
             long = [rng.randrange(1000, 100000) for _ in range(300)]
             # the third and fourth prompt share whole pages with the second
             prompts = [long[:1], long, long[:200] + long[:40], long, long[5:70]]
-            for kind, settings in {"bfloat16": [(1, 0, 256, -1), (4, 0, 256, 1), (4, 7, 256, 0), (3, 1, 50, -1)],
-                                   "float16": [(4, 0, 256, -1)], "float32": [(4, 5, 256, 1)]}.items():
+            for kind, settings in {"bfloat16": [(1, 0, 256, -1), (4, 0, 256, 1), (4, 7, 256, 0), (3, 1, 50, -1), (4, 20, 90, -1)],
+                                   "float16": [(4, 0, 256, -1), (4, 14, 0, -1)], "float32": [(4, 5, 256, 1)]}.items():
                 moe = tmp / kind
                 subprocess.run([sys.executable, Path(__file__).with_name("make_moe.py"), moe, dense, kind],
                                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

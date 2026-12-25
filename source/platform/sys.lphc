@@ -9,6 +9,7 @@ const SYS_READ: int = 0;
 const SYS_WRITE: int = 1;
 const SYS_OPEN: int = 2;
 const SYS_CLOSE: int = 3;
+const SYS_POLL: int = 7;
 const SYS_LSEEK: int = 8;
 const SYS_MMAP: int = 9;
 const SYS_MUNMAP: int = 11;
@@ -20,6 +21,7 @@ const SYS_LISTEN: int = 50;
 const SYS_SETSOCKOPT: int = 54;
 const SYS_RECVFROM: int = 45;
 const SYS_MADVISE: int = 28;
+const MADV_WILLNEED: int = 3;
 const MADV_HUGEPAGE: int = 14;
 # Bytes from which on an allocation asks for large pages.
 const HUGE_FROM: int = 4194304;
@@ -126,6 +128,44 @@ pub func memoryTotal(): int {
     let total = getI64(block + 32) * getU32(block + 104);
     pagesFree(block, 4096);
     return total;
+}
+
+## The bytes of main memory that programs can still get: what is free or holds file pages that can be dropped, and no more
+## than the limit of the control group, as in a container. Half of the memory when the system does not say.
+pub func memoryAvailable(): int {
+    let kib = numberIn("/proc/meminfo", "MemAvailable:");
+    let limit = numberIn("/sys/fs/cgroup/memory.max", "");
+    let free = if (kib > 0) { 1024 * kib } else { memoryTotal() / 2 };
+    return if (limit > 0 and limit < free) { limit } else { free };
+}
+
+## The whole number after the first `label` in the first 4 KiB of a system file; -1 when there is none.
+func numberIn(path: string, label: string): int {
+    let fd = openReadOnly(path);
+    if (fd < 0) {
+        return -1;
+    }
+    let block = pagesAlloc(4096);
+    let n = fdRead(fd, block, 4096);
+    fdClose(fd);
+    let text = stringLoad(block, n);
+    pagesFree(block, 4096);
+    let at = text.indexOf(label);
+    if (at < 0) {
+        return -1;
+    }
+    let word = text.slice(at + label.len()).trimStart();
+    var v = -1;
+    var i = 0;
+    while (i < word.byteLength() and i < 18) {
+        let c = word.byteAt(i) as int;
+        if (c < 48 or c > 57) {
+            break;
+        }
+        v = (if (v < 0) { 0 } else { 10 * v }) + (c - 48);
+        i = i + 1;
+    }
+    return v;
 }
 
 ## A random number that is not negative.
@@ -247,6 +287,13 @@ pub func fileMap(path: string): (int, int) {
     return (a, size);
 }
 
+## Start reading a part of a mapped file from the disk, without waiting for it. Otherwise its pages are read a few at a
+## time, each when it is touched.
+pub func fileExpect(a: int, size: int): void {
+    let first = a / 4096 * 4096;
+    syscall6(SYS_MADVISE, first, a + size - first, MADV_WILLNEED, 0, 0, 0);
+}
+
 ## Write all `n` bytes at `a` to a descriptor; false when it is closed.
 pub func fdWrite(fd: int, a: int, n: int): bool {
     var done = 0;
@@ -302,6 +349,17 @@ pub func socketListen(a: int, b: int, c: int, d: int, port: int): int {
         throw FreeTokenError(i"cannot listen on port {$ port $} (errno {$ 0 - r $})");
     }
     return fd;
+}
+
+## Whether a connection waits to be accepted.
+pub func socketWaiting(fd: int): bool {
+    let block = pagesAlloc(4096);
+    # POLLIN
+    putU32(block, fd);
+    putU32(block + 4, 1);
+    let r = syscall6(SYS_POLL, block, 1, 0, 0, 0, 0);
+    pagesFree(block, 4096);
+    return r != 0;
 }
 
 ## The next connection, or a negative errno. Reads and writes on it give up after `seconds` without progress, so that

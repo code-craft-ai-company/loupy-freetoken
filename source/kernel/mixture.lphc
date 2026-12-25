@@ -1,0 +1,118 @@
+@mode(host.native)
+
+# The parts of a mixture of experts that work on one token: which experts it goes to, its way there and back.
+# Upstream: layers/moe.py and models/qwen3_moe/moe.py. kernel/parallel runs these on all threads.
+
+import platform.sys as sys;
+from kernel.ops import (addScaled, copyFloats, softmax, zeroFloats);
+
+# The arguments, as words. A pick is one of the choices of a token: pick i belongs to token i / top.
+pub const X_TOKENS: int = 0;
+pub const X_EXPERTS: int = 1;
+pub const X_TOP: int = 2;
+## The scores of the experts, a row for each token.
+pub const X_SCORES: int = 3;
+pub const X_SCORE_STRIDE: int = 4;
+## For each pick its expert, a word, and its weight, a float32.
+pub const X_PICKS: int = 5;
+pub const X_WEIGHTS: int = 6;
+pub const X_NORMALIZE: int = 7;
+pub const X_HIDDEN: int = 8;
+pub const X_STRIDE: int = 9;
+## The rows that go into the experts and those that come out of the mixture, one for each token.
+pub const X_INPUT: int = 10;
+pub const X_RESULT: int = 11;
+## The rows on their way through the experts, one for each pick, and in which of them each pick is.
+pub const X_ROWS: int = 12;
+pub const X_ROW_OF: int = 13;
+## The picks in the order of those rows.
+pub const X_ORDER: int = 14;
+## Of a job that brings rows to an expert: the first of them. Their number is X_COUNT.
+pub const X_FIRST: int = 15;
+pub const X_COUNT: int = 16;
+
+func arg(args: int, i: int): int {
+    return sys.getI64(args + 8 * i);
+}
+
+## Choose the experts of token `t`.
+pub func routeToken(args: int, t: int, scratch: int): void {
+    let n = arg(args, X_EXPERTS);
+    let top = arg(args, X_TOP);
+    let row = arg(args, X_SCORES) + 4 * t * arg(args, X_SCORE_STRIDE);
+    softmax(n, row, scratch);
+    pickTop(n, top, row, arg(args, X_PICKS) + 8 * t * top, arg(args, X_WEIGHTS) + 4 * t * top,
+        arg(args, X_NORMALIZE) != 0);
+}
+
+## Copy the input of row `r` of the experts' rows.
+pub func gatherRow(args: int, r: int): void {
+    let row = arg(args, X_FIRST) + r;
+    let pick = sys.getI64(arg(args, X_ORDER) + 8 * row);
+    let stride = 4 * arg(args, X_STRIDE);
+    copyFloats(arg(args, X_HIDDEN), arg(args, X_ROWS) + row * stride,
+        arg(args, X_INPUT) + pick / arg(args, X_TOP) * stride);
+}
+
+## The weighted sum of what the experts made of token `t`, added in the order of the experts whenever they were run.
+pub func blendToken(args: int, t: int): void {
+    let top = arg(args, X_TOP);
+    let n = arg(args, X_HIDDEN);
+    let stride = 4 * arg(args, X_STRIDE);
+    let target = arg(args, X_RESULT) + t * stride;
+    zeroFloats(n, target);
+    var last = -1;
+    var k = 0;
+    while (k < top) {
+        # the next expert of this token
+        var best = -1;
+        var expert = 0;
+        var i = t * top;
+        while (i < (t + 1) * top) {
+            let e = sys.getI64(arg(args, X_PICKS) + 8 * i);
+            if (e > last and (best < 0 or e < expert)) {
+                best = i;
+                expert = e;
+            }
+            i = i + 1;
+        }
+        if (best < 0) {
+            # scores that are not numbers: the same expert more than once
+            return;
+        }
+        addScaled(n, target, sys.getF32(arg(args, X_WEIGHTS) + 4 * best) as float32,
+            arg(args, X_ROWS) + sys.getI64(arg(args, X_ROW_OF) + 8 * best) * stride);
+        last = expert;
+        k = k + 1;
+    }
+}
+
+## The `top` largest of `n` probabilities: their places and values. The values are renormalised if asked.
+func pickTop(n: int, top: int, p: int, picks: int, weights: int, renormalize: bool): void {
+    var sum = 0.0;
+    var k = 0;
+    while (k < top) {
+        var best = 0;
+        var most = -1.0;
+        var i = 0;
+        while (i < n) {
+            let v = sys.getF32(p + 4 * i);
+            if (v > most) {
+                most = v;
+                best = i;
+            }
+            i = i + 1;
+        }
+        sys.putI64(picks + 8 * k, best);
+        sys.putF32(weights + 4 * k, most);
+        sum = sum + most;
+        # taken: probabilities are never negative
+        sys.putF32(p + 4 * best, -2.0);
+        k = k + 1;
+    }
+    k = 0;
+    while (renormalize and k < top) {
+        sys.putF32(weights + 4 * k, sys.getF32(weights + 4 * k) / sum);
+        k = k + 1;
+    }
+}

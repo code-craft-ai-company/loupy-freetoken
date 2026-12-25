@@ -11,6 +11,7 @@ import platform.sys as sys;
 from platform.threads import (atomicAdd, atomicLoad, futexSleep, futexWakeAll, spinPause);
 from platform.cpu import (cpuLevel);
 from kernel.attention import (attentionTile, headRow);
+from kernel.mixture import (X_COUNT, X_TOKENS, blendToken, gatherRow, routeToken);
 from kernel.quant import (M_OUTPUTS, M_WORDS);
 from kernel.ops import (BLOCK, PRODUCT_SCRATCH, TILE, addScaled, copyFloats, packBlock, packedBlocks, multiplyBlock,
     gateSilu, rmsNorm);
@@ -22,11 +23,20 @@ pub const JOB_SILU: int = 4;
 pub const JOB_NORM: int = 5;
 pub const JOB_ADD: int = 6;
 pub const JOB_HEADS: int = 7;
+pub const JOB_PACK_MANY: int = 8;
+pub const JOB_ROUTE: int = 9;
+pub const JOB_GATHER: int = 10;
+pub const JOB_BLEND: int = 11;
 
 # Rows of x that one unit of a multiplication takes: they share the widened weights.
 const TOKEN_GROUP: int = 48;
 # Rows that one unit of the light jobs takes; a pass of one token does them without waking a thread.
 pub const ROW_GROUP: int = 8;
+
+# Blocks that one unit of packing takes.
+const PACK_GROUP: int = 8;
+# One unit of JOB_PACK_MANY: the M_WORDS words of its matrix, where the packed matrix goes, and its first block.
+const PACK_UNIT_BYTES: int = 88;
 
 # The shared block. The words that threads write are on cache lines of their own.
 const GENERATION: int = 0;
@@ -47,6 +57,18 @@ func arg(state: int, i: int): int {
 func rowOfJob(state: int, job: int, t: int, scratch: int): void {
     if (job == JOB_HEADS) {
         headRow(state + ARGS, t, scratch);
+        return;
+    }
+    if (job == JOB_ROUTE) {
+        routeToken(state + ARGS, t, scratch);
+        return;
+    }
+    if (job == JOB_GATHER) {
+        gatherRow(state + ARGS, t);
+        return;
+    }
+    if (job == JOB_BLEND) {
+        blendToken(state + ARGS, t);
         return;
     }
     let n = arg(state, 1);
@@ -77,10 +99,11 @@ func runUnit(state: int, job: int, unit: int, scratch: int): void {
         }
     } else if (job == JOB_ATTENTION) {
         attentionTile(level, state + ARGS, unit, scratch);
-    } else if (job == JOB_NORM or job == JOB_ADD or job == JOB_HEADS) {
-        # argument 0 is the number of rows, for all three
+    } else if (job == JOB_NORM or job == JOB_ADD or job == JOB_HEADS or job >= JOB_ROUTE) {
+        # argument 0 is the number of rows, but for JOB_GATHER
         var t = unit * ROW_GROUP;
-        let end = if (arg(state, 0) - t < ROW_GROUP) { arg(state, 0) } else { t + ROW_GROUP };
+        let rows = arg(state, if (job == JOB_GATHER) { X_COUNT } else { X_TOKENS });
+        let end = if (rows - t < ROW_GROUP) { rows } else { t + ROW_GROUP };
         while (t < end) {
             rowOfJob(state, job, t, scratch);
             t = t + 1;
@@ -89,12 +112,62 @@ func runUnit(state: int, job: int, unit: int, scratch: int): void {
         let stride = 4 * arg(state, 1);
         gateSilu(arg(state, 0), arg(state, 2) + unit * stride, arg(state, 3) + unit * stride, scratch);
     } else if (job == JOB_PACK) {
-        var b = 8 * unit;
-        let blocks = packedBlocks(arg(state, M_OUTPUTS));
-        let end = if (blocks - b < 8) { blocks } else { b + 8 };
-        while (b < end) {
-            packBlock(b, state + ARGS, arg(state, M_WORDS), scratch);
-            b = b + 1;
+        packGroup(state + ARGS, arg(state, M_WORDS), PACK_GROUP * unit, scratch);
+    } else if (job == JOB_PACK_MANY) {
+        let words = arg(state, 0) + unit * PACK_UNIT_BYTES;
+        packGroup(words, sys.getI64(words + 8 * M_WORDS), sys.getI64(words + 8 * (M_WORDS + 1)), scratch);
+    }
+}
+
+## Pack up to PACK_GROUP blocks from block `first` on.
+func packGroup(words: int, target: int, first: int, scratch: int): void {
+    let blocks = packedBlocks(sys.getI64(words + 8 * M_OUTPUTS));
+    let end = if (blocks - first < PACK_GROUP) { blocks } else { first + PACK_GROUP };
+    var b = first;
+    while (b < end) {
+        packBlock(b, words, target, scratch);
+        b = b + 1;
+    }
+}
+
+## How many units of JOB_PACK or JOB_PACK_MANY a matrix takes.
+func packUnits(outputs: int): int {
+    return (packedBlocks(outputs) + PACK_GROUP - 1) / PACK_GROUP;
+}
+
+## Matrices that are to be packed together: a job of its own for each would leave threads idle at its end.
+pub class PackList {
+    let state: int;
+    let room: int;
+
+    ## `matrices`: the most of them, with `outputs` outputs at most.
+    new(matrices: int, outputs: int) {
+        this.room = matrices * packUnits(outputs);
+        this.state = sys.pagesAlloc(8 + this.room * PACK_UNIT_BYTES);
+    }
+
+    pub func units(): int {
+        return sys.getI64(this.state);
+    }
+
+    pub func unitsAt(): int {
+        return this.state + 8;
+    }
+
+    pub func clear(): void {
+        sys.putI64(this.state, 0);
+    }
+
+    ## Add the matrix that the M_WORDS words at `words` describe, to be packed at `target`.
+    pub func add(words: int, target: int): void {
+        var i = 0;
+        while (i < packUnits(sys.getI64(words + 8 * M_OUTPUTS))) {
+            let unit = this.unitsAt() + this.units() * PACK_UNIT_BYTES;
+            sys.bytesCopy(unit, words, 8 * M_WORDS);
+            sys.putI64(unit + 8 * M_WORDS, target);
+            sys.putI64(unit + 8 * (M_WORDS + 1), i * PACK_GROUP);
+            sys.putI64(this.state, this.units() + 1);
+            i = i + 1;
         }
     }
 }
@@ -210,7 +283,12 @@ pub class Pool {
 
     pub func pack(target: int): void {
         this.setArg(M_WORDS, target);
-        this.run(JOB_PACK, (packedBlocks(sys.getI64(this.state + ARGS + 8 * M_OUTPUTS)) + 7) / 8);
+        this.run(JOB_PACK, packUnits(sys.getI64(this.state + ARGS + 8 * M_OUTPUTS)));
+    }
+
+    pub func packMany(matrices: PackList): void {
+        this.setArg(0, matrices.unitsAt());
+        this.run(JOB_PACK_MANY, matrices.units());
     }
 
     ## y[t] = the RMS norm of x[t], for rows of `n` values

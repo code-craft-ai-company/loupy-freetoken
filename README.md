@@ -74,9 +74,17 @@ same model and prompt:
 | each further token | 52-54 ms | 50-51 ms | 43-50 ms | 45-49 ms | 42-44 ms |
 | memory, without the mapped file | 1.27 GiB | 0.87 GiB | 0.75 GiB | 0.62 GiB | 0.53 GiB |
 
-Qwen3-30B-A3B in Q4_K_M, a file of 17.3 GiB, runs on the same machine with 15.7 GiB of memory: some 400 ms a token, and
-25 s for a first prompt of 23 tokens, which has to read and pack its experts. The expert cache held 2784 of the
-6144 experts, and the process used 8.8 GiB besides the mapped file.
+Qwen3-30B-A3B in Q4_K_M, a file of 17.3 GiB, runs on the same machine with 15.7 GiB of memory. The expert cache holds
+3888 of the 6144 experts, and the rest is read from the disk (0.57 GiB/s) when it is needed. The time to the first token,
+of a server that was idle for 25 s after its start:
+
+| prompt | 18 tokens | then 340 tokens | then 1035 tokens |
+| --- | --- | --- | --- |
+| first token after | 5.3-5.6 s | 11-12 s | 23 s |
+
+Each further token takes 300-500 ms. Right after the start, before the server has loaded experts ahead, the first prompt
+of 18 tokens takes 14 s. The process uses 12.2 GiB besides the mapped file; `--moe-cache-mem` sets another size for the
+expert cache. Short prompts wait for the disk, long ones for the arithmetic.
 
 ## Testing
 
