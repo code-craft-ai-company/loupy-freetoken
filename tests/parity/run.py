@@ -117,6 +117,19 @@ def check_chat(model: Path, tmp: Path, port: Path | None = None) -> None:
     report(f"chat template: {len(requests)} requests", wrong)
 
 
+def check_curves() -> None:
+    wrong: dict[int, list[str]] = {}
+    for line in probe("curves"):
+        level, n, spread, *errors = line.split()
+        bad = wrong.setdefault(int(level), [])
+        # the difference to the largest value, here up to 75, is rounded to 2^-24 of itself: 4e-6 in the exponent
+        for name, limit, e in zip(["softmax", "silu"], [6e-6, 1e-6], map(float, errors), strict=True):
+            if not e < limit:
+                bad.append(f"{name} of {n} values up to {spread}: error {e}")
+    for level, bad in wrong.items():
+        report(f"softmax and silu with {LEVELS[level]}", bad)
+
+
 def check_sampler(tmp: Path) -> None:
     n, draws = 50, 200000
     logits = torch.randn(n, generator=torch.Generator().manual_seed(5)) * 2
@@ -245,6 +258,7 @@ def main() -> None:
         parts = sys.argv[2:] or ["products", "text", "sampler", "moe", "dense", "quantized", "long"]
         if "products" in parts:
             check_products()
+            check_curves()
         if "text" in parts:
             check_tokenizer(dense, tmp)
             check_chat(dense, tmp)

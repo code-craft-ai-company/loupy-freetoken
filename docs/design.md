@@ -26,6 +26,8 @@ Tensors are raw addresses, not Loup objects. Every heavy product has the shape
 - **Layout.** A weight matrix is packed in blocks of 64 outputs, `[input][output]`, the order in which a tile reads it.
   bf16 weights stay bf16 and are widened to float32 a part of a block at a time, once for up to 48 tokens. A KV page
   has 64 positions and stores its keys as `[dim][position]`, so attention needs no packing.
+- **Attention in batches.** At some thousand tokens the keys and values of one head do not fit in the L2 cache. 96
+  queries go through them together, a page at a time, so a page is read from memory once for 16 tiles.
 - **Quantised weights** keep the codes and scales of the checkpoint, in the same blocks of 64 outputs: a group of
   inputs is a head with the scales of the 64 outputs and then a row of 64 codes for each input. `kernel/quant.lphc`
   packs them and expands a part at a time to float32, like bf16, and the tiles do the rest. Codes take 4, 6 or 8 bits;
@@ -35,7 +37,9 @@ Tensors are raw addresses, not Loup objects. Every heavy product has the shape
 - **Results.** A tile adds the products of a sum in the order of the inputs, so a row does not depend on the number of
   threads or on the rows computed with it. It does depend on the instructions: FMA rounds once where plain loops round
   twice.
-- **Everything else** (norms, rotary embedding, softmax, the activation) is plain Loup that clang vectorises. That needs
+- **The exponential** of the softmax and the activation is inline assembly too, also by `tools/make_tiles.py`, for the
+  same reason as the expansion: the plain loop took 13 cycles a value.
+- **Everything else** (norms, rotary embedding) is plain Loup that clang vectorises. That needs
   clang's `-O3`: `loup build` hands its LLVM IR to `loup-llbe`, which does not vectorise, so `tools/build.sh` runs the
   two steps itself. These steps run on all threads as well; one thread doing them alone would hold up the rest.
 

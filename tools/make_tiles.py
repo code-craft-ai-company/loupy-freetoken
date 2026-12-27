@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Write source/kernel/tiles.lphc, the register tiles of the matrix product: tools/make_tiles.py
+"""Write source/kernel/tiles.lphc, the register tiles of the matrix product and the exponential: tools/make_tiles.py
 
 A tile is y[t][j] += sum over i of x[t][i] * w[i][j] for a few rows t and the columns j that fit in vector registers.
 The sums stay in registers over all i. Loup has no vector types, so the tiles are inline assembly; there is one a
 number of rows and instruction set, and they differ only in the names of registers.
 """
 
+import struct
 from pathlib import Path
 
 ROWS = 6
@@ -16,6 +17,9 @@ HEAD = '''@mode(host.native)
 # Register tiles: y[t][j] += sum over i < k of x[t][i] * w[i][j], all float32, with strides in bytes. A tile adds the
 # products of a sum in the order of i, each with one rounding (FMA), so a result does not depend on how rows are grouped
 # into tiles. AVX-512 tiles have 64 columns; AVX2 tiles have 64 for one row and 16 for more.
+#
+# After them the inner loop of the softmax and of the activation, as in `expStrip` of kernel/ops: x = n ln 2 + r, a
+# polynomial gives e^r, and 2^n goes into the exponent.
 '''
 
 
@@ -78,7 +82,88 @@ def dispatch(name: str, prefix: str) -> str:
     return out + "\n}\n"
 
 
+def loop(name: str, comment: str, parameters: str, inputs: str, code: list[str], prefix: str, used: int, other: str) -> str:
+    lines = "\n".join(f'        "{c}\\n"' for c in [*code, "vzeroupper"])
+    names, line = [], "       "
+    for c in [*other.split(), "memory", "cc"] + [f"{prefix}mm{n}" for n in range(used)]:
+        if len(line) + len(c) > 112:
+            names.append(line)
+            line = "       "
+        line += f' "{c}",'
+    names.append(line.rstrip(","))
+    listed = "\n".join(names).lstrip()
+    return f'''
+{comment}
+@unsafe("the memory belongs to the caller; the processor has the instructions")
+pub func {name}({parameters}): void {{
+    asm {{
+{lines}
+        in: {inputs}
+        clobbers: [{listed}]
+    }}
+}}
+'''
+
+
+def exponential(name: str, prefix: str, lanes: int) -> str:
+    size, word, half = 4 * lanes, f"{prefix}mmword ptr", {"z": "y", "y": "x"}[prefix]
+    wide = prefix == "z"
+    r = lambda n: f"{prefix}mm{n}"  # noqa: E731
+    constants = [-87.0, 88.0, 1.4426950408889634, 0.693359375, -0.000212194440,
+                 0.0013888889, 0.0083333333, 0.0416666667, 0.1666666667, 0.5, 1.0]
+    # they pass through `sums`, which is written at the end
+    code = []
+    for i, c in enumerate(constants):
+        code += [f"mov dword ptr [rdx + {4 * i}], {struct.unpack('<I', struct.pack('<f', c))[0]}"]
+    at = lambda i: f"dword ptr [rdx + {4 * i}]"  # noqa: E731
+    first = 5
+    for i in range(len(constants)):
+        code += [f"vbroadcastss {r(first + i)}, {at(i)}"]
+    low, high, per, log_high, log_low, c6, c5, c4, c3, c2, one = (r(first + i) for i in range(11))
+    code += ["2:", f"vmovups {r(0)}, {word} [rdi]"]
+    # x = (x - top) * factor
+    many = "{1to16}" if wide else ""
+    if wide:
+        code += [f"vsubps {r(0)}, {r(0)}, dword ptr [rsi]{many}", f"vmulps {r(0)}, {r(0)}, dword ptr [rsi + 4]{many}"]
+    else:
+        code += [f"vbroadcastss {r(1)}, dword ptr [rsi]", f"vsubps {r(0)}, {r(0)}, {r(1)}",
+                 f"vbroadcastss {r(1)}, dword ptr [rsi + 4]", f"vmulps {r(0)}, {r(0)}, {r(1)}"]
+    code += [f"vmaxps {r(0)}, {r(0)}, {low}", f"vminps {r(0)}, {r(0)}, {high}", f"vmulps {r(1)}, {r(0)}, {per}",
+             f"{'vrndscaleps' if wide else 'vroundps'} {r(1)}, {r(1)}, 8",
+             f"vfnmadd231ps {r(0)}, {r(1)}, {log_high}", f"vfnmadd231ps {r(0)}, {r(1)}, {log_low}",
+             f"vmovaps {r(2)}, {c6}"]
+    code += [f"vfmadd213ps {r(2)}, {r(0)}, {c}" for c in (c5, c4, c3, c2, one, one)]
+    if wide:
+        code += [f"vscalefps {r(2)}, {r(2)}, {r(1)}"]
+    else:
+        code += [f"vcvtps2dq {r(1)}, {r(1)}", f"vpslld {r(1)}, {r(1)}, 23", f"vpaddd {r(2)}, {r(2)}, {r(1)}"]
+    code += [f"vmovups {word} [rdi], {r(2)}"]
+    # the sums, in 64 bits
+    code += [f"vcvtps2pd {r(0)}, {half}mm2", f"vaddpd {r(3)}, {r(3)}, {r(0)}",
+             f"{'vextractf64x4' if wide else 'vextractf128'} {half}mm1, {r(2)}, 1", f"vcvtps2pd {r(1)}, {half}mm1",
+             f"vaddpd {r(4)}, {r(4)}, {r(1)}", f"add rdi, {size}", "dec rcx", "jnz 2b",
+             f"vmovupd {word} [rdx], {r(3)}", f"vmovupd {word} [rdx + {size}], {r(4)}"]
+    zero = "vpxorq" if wide else "vpxor"
+    code = [f"{zero} {r(3)}, {r(3)}, {r(3)}", f"{zero} {r(4)}, {r(4)}, {r(4)}"] + code
+    return loop(name, f"## x = e^((x - shift[0]) * shift[1]) for `n` > 0 vectors of {lanes} float32 values. `sums`: 128 bytes, which then\n"
+                f"## begin with {lanes} float64 values that add up to the sum.", "n: int, x: int, shift: int, sums: int",
+                '"rdi" = x, "rsi" = shift, "rdx" = sums, "rcx" = n', code, prefix, 16, "")
+
+
+def largest(name: str, prefix: str, lanes: int) -> str:
+    size, word = 4 * lanes, f"{prefix}mmword ptr"
+    code = [f"vmovups {prefix}mm{v}, {word} [rdi + {v * size}]" for v in range(4)] + ["2:"]
+    code += [f"vmaxps {prefix}mm{v}, {prefix}mm{v}, {word} [rdi + {v * size}]" for v in range(4)]
+    code += [f"add rdi, {4 * size}", "dec rcx", "jnz 2b"]
+    code += [f"vmaxps {prefix}mm{v}, {prefix}mm{v}, {prefix}mm{v + 2}" for v in range(2)]
+    code += [f"vmaxps {prefix}mm0, {prefix}mm0, {prefix}mm1", f"vmovups {word} [rdx], {prefix}mm0"]
+    return loop(name, f"## The largest of `n` > 0 groups of {4 * lanes} float32 values is among the {lanes} that this writes to `top`.",
+                "n: int, x: int, top: int", '"rdi" = x, "rdx" = top, "rcx" = n', code, prefix, 4, "")
+
+
 text = HEAD
 text += "".join(tile("z", 16, 4, t) for t in range(1, ROWS + 1)) + dispatch("tileAvx512", "512")
 text += tile("y", 8, 8, 1) + "".join(tile("y", 8, 2, t) for t in range(2, ROWS + 1)) + dispatch("tileAvx2", "2")
+text += exponential("expAvx512", "z", 16) + exponential("expAvx2", "y", 8)
+text += largest("largestAvx512", "z", 16) + largest("largestAvx2", "y", 8)
 Path(__file__).resolve().parents[1].joinpath("source/kernel/tiles.lphc").write_text(text)
