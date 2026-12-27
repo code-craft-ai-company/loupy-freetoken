@@ -10,10 +10,10 @@
 import platform.sys as sys;
 from platform.threads import (atomicAdd, atomicLoad, futexSleep, futexWakeAll, spinPause);
 from platform.cpu import (cpuLevel);
-from kernel.attention import (attentionTile, headRow);
+from kernel.attention import (attentionBatch, attentionScratch, headRow);
 from kernel.mixture import (X_COUNT, X_TOKENS, blendToken, gatherRow, routeToken);
 from kernel.quant import (M_OUTPUTS, M_WORDS);
-from kernel.ops import (BLOCK, PRODUCT_SCRATCH, TILE, addScaled, copyFloats, packBlock, packedBlocks, multiplyBlock,
+from kernel.ops import (PRODUCT_SCRATCH, addScaled, copyFloats, packBlock, packedBlocks, multiplyBlock,
     gateSilu, rmsNorm);
 
 pub const JOB_PACK: int = 1;
@@ -60,7 +60,7 @@ func rowOfJob(state: int, job: int, t: int, scratch: int): void {
         return;
     }
     if (job == JOB_ROUTE) {
-        routeToken(state + ARGS, t, scratch);
+        routeToken(sys.getI64(state + LEVEL), state + ARGS, t, scratch);
         return;
     }
     if (job == JOB_GATHER) {
@@ -98,7 +98,7 @@ func runUnit(state: int, job: int, unit: int, scratch: int): void {
             b = b + 1;
         }
     } else if (job == JOB_ATTENTION) {
-        attentionTile(level, state + ARGS, unit, scratch);
+        attentionBatch(level, state + ARGS, unit, scratch);
     } else if (job == JOB_NORM or job == JOB_ADD or job == JOB_HEADS or job >= JOB_ROUTE) {
         # argument 0 is the number of rows, but for JOB_GATHER
         var t = unit * ROW_GROUP;
@@ -110,7 +110,7 @@ func runUnit(state: int, job: int, unit: int, scratch: int): void {
         }
     } else if (job == JOB_SILU) {
         let stride = 4 * arg(state, 1);
-        gateSilu(arg(state, 0), arg(state, 2) + unit * stride, arg(state, 3) + unit * stride, scratch);
+        gateSilu(level, arg(state, 0), arg(state, 2) + unit * stride, arg(state, 3) + unit * stride, scratch);
     } else if (job == JOB_PACK) {
         packGroup(state + ARGS, arg(state, M_WORDS), PACK_GROUP * unit, scratch);
     } else if (job == JOB_PACK_MANY) {
@@ -214,7 +214,7 @@ pub class Pool {
     new(threads: int, longest: int, level: int) {
         this.threads = threads;
         this.state = sys.pagesAlloc(4096);
-        let each = 4 * (PRODUCT_SCRATCH + TILE * (longest + BLOCK) + 4096);
+        let each = 4 * (PRODUCT_SCRATCH + attentionScratch(longest) + 4096);
         let best = cpuLevel();
         sys.putI64(this.state + LEVEL, if (level < 0 or level > best) { best } else { level });
         this.scratch = sys.pagesAlloc(each * threads);

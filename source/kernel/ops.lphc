@@ -11,7 +11,7 @@ from core.math import (sqrt);
 import platform.sys as sys;
 from kernel.quant import (expandRows, isQuantized, packQuant, quantBlockBytes, F_F32, M_ADDRESS, M_FORMAT,
     M_INPUTS, M_OUTPUTS);
-from kernel.tiles import (tileAvx512, tileAvx2);
+from kernel.tiles import (expAvx2, expAvx512, largestAvx2, largestAvx512, tileAvx512, tileAvx2);
 from platform.cpu import (LEVEL_AVX2, LEVEL_AVX512);
 
 ## Output columns of one block of a packed matrix: the columns of a tile.
@@ -337,7 +337,8 @@ pub const EXP_SCRATCH: int = 512;
 ##
 ## The `exp` of core.math is a call per value, which was most of the time of a long prompt. Here x = n ln 2 + r; a
 ## polynomial gives e^r, and 2^n is made from its bits. Loup has no cast between a float and its bits, so they pass
-## through memory: three loops, all of which clang vectorises.
+## through memory. The processors that tiles are for run expAvx512 or expAvx2 of kernel/tiles instead, and this only for
+## the last values of a row.
 func expStrip(n: int, x: int, scratch: int): void {
     @unsafe("overlay: n float32 values")
     var xx: buffer[float32, 1073741824] = x;
@@ -382,55 +383,97 @@ func expStrip(n: int, x: int, scratch: int): void {
     }
 }
 
-## The softmax of `n` values, in place. `scratch`: EXP_SCRATCH float32 values.
-pub func softmax(n: int, x: int, scratch: int): void {
+## x[j] = e^((x[j] - top) * factor); the sum of the results. `scratch`: EXP_SCRATCH float32 values.
+func expShifted(level: int, n: int, x: int, top: float32, factor: float32, scratch: int): float {
+    @unsafe("overlay: the half of the scratch that expStrip does not use; expAvx512 and expAvx2 write the first 16")
+    var sums: buffer[float, 32] = scratch + 4 * STRIP;
+    let lanes = if (level >= LEVEL_AVX512) { 16 } else if (level >= LEVEL_AVX2) { 8 } else { 1 };
+    let whole = if (lanes > 1) { n / lanes * lanes } else { 0 };
+    var sum = 0.0;
+    if (whole > 0) {
+        let shift = scratch + 4 * STRIP + 128;
+        sys.putF32(shift, top);
+        sys.putF32(shift + 4, factor);
+        if (level >= LEVEL_AVX512) {
+            expAvx512(whole / 16, x, shift, scratch + 4 * STRIP);
+        } else {
+            expAvx2(whole / 8, x, shift, scratch + 4 * STRIP);
+        }
+        var l = 0;
+        while (l < lanes) {
+            sum = sum + sums[l];
+            l = l + 1;
+        }
+    }
+    @unsafe("overlay: n float32 values")
+    var xx: buffer[float32, 1073741824] = x;
+    var i = whole;
+    while (i < n) {
+        let end = if (n - i < STRIP) { n } else { i + STRIP };
+        var j = i;
+        while (j < end) {
+            xx[j] = (xx[j] - top) * factor;
+            j = j + 1;
+        }
+        expStrip(end - i, x + 4 * i, scratch);
+        j = i;
+        while (j < end) {
+            sum = sum + (xx[j] as float);
+            j = j + 1;
+        }
+        i = end;
+    }
+    return sum;
+}
+
+## The largest of `n` values. `scratch`: 16 float32 values.
+func largest(level: int, n: int, x: int, scratch: int): float32 {
     @unsafe("overlay: n float32 values")
     var xx: buffer[float32, 1073741824] = x;
     var top = xx[0];
-    var j = 1;
+    let group = if (level >= LEVEL_AVX512) { 64 } else { 32 };
+    let whole = if (level >= LEVEL_AVX2) { n / group * group } else { 0 };
+    var j = 0;
+    if (whole > 0) {
+        if (level >= LEVEL_AVX512) {
+            largestAvx512(whole / group, x, scratch);
+        } else {
+            largestAvx2(whole / group, x, scratch);
+        }
+        @unsafe("overlay: a quarter of a group")
+        var some: buffer[float32, 16] = scratch;
+        while (j < group / 4) {
+            top = if (some[j] > top) { some[j] } else { top };
+            j = j + 1;
+        }
+    }
+    j = whole;
     while (j < n) {
         let v = xx[j];
         top = if (v > top) { v } else { top };
         j = j + 1;
     }
-    j = 0;
-    while (j < n) {
-        xx[j] = xx[j] - top;
-        j = j + 1;
-    }
-    var i = 0;
-    while (i < n) {
-        expStrip(if (n - i < STRIP) { n - i } else { STRIP }, x + 4 * i, scratch);
-        i = i + STRIP;
-    }
-    var s0 = 0.0;
-    var s1 = 0.0;
-    var s2 = 0.0;
-    var s3 = 0.0;
-    j = 0;
-    while (j + 4 <= n) {
-        s0 = s0 + (xx[j] as float);
-        s1 = s1 + (xx[j + 1] as float);
-        s2 = s2 + (xx[j + 2] as float);
-        s3 = s3 + (xx[j + 3] as float);
-        j = j + 4;
-    }
-    while (j < n) {
-        s0 = s0 + (xx[j] as float);
-        j = j + 1;
-    }
-    let scale = (1.0 / ((s0 + s1) + (s2 + s3))) as float32;
-    j = 0;
+    return top;
+}
+
+## The softmax of `n` values times `factor` > 0, in place. `scratch`: EXP_SCRATCH float32 values.
+pub func softmax(level: int, n: int, x: int, factor: float32, scratch: int): void {
+    let sum = expShifted(level, n, x, largest(level, n, x, scratch), factor, scratch);
+    let scale = (1.0 / sum) as float32;
+    @unsafe("overlay: n float32 values")
+    var xx: buffer[float32, 1073741824] = x;
+    var j = 0;
     while (j < n) {
         xx[j] = xx[j] * scale;
         j = j + 1;
     }
 }
 
-## The gated activation of an MLP: up[j] *= silu(gate[j]), silu(v) = v / (1 + e^-v). `scratch`: EXP_SCRATCH values.
-pub func gateSilu(n: int, up: int, gate: int, scratch: int): void {
+## The gated activation of an MLP: up[j] *= silu(gate[j]), silu(v) = v / (1 + e^-v). `scratch`:
+## EXP_SCRATCH values and STRIP more.
+pub func gateSilu(level: int, n: int, up: int, gate: int, scratch: int): void {
     @unsafe("overlay: STRIP float32 values of scratch")
-    var e: buffer[float32, 256] = scratch + 4 * STRIP;
+    var e: buffer[float32, 256] = scratch + 4 * EXP_SCRATCH;
     let one = 1.0 as float32;
     var i = 0;
     while (i < n) {
@@ -441,10 +484,10 @@ pub func gateSilu(n: int, up: int, gate: int, scratch: int): void {
         var g: buffer[float32, 1073741824] = gate + 4 * i;
         var j = 0;
         while (j < count) {
-            e[j] = -g[j];
+            e[j] = g[j];
             j = j + 1;
         }
-        expStrip(count, scratch + 4 * STRIP, scratch);
+        expShifted(level, count, scratch + 4 * EXP_SCRATCH, 0.0 as float32, -1.0 as float32, scratch);
         j = 0;
         while (j < count) {
             u[j] = u[j] * (g[j] / (one + e[j]));

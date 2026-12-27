@@ -36,11 +36,11 @@ func arg(args: int, i: int): int {
 }
 
 ## Choose the experts of token `t`.
-pub func routeToken(args: int, t: int, scratch: int): void {
+pub func routeToken(level: int, args: int, t: int, scratch: int): void {
     let n = arg(args, X_EXPERTS);
     let top = arg(args, X_TOP);
     let row = arg(args, X_SCORES) + 4 * t * arg(args, X_SCORE_STRIDE);
-    softmax(n, row, scratch);
+    softmax(level, n, row, 1.0 as float32, scratch);
     pickTop(n, top, row, arg(args, X_PICKS) + 8 * t * top, arg(args, X_WEIGHTS) + 4 * t * top,
         arg(args, X_NORMALIZE) != 0);
 }

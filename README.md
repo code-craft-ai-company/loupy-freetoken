@@ -95,7 +95,11 @@ and leaves room for 3264 of the 6144 experts:
 | next request, which repeats all but some 130 tokens | 11 s | 16 s |
 | each further token | 0.6 s | 0.8 s |
 
-From some thousand tokens on, most of the time goes into attention, whose work grows with the square of the length.
+From some thousand tokens on, most of the time goes into attention, whose work grows with the square of the length. The
+table is from before attention took its queries in batches (docs/design.md). That halves its time: on a slower day of the
+same kind of machine a prompt of 12,736 tokens went from 25 to 15 minutes, and one of 3,911 tokens stayed at 3, most of
+which was the disk. On Qwen3-0.6B, 11,396 tokens went from 243 to 142 s. (Measured with
+batches of 48 queries; the 96 used now were a little faster in a benchmark of attention alone.)
 
 ## Testing
 
