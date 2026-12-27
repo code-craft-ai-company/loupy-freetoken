@@ -342,9 +342,11 @@ func weights(directory: string, file: string, level: int): void {
     }
 }
 
-func generate(directory: string, file: string, threads: int, slots: int, chunk: int, most: int, level: int): void {
+func generate(directory: string, file: string, threads: int, slots: int, chunk: int, most: int, level: int,
+    context: int): void {
     let args = EngineArgs();
     safe {
+        args.context = context;
         args.threads = threads;
         args.level = level;
         args.expertSlots = slots;
@@ -369,7 +371,7 @@ func generate(directory: string, file: string, threads: int, slots: int, chunk: 
         safe {
             # as a server between two requests
             engine.loadAhead();
-            engine.start(prompt, params);
+            engine.start(prompt, params, -1);
             out.push(engine.cachedTokens);
             while (true) {
                 let t = engine.next();
@@ -435,7 +437,7 @@ func main(): int {
     } else if (what == "sample") {
         sample(a[1], a[2].toInt(), float.parse(a[3]), a[4].toInt(), float.parse(a[5]));
     } else {
-        generate(a[1], a[2], a[3].toInt(), a[4].toInt(), a[5].toInt(), a[6].toInt(), a[7].toInt());
+        generate(a[1], a[2], a[3].toInt(), a[4].toInt(), a[5].toInt(), a[6].toInt(), a[7].toInt(), a[8].toInt());
     }
     exit(0);
     return 0;

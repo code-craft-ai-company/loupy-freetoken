@@ -18,7 +18,7 @@ torch.manual_seed(7)
 config = Qwen3MoeConfig(
     vocab_size=151936, hidden_size=72, intermediate_size=200, num_hidden_layers=4, num_attention_heads=6,
     num_key_value_heads=2, head_dim=20, num_experts=12, num_experts_per_tok=3, moe_intermediate_size=600,
-    norm_topk_prob=True, decoder_sparse_step=1, mlp_only_layers=[1], max_position_embeddings=2048,
+    norm_topk_prob=True, decoder_sparse_step=1, mlp_only_layers=[1], max_position_embeddings=16384,
     rope_theta=1000000.0, tie_word_embeddings=False, initializer_range=0.2, eos_token_id=151645, bos_token_id=151643,
 )
 model = Qwen3MoeForCausalLM(config).to(getattr(torch, sys.argv[3] if len(sys.argv) > 3 else "bfloat16"))

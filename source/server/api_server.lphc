@@ -6,7 +6,7 @@
 
 import platform.sys as sys;
 import system.time as clock;
-from engine.engine import (Engine, RequestError);
+from engine.engine import (ClientGone, Engine, RequestError);
 from engine.sample import (SamplingParams);
 from models.model_files import (ModelFiles);
 from server.http import (HttpError, HttpRequest, beginEvents, sendBytes, sendJson);
@@ -21,9 +21,6 @@ from utils.writer import (Writer);
 
 ## Seconds that a client may stay silent, or not read its answer.
 const CLIENT_SECONDS: int = 10;
-
-## Raised in the middle of an answer to end it: there is nobody to read the rest.
-class ClientGone : Exception {}
 
 pub class ApiServer {
     let engine: Engine;
@@ -78,7 +75,8 @@ pub class ApiServer {
         } catch (ChatError as e) {
             sendError(fd, 400, e.message);
         } catch (ClientGone as e) {
-            printErr("the client closed the connection before its answer was complete");
+            let detail = if (e.message == "") { "" } else { ": " + e.message };
+            printErr("the client closed the connection before its answer was complete" + detail);
         } catch (Exception as e) {
             # one failed request must not end the server
             printErr(i"error: {$ e.message $}");
@@ -173,7 +171,7 @@ pub class ApiServer {
         var reason = "stop";
         try {
             safe {
-                this.engine.start(ids, params);
+                this.engine.start(ids, params, fd);
                 answer.begin();
                 while (not text.stopped) {
                     let token = this.engine.next();

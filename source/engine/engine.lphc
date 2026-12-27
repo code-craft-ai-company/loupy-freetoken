@@ -22,6 +22,9 @@ const MOE_CHUNK: int = 2048;
 
 pub class RequestError : Exception {}
 
+## Raised in the middle of an answer to end it: there is nobody to read the rest.
+pub class ClientGone : Exception {}
+
 pub class EngineArgs {
     pub var threads: int = 1;
     ## The vector instructions to use, as in platform/cpu.lphc; -1 for the best.
@@ -53,6 +56,7 @@ pub class Engine {
     var produced: int = 0;
     var active: bool = false;
     var params: SamplingParams = SamplingParams();
+    var client: int = -1;
     ## Of the running or the last request.
     pub var promptTokens: int = 0;
     pub var cachedTokens: int = 0;
@@ -96,8 +100,9 @@ pub class Engine {
         return this.model.loadAhead();
     }
 
-    ## Begin a request. Throws RequestError when the prompt does not fit.
-    pub modifier func start(prompt: list[int], params: SamplingParams): void {
+    ## Begin a request. Throws RequestError when the prompt does not fit. `client`: the socket of whoever asked, or -1;
+    ## when the other side closes it, `next` throws ClientGone.
+    pub modifier func start(prompt: list[int], params: SamplingParams, client: int): void {
         this.finish();
         if (prompt.len() == 0) {
             throw RequestError("the prompt is empty");
@@ -113,6 +118,7 @@ pub class Engine {
         }
         this.ids = prompt;
         this.params = params;
+        this.client = client;
         this.produced = 0;
         this.promptTokens = prompt.len();
         this.finishReason = "";
@@ -187,7 +193,7 @@ pub class Engine {
         this.held = [];
     }
 
-    ## Run every token that has no KV yet.
+    ## Run every token that has no KV yet. What the passes before a ClientGone computed counts as computed.
     modifier func advance(): void {
         let total = this.ids.len();
         while (this.computed < total) {
@@ -206,7 +212,10 @@ pub class Engine {
                 sys.putI64(this.idRow + 8 * i, this.ids[this.computed + i]);
                 i = i + 1;
             }
-            this.model.forward(this.idRow, count, this.computed, this.pageTable, this.computed + count == total);
+            let last = this.computed + count == total;
+            if (not this.model.forward(this.idRow, count, this.computed, this.pageTable, last, this.client)) {
+                throw ClientGone(i"{$ this.computed $} of {$ total $} tokens were read");
+            }
             this.computed = this.computed + count;
         }
     }

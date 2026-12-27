@@ -312,7 +312,7 @@ func generate(args: list[string]): void {
     let engine = openEngine(o, files);
     let text = TextStream(tokenizer, []);
     safe {
-        engine.start(tokenizer.encode(prompt), p);
+        engine.start(tokenizer.encode(prompt), p, -1);
         while (true) {
             let token = engine.next();
             if (token < 0) {

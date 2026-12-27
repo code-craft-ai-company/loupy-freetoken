@@ -6,6 +6,7 @@ import json
 import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -218,21 +219,68 @@ def run(pid: int) -> None:
     check("memory stays level over 160 requests", grown < 400, f"{grown} KiB")
 
 
-with socket.socket() as probe:
-    probe.bind(("127.0.0.1", 0))
-    PORT = probe.getsockname()[1]
-server = subprocess.Popen([FT, "serve", "--model", sys.argv[1], "--port", str(PORT), "--served-model-name", "tiny",
-                           "--max-seq-len-override", "512"], stderr=subprocess.PIPE, text=True)
-try:
-    for line in server.stderr:
-        if "ready" in line:
-            break
-    # keep the pipe empty
-    import threading
-    threading.Thread(target=lambda: [None for _ in server.stderr], daemon=True).start()
-    run(server.pid)
-    check("the server still runs", server.poll() is None)
-finally:
-    server.kill()
+def abandon(body: dict, seconds: float) -> float:
+    """Leave after some seconds; how long the server then takes to answer someone else."""
+    data = json.dumps({"model": "m", "temperature": 0, **body}).encode()
+    c = socket.create_connection(("127.0.0.1", PORT))
+    c.sendall(b"POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % len(data) + data)
+    time.sleep(seconds)
+    c.close()
+    start = time.time()
+    call("GET", "/health")
+    return time.time() - start
+
+
+def run_long(pid: int) -> str:
+    """Clients that leave while a long prompt is read. Returns the answer to it."""
+    ask = {"prompt": "".join(f"Line {i}: the number is {i * 7919 % 1000}.\n" for i in range(160)) + "Line", "max_tokens": 16}
+    for stream in (True, False):
+        waited = abandon({**ask, "prompt": ("" if stream else "A list.\n") + ask["prompt"], "stream": stream}, 1.5)
+        check(f"client left while its prompt was read, stream {stream}", waited < 1.5, waited)
+    s, a = post("/v1/completions", **ask)
+    cached = a["usage"].get("prompt_tokens_details", {}).get("cached_tokens", 0)
+    if PASS == "4096":
+        check("nothing stays of a pass that was not finished", s == 200 and cached == 0, a)
+    else:
+        check("the next request goes on where reading ended", s == 200 and 0 < cached < 1900 and cached % 64 == 0, a)
+    if PASS == "256":
+        # two prompts without a common beginning use every KV page, which is only counted then
+        for i in range(2):
+            post("/v1/completions", prompt=f"{i} " * 1200, max_tokens=1)
+        for i in range(16):
+            if i == 4:
+                before = resident(pid)
+            abandon({**ask, "prompt": f"{i} " + ask["prompt"]}, 0.6)
+        grown = resident(pid) - before
+        check("memory stays level when clients leave", grown < 400, f"{grown} KiB")
+    return a["choices"][0]["text"]
+
+
+def serve(test, *options: str):
+    global PORT
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        PORT = probe.getsockname()[1]
+    server = subprocess.Popen([FT, "serve", "--model", sys.argv[1], "--port", str(PORT), "--served-model-name", "tiny",
+                               *options], stderr=subprocess.PIPE, text=True)
+    try:
+        for line in server.stderr:
+            if "ready" in line:
+                break
+        # keep the pipe empty
+        threading.Thread(target=lambda: [None for _ in server.stderr], daemon=True).start()
+        seen = test(server.pid)
+        check("the server still runs", server.poll() is None)
+        return seen
+    finally:
+        server.kill()
+        server.wait()
+
+
+serve(run, "--max-seq-len-override", "512")
+answers = []
+for PASS in ("4096", "256"):
+    answers.append(serve(run_long, "--max-seq-len-override", "4096", "--max-prefill-length", PASS))
+check("the same answer after a prompt was abandoned in either way", answers[0] == answers[1], answers)
 print("failed" if failures else "all passed")
 sys.exit(1 if failures else 0)

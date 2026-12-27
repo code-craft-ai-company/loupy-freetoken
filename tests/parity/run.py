@@ -2,7 +2,7 @@
 """Compare the port with Hugging Face transformers and tokenizers: tests/parity/run.py QWEN3_DIR [PART]...
 
 QWEN3_DIR is a dense Qwen3 checkpoint, for example Qwen/Qwen3-0.6B. The MoE cases use a small random model that
-make_moe.py writes. PART is products, text, sampler, moe, dense or quantized, or one kind of make_quantized.py;
+make_moe.py writes. PART is products, text, sampler, moe, dense, quantized or long, or one kind of make_quantized.py;
 all by default.
 Needs torch, transformers, tokenizers, jinja2 and gguf, and `tools/build.sh tests/parity/probe.lphc
 build/probe` first.
@@ -139,13 +139,17 @@ def check_sampler(tmp: Path) -> None:
         report(f"sampler: temperature {temperature}, top-k {k}, top-p {p}", wrong)
 
 
-def answers(model: Path, prompts: list[list[int]], count: int) -> list[tuple[list[int], list[float]]]:
+def answers(model: Path, prompts: list[list[int]], count: int, attention: str = "eager") -> list[tuple[list[int], list[float]]]:
     """Greedy answers of the reference in float32, and by how much each token beat the next one."""
-    net = AutoModelForCausalLM.from_pretrained(model, dtype=torch.float32, attn_implementation="eager").eval()
+    net = AutoModelForCausalLM.from_pretrained(model, dtype=torch.float32, attn_implementation=attention).eval()
     out = []
     for prompt in prompts:
         ids, margins, cache, feed = [], [], None, torch.tensor([prompt])
         with torch.no_grad():
+            # in parts, since a matrix of tokens by tokens takes too much memory for a long prompt
+            for at in range(0, len(prompt) - 1024, 1024):
+                cache = net(feed[:, at:at + 1024], past_key_values=cache, use_cache=True, logits_to_keep=1).past_key_values
+            feed = feed[:, cache.get_seq_length() if cache else 0:]
             for _ in range(count):
                 step = net(feed, past_key_values=cache, use_cache=True)
                 cache = step.past_key_values
@@ -172,11 +176,11 @@ def check_products() -> None:
 
 
 def check_generation(name: str, model: Path, tmp: Path, prompts, count: int, settings,
-                     reference: Path | None = None) -> None:
+                     reference: Path | None = None, context: int = 4096) -> None:
     (tmp / "ids.json").write_text(json.dumps(prompts))
-    want = answers(reference or model, prompts, count)
+    want = answers(reference or model, prompts, count, "eager" if context <= 4096 else "sdpa")
     for threads, slots, chunk, level in settings:
-        got = probe("generate", model, tmp / "ids.json", threads, slots, chunk, count, level)
+        got = probe("generate", model, tmp / "ids.json", threads, slots, chunk, count, level, context)
         wrong, cached = [], []
         for i, (line, (ids, margins)) in enumerate(zip(got, want, strict=True)):
             first, *tokens = map(int, line.split())
@@ -238,7 +242,7 @@ def main() -> None:
     dense = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
-        parts = sys.argv[2:] or ["products", "text", "sampler", "moe", "dense", "quantized"]
+        parts = sys.argv[2:] or ["products", "text", "sampler", "moe", "dense", "quantized", "long"]
         if "products" in parts:
             check_products()
         if "text" in parts:
@@ -263,6 +267,18 @@ def main() -> None:
             text = tok.encode((ROOT / "LICENSE").read_text()).ids
             prompts = [tok.encode("The capital of France is").ids, text[:400], text[:330] + text[:30], text[200:1200]]
             check_generation("dense", dense, tmp, prompts, 24, [(4, 0, 256, -1), (3, 0, 100, 1), (4, 0, 300, 0)])
+        if "long" in parts:
+            tok = Tokenizer.from_file(str(dense / "tokenizer.json"))
+            text = tok.encode("\n".join(p.read_text() for p in sorted((ROOT / "source").rglob("*.lphc")))).ids
+            check_generation("long, dense", dense, tmp, [text[:12000], text[:11500] + text[20000:20900]], 24,
+                             [(4, 0, 0, -1), (4, 0, 2048, 1)], context=16384)
+            rng = random.Random(4)
+            long = [rng.randrange(1000, 100000) for _ in range(12000)]
+            moe = tmp / "long"
+            subprocess.run([sys.executable, Path(__file__).with_name("make_moe.py"), moe, dense, "bfloat16"],
+                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            check_generation("long, MoE", moe, tmp, [long, long[:11500] + long[:900]], 24,
+                             [(4, 0, 0, -1), (4, 20, 0, -1), (3, 7, 500, 0)], context=16384)
     print("failed" if failures else "all passed")
     sys.exit(1 if failures else 0)
 
