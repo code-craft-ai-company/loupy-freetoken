@@ -17,7 +17,7 @@ import platform.sys as sys;
 from engine.engine import (Engine, EngineArgs);
 from engine.sample import (Sampler, SamplingParams);
 from kernel.parallel import (Pool);
-from kernel.quant import (expandRows, isQuantized, F_BF16, F_F32, M_ADDRESS, M_FORMAT, M_INPUTS, M_OUTPUTS, M_WORDS);
+from kernel.quant import (expandRows, ggufRowBytes, isQuantized, F_BF16, F_F32, M_ADDRESS, M_FORMAT, M_INPUTS, M_OUTPUTS, M_WORDS);
 from kernel.ops import (BLOCK, gateSilu, softmax, widenBf16, PRODUCT_SCRATCH, alignedWidth, multiplyBlock, packBlock, packedBlocks, packedSize);
 from platform.cpu import (cpuLevel);
 from jinja.parser import (JinjaError, parseTemplate);
@@ -282,6 +282,58 @@ func products(): void {
     }
 }
 
+## For every level and type of GGUF files: how many of the 64 sums of one row differ, in any bit, from those of the same
+## row next to a second one, which other instructions compute.
+func rowsAlone(): void {
+    let inputs = 1024;
+    let x = sys.pagesAlloc(8 * inputs);
+    let alone = sys.pagesAlloc(512);
+    let both = sys.pagesAlloc(512);
+    let scratch = sys.pagesAlloc(4 * PRODUCT_SCRATCH);
+    let words = sys.pagesAlloc(8 * M_WORDS);
+    var seed = 5;
+    var i = 0;
+    while (i < 2 * inputs) {
+        seed = (seed * 1103515245 + 12345) % 2147483648;
+        sys.putF32(x + 4 * i, (seed / 65536 % 2001 - 1000) as float / 300.0);
+        i = i + 1;
+    }
+    var level = 0;
+    while (level <= cpuLevel()) {
+        for (format in [6, 7, 8, 9, 10, 11, 12, 13]) {
+            let size = 64 * ggufRowBytes(format, inputs);
+            let source = sys.pagesAlloc(size);
+            i = 0;
+            while (i < size) {
+                # without the upper two bits no half is too large, whichever bytes are one
+                seed = (seed * 1103515245 + 12345) % 2147483648;
+                sys.putU8(source + i, seed / 65536 % 64 + (if (i % 2 == 0) { seed / 4194304 % 4 * 64 } else { 0 }));
+                i = i + 1;
+            }
+            sys.putI64(words + 8 * M_FORMAT, format);
+            sys.putI64(words + 8 * M_ADDRESS, source);
+            sys.putI64(words + 8 * M_OUTPUTS, 64);
+            sys.putI64(words + 8 * M_INPUTS, inputs);
+            let packed = sys.pagesAlloc(packedSize(64, inputs, format));
+            packBlock(level, 0, words, packed, scratch);
+            multiplyBlock(level, 0, 1, inputs, x, inputs, alone, 64, packed, format, scratch);
+            multiplyBlock(level, 0, 2, inputs, x, inputs, both, 64, packed, format, scratch);
+            var wrong = 0;
+            var zero = 0;
+            i = 0;
+            while (i < 64) {
+                wrong = wrong + (if (sys.getU32(alone + 4 * i) != sys.getU32(both + 4 * i)) { 1 } else { 0 });
+                zero = zero + (if (sys.getF32(both + 4 * i) == 0.0) { 1 } else { 0 });
+                i = i + 1;
+            }
+            println(i"{$ level $} {$ format $} {$ wrong $} {$ zero $}");
+            sys.pagesFree(packed, packedSize(64, inputs, format));
+            sys.pagesFree(source, size);
+        }
+        level = level + 1;
+    }
+}
+
 ## For every level and many lengths: the largest relative error of the softmax and of the activation, against math in
 ## float64. The values reach beyond what the exponential of a float32 can hold.
 func curves(): void {
@@ -356,7 +408,7 @@ func larger(worst: float, error: float): float {
 ## [name, rows, columns].
 func weights(directory: string, file: string, level: int): void {
     let c: Checkpoint = openCheckpoint(opened(directory));
-    let pool = Pool(4, 64, -1);
+    let pool = Pool(4, 64, 64, -1);
     let scratch = sys.pagesAlloc(4 * PRODUCT_SCRATCH);
     let doc = jsonFile(file);
     var one = doc.firstOf(0);
@@ -510,6 +562,8 @@ func main(): int {
         if (a.len() > 5) {
             println(i"{$ sys.groupLeft(a[1], a[2], a[3], a[4], a[5].toInt()) $}");
         }
+    } else if (what == "alone") {
+        rowsAlone();
     } else if (what == "curves") {
         curves();
     } else if (what == "sample") {

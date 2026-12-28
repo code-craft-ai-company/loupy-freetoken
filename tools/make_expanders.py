@@ -21,7 +21,8 @@ KINDS = {"Nibbles": (32, False), "NibblesPlus": (32, True), "Sixes": (48, False)
 FP8 = {"c7f": 127, "c78": 120, "c80": 128, "bias": 120 << 23, "step": 1 << 23, "less": 0x3C800000}
 
 
-def expander(kind: str, wide: bool) -> str:
+def expander(kind: str, wide: bool, total: bool = False) -> str:
+    """With `total` the rows are not stored: each is multiplied by an element of x and added to the 64 sums at target."""
     row, plus = KINDS[kind]
     lanes = 16 if wide else 8
     p = "z" if wide else "y"
@@ -44,6 +45,9 @@ def expander(kind: str, wide: bool) -> str:
         # the offset is an argument
         code[0] = "mov eax, r8d"
         constant("low", 15)
+        if wide and kind.startswith("Nibbles"):
+            # with 16 lanes a register holds the values of all codes, less the offset, and picks them by the low 4 bits
+            code += ["vpmovsxbd zmm13, xmmword ptr [rip + 3f]", "vpsubd zmm13, zmm13, zmm15", "vcvtdq2ps zmm13, zmm13"]
     if kind.startswith("Sixes"):
         constant("middle", 48)
     if kind == "Fp8":
@@ -58,21 +62,46 @@ def expander(kind: str, wide: bool) -> str:
             constant("sign", 1 << 31)
     c = constants
     # the registers of the arguments stay as they are
-    code += ["mov r10, rdi", "mov r11, rsi", "mov r12, r9", "2:"]
+    code += ["mov r10, rdi", "mov r11, rsi", "mov r12, r9"]
+    # AVX2 has 16 registers: 8 sums, 3 constants, 3 for the codes, 1 for x
+    sums = [r(16 + i) for i in range(4)] if wide else [r(i) for i in (4, 5, 6, 7, 8, 9, 10, 11)]
+    one = r(20) if wide else r(3)
+    if total:
+        code += [f"vmovups {s}, {word} [r9 + {64 * i if wide else 32 * i}]" for i, s in enumerate(sums)]
+        code += ["mov r12, rbx"]
+    code += ["2:"]
+    code += [f"vbroadcastss {one}, dword ptr [r12]"] if total else []
     for o in range(0, 64, lanes):
         v, t, u = r(0), r(1), r(2)
         load = lambda reg, at: code.append(f"vpmovzxbd {reg}, {part} [r11 + {at}]")  # noqa: E731
-        if kind.startswith("Nibbles"):
+        if kind.startswith("Nibbles") and wide:
+            if o < 32:
+                load(r(8 + o // 16), o)
+            else:
+                code.append(f"vpsrld {r(6 + o // 16)}, {r(6 + o // 16)}, 4")
+            code.append(f"vpermps {v}, {r(8 + o % 32 // 16)}, zmm13")
+        elif kind.startswith("Nibbles"):
             load(v, o % 32)
             code.append(f"vpsrld {v}, {v}, 4" if o >= 32 else f"vpand{d} {v}, {v}, {c['low']}")
         elif kind.startswith("Sixes"):
             quarter = o // 16
-            load(v, o % 32)
-            load(t, 32 + o % 16)
-            code.append(f"vpsrld {v}, {v}, 4" if quarter >= 2 else f"vpand{d} {v}, {v}, {c['low']}")
             shift = [("vpslld", 4), ("vpslld", 2), None, ("vpsrld", 2)][quarter]
-            code += [f"{shift[0]} {t}, {t}, {shift[1]}"] if shift else []
-            code += [f"vpand{d} {t}, {t}, {c['middle']}", f"vpor{d} {v}, {v}, {t}"]
+            codes, upper = v, t
+            if wide:
+                # there are registers for the bytes, which are needed twice and four times
+                codes, upper = r(8 + quarter % 2), r(10)
+                if quarter < 2:
+                    load(codes, o)
+                if quarter == 0:
+                    load(upper, 32)
+            else:
+                load(v, o % 32)
+                load(t, 32 + o % 16)
+            code.append(f"vpsrld {v}, {codes}, 4" if quarter >= 2 else f"vpand{d} {v}, {codes}, {c['low']}")
+            if shift:
+                code.append(f"{shift[0]} {t}, {upper}, {shift[1]}")
+                upper = t
+            code += [f"vpand{d} {t}, {upper}, {c['middle']}", f"vpor{d} {v}, {v}, {t}"]
         elif kind == "Bytes":
             code.append(f"vpmovsxbd {v}, {part} [r11 + {o}]")
         elif kind == "Fp8":
@@ -96,26 +125,33 @@ def expander(kind: str, wide: bool) -> str:
             else:
                 code += [f"vpslld {t}, {v}, 28", f"vpand {t}, {t}, {c['sign']}", f"vpermps {v}, {v}, {c['table']}",
                          f"vpxor {v}, {v}, {t}"]
-        if kind.startswith(("Nibbles", "Sixes")):
+        table = wide and kind.startswith("Nibbles")
+        if kind.startswith(("Nibbles", "Sixes")) and not table:
             code.append(f"vpsubd {v}, {v}, {c['less']}")
-        if kind not in ("Fp8", "Nvfp4"):
+        if kind not in ("Fp8", "Nvfp4") and not table:
             code.append(f"vcvtdq2ps {v}, {v}")
         code.append(f"vmulps {v}, {v}, {word} [rdx + {4 * o}]")
         if kind == "Nvfp4":
             code.append(f"vmulps {v}, {v}, {c['whole']}")
         if plus:
             code.append(f"vaddps {v}, {v}, {word} [rcx + {4 * o}]")
-        code.append(f"vmovups {word} [r12 + {4 * o}], {v}")
-    code += [f"add r11, {row}", "add r12, 256", "dec r10", "jnz 2b", "vzeroupper"]
+        code.append(f"vfmadd231ps {sums[o // lanes]}, {one}, {v}" if total else f"vmovups {word} [r12 + {4 * o}], {v}")
+    code += [f"add r11, {row}", f"add r12, {4 if total else 256}", "dec r10", "jnz 2b"]
+    if total:
+        code += [f"vmovups {word} [r9 + {64 * i if wide else 32 * i}], {s}" for i, s in enumerate(sums)]
+    code += ["vzeroupper"]
+    if wide and kind.startswith("Nibbles"):
+        code += ["jmp 4f", "3:", ".byte " + ",".join(map(str, range(16))), "4:"]
     lines = "\n".join('        "' + x.replace("{", "\\{").replace("}", "\\}") + '\\n"' for x in code)
-    regs = ", ".join(f'"{r(n)}"' for n in [*range(4), *range(8, 16)])
+    regs = ", ".join(f'"{r(n)}"' for n in ([*range(21)] if wide else [*range(16)]) if total or n < 4 or 8 <= n < 16)
+    more, bind = (", x: int", ', "rbx" = x') if total else ("", "")
     k = ' "k1",' if wide else ""
     return f'''
 @unsafe("n rows of codes and floats and the scales belong to the caller; the processor has the instructions")
-func expand{kind}{'512' if wide else '2'}(n: int, codes: int, scales: int, more: int, less: int, target: int): void {{
+func {'add' if total else 'expand'}{kind}{'512' if wide else '2'}(n: int, codes: int, scales: int, more: int, less: int, target: int{more}): void {{
     asm {{
 {lines}
-        in: "rdi" = n, "rsi" = codes, "r9" = target, "rdx" = scales, "rcx" = more, "r8" = less
+        in: "rdi" = n, "rsi" = codes, "r9" = target, "rdx" = scales, "rcx" = more, "r8" = less{bind}
         clobbers: ["rax", "r10", "r11", "r12", "memory", "cc",{k}
             {regs}]
     }}
@@ -202,5 +238,20 @@ def narrow(sixes: bool) -> str:
                   [f"ymm{i}" for i in ([0, 1, 2, 3, 11, 12, 13, 14, 15] if sixes else [0, 1, 15])])
 
 
+def dispatch_sum(kind: str) -> str:
+    return f'''
+## target += the sum over the n rows of x[i] times what expand{kind} gives for row i, with one rounding for each product.
+pub func add{kind}(wide: bool, n: int, codes: int, scales: int, more: int, less: int, target: int, x: int): void {{
+    if (wide) {{
+        add{kind}512(n, codes, scales, more, less, target, x);
+    }} else {{
+        add{kind}2(n, codes, scales, more, less, target, x);
+    }}
+}}
+'''
+
+
+SUMS = [k for k in KINDS if k not in ("Fp8", "Nvfp4")]
 text = HEAD + turn() + narrow(False) + narrow(True) + "".join(expander(k, True) + expander(k, False) + dispatch(k) for k in KINDS)
+text += "".join(expander(k, True, True) + expander(k, False, True) + dispatch_sum(k) for k in SUMS)
 Path(__file__).resolve().parents[1].joinpath("source/kernel/expanders.lphc").write_text(text)

@@ -11,9 +11,10 @@ import platform.sys as sys;
 from platform.threads import (atomicAdd, atomicLoad, futexSleep, futexWakeAll, spinPause);
 from platform.cpu import (cpuLevel);
 from kernel.attention import (attentionBatch, attentionScratch, headRow);
-from kernel.mixture import (X_COUNT, X_TOKENS, blendToken, gatherRow, routeToken);
+from kernel.mixture import (RUN_WORDS, X_COUNT, X_DOWN_FORMAT, X_GATE_BYTES, X_GATE_FORMAT, X_HIDDEN, X_MIDDLE, X_ROWS,
+    X_RUNS, X_STRIDE, X_TOKENS, X_UP_BYTES, X_UP_FORMAT, blendToken, gatherRow, routeToken);
 from kernel.quant import (M_OUTPUTS, M_WORDS);
-from kernel.ops import (PRODUCT_SCRATCH, addScaled, copyFloats, packBlock, packedBlocks, multiplyBlock,
+from kernel.ops import (PRODUCT_SCRATCH, addScaled, alignedWidth, copyFloats, packBlock, packedBlocks, multiplyBlock,
     gateSilu, rmsNorm);
 
 pub const JOB_PACK: int = 1;
@@ -27,9 +28,10 @@ pub const JOB_PACK_MANY: int = 8;
 pub const JOB_ROUTE: int = 9;
 pub const JOB_GATHER: int = 10;
 pub const JOB_BLEND: int = 11;
+pub const JOB_EXPERTS: int = 12;
 
 # Rows of x that one unit of a multiplication takes: they share the widened weights.
-const TOKEN_GROUP: int = 48;
+pub const TOKEN_GROUP: int = 48;
 # Rows that one unit of the light jobs takes; a pass of one token does them without waking a thread.
 pub const ROW_GROUP: int = 8;
 
@@ -45,6 +47,10 @@ const RUNNING: int = 128;
 const JOB: int = 192;
 const UNITS: int = 200;
 const LEVEL: int = 208;
+# Where the room for the middle of an expert begins in the scratch of a thread.
+const MIDDLE_AT: int = 216;
+# How many threads sleep, or are about to.
+const SLEEPERS: int = 160;
 const ARGS: int = 256;
 
 # How often a waiting thread looks before it sleeps; some 50 microseconds, longer than the gap between two jobs.
@@ -83,7 +89,9 @@ func rowOfJob(state: int, job: int, t: int, scratch: int): void {
 
 func runUnit(state: int, job: int, unit: int, scratch: int): void {
     let level = sys.getI64(state + LEVEL);
-    if (job == JOB_MULTIPLY) {
+    if (job == JOB_EXPERTS) {
+        runExpert(level, state, unit, scratch);
+    } else if (job == JOB_MULTIPLY) {
         let rows = arg(state, 0);
         let blocks = arg(state, 8);
         let share = arg(state, 9);
@@ -116,6 +124,47 @@ func runUnit(state: int, job: int, unit: int, scratch: int): void {
     } else if (job == JOB_PACK_MANY) {
         let words = arg(state, 0) + unit * PACK_UNIT_BYTES;
         packGroup(level, words, sys.getI64(words + 8 * M_WORDS), sys.getI64(words + 8 * (M_WORDS + 1)), scratch);
+    }
+}
+
+## One expert on up to TOKEN_GROUP of its rows, from the input to down(silu(gate x) * up x), which takes the place of x.
+## All of it stays in the cache of the thread, and the threads meet once for many experts.
+func runExpert(level: int, state: int, unit: int, scratch: int): void {
+    let args = state + ARGS;
+    let words = arg(state, X_RUNS) + 8 * RUN_WORDS * unit;
+    let packed = sys.getI64(words);
+    let first = sys.getI64(words + 8);
+    let count = sys.getI64(words + 16);
+    let hidden = arg(state, X_HIDDEN);
+    let middle = arg(state, X_MIDDLE);
+    let stride = arg(state, X_STRIDE);
+    let wide = alignedWidth(middle);
+    let x = arg(state, X_ROWS) + 4 * first * stride;
+    let gate = scratch + sys.getI64(state + MIDDLE_AT);
+    let up = gate + 4 * TOKEN_GROUP * wide;
+    var r = 0;
+    while (r < count) {
+        gatherRow(args, first + r);
+        r = r + 1;
+    }
+    let second = packed + arg(state, X_GATE_BYTES);
+    multiplyAll(level, count, middle, hidden, x, stride, gate, wide, packed, arg(state, X_GATE_FORMAT), scratch);
+    multiplyAll(level, count, middle, hidden, x, stride, up, wide, second, arg(state, X_UP_FORMAT), scratch);
+    r = 0;
+    while (r < count) {
+        gateSilu(level, middle, up + 4 * r * wide, gate + 4 * r * wide, scratch);
+        r = r + 1;
+    }
+    multiplyAll(level, count, hidden, middle, up, wide, x, stride, second + arg(state, X_UP_BYTES),
+        arg(state, X_DOWN_FORMAT), scratch);
+}
+
+func multiplyAll(level: int, rows: int, outputs: int, inputs: int, x: int, xStride: int, y: int, yStride: int,
+        packed: int, format: int, scratch: int): void {
+    var b = 0;
+    while (b < packedBlocks(outputs)) {
+        multiplyBlock(level, b, rows, inputs, x, xStride, y, yStride, packed, format, scratch);
+        b = b + 1;
     }
 }
 
@@ -193,7 +242,9 @@ func workerLoop(state: int, scratch: int): int {
             if (spins < SPINS) {
                 spinPause();
             } else {
+                atomicAdd(state + SLEEPERS, 1);
                 futexSleep(state + GENERATION, seen);
+                atomicAdd(state + SLEEPERS, -1);
             }
         }
         seen = seen + 1;
@@ -210,11 +261,13 @@ pub class Pool {
     var handles: list[ThreadHandle[int]] = [];
 
     ## `longest`: the most positions that attention looks back on. `level`: the vector instructions to use, one of
-    ## platform/cpu.lphc, or -1 for the best that this machine has.
-    new(threads: int, longest: int, level: int) {
+    ## platform/cpu.lphc, or -1 for the best that this machine has. `middle`: the inner width of an expert.
+    new(threads: int, longest: int, middle: int, level: int) {
         this.threads = threads;
         this.state = sys.pagesAlloc(4096);
-        let each = 4 * (PRODUCT_SCRATCH + attentionScratch(longest) + 4096);
+        let general = 4 * (PRODUCT_SCRATCH + attentionScratch(longest) + 4096);
+        sys.putI64(this.state + MIDDLE_AT, general);
+        let each = general + 8 * TOKEN_GROUP * alignedWidth(middle);
         let best = cpuLevel();
         sys.putI64(this.state + LEVEL, if (level < 0 or level > best) { best } else { level });
         this.scratch = sys.pagesAlloc(each * threads);
@@ -247,7 +300,9 @@ pub class Pool {
             # every worker checks in, also when no unit is left for it, so the block is free again afterwards
             sys.putI64(s + RUNNING, this.threads - 1);
             atomicAdd(s + GENERATION, 1);
-            futexWakeAll(s + GENERATION);
+            if (atomicLoad(s + SLEEPERS) != 0) {
+                futexWakeAll(s + GENERATION);
+            }
         }
         takeUnits(s, this.scratch);
         while (not alone and atomicLoad(s + RUNNING) != 0) {

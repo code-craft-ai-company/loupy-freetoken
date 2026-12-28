@@ -30,6 +30,16 @@ pub const X_ORDER: int = 14;
 ## Of a job that brings rows to an expert: the first of them. Their number is X_COUNT.
 pub const X_FIRST: int = 15;
 pub const X_COUNT: int = 16;
+## Of a job that runs experts: its units, RUN_WORDS words each, namely the packed expert, its first row and how many rows.
+pub const X_RUNS: int = 17;
+pub const X_MIDDLE: int = 18;
+## The formats of gate, up and down, and the bytes of the packed gate and up, which lie before down.
+pub const X_GATE_FORMAT: int = 19;
+pub const X_UP_FORMAT: int = 20;
+pub const X_DOWN_FORMAT: int = 21;
+pub const X_GATE_BYTES: int = 22;
+pub const X_UP_BYTES: int = 23;
+pub const RUN_WORDS: int = 3;
 
 func arg(args: int, i: int): int {
     return sys.getI64(args + 8 * i);

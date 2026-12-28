@@ -86,31 +86,28 @@ Each further token takes 300-500 ms. Right after the start, before the server ha
 of 18 tokens takes 14 s. The process uses 12.2 GiB besides the mapped file; `--moe-cache-mem` sets another size for the
 expert cache. Short prompts wait for the disk, long ones for the arithmetic.
 
-Long prompts take minutes. Qwen3-Coder-30B-A3B in Q4_K_M with `--max-seq-len-override 16384`, whose KV cache takes 3 GiB
-and leaves room for 3264 of the 6144 experts:
+The numbers above are from before the work on long prompts, loading and arithmetic; those below are from after it, on a
+newer machine of the same size (4 threads of a Xeon with AVX-512, 15.7 GiB, of which a process gets 13.4), with
+Qwen3-Coder-30B-A3B in Q4_K_M. A server whose cache was full, the mean of two runs, and the version before the last step on
+the same machine:
+
+| | before | now |
+| --- | --- | --- |
+| prompt of 29 tokens | 5.0 s | 4.9 s |
+| each further token | 180 ms | 151 ms |
+| then a prompt of 2,343 tokens | 36 s | 29 s |
+| each further token | 187 ms | 165 ms |
+
+Long prompts take minutes, here with `--max-seq-len-override 16384`, whose KV cache takes 3 GiB and leaves room for 2832
+of the 6144 experts, one run each:
 
 | prompt | 4,531 tokens | 13,356 tokens |
 | --- | --- | --- |
-| first token after | 2 1/2 min | 10 min |
-| next request, which repeats all but some 130 tokens | 11 s | 16 s |
-| each further token | 0.6 s | 0.8 s |
+| first token after | 82 s | 5 1/2 min |
+| next request, which repeats all but some 130 tokens | 8 s | 9 s |
+| each further token | 0.4 s | 0.6 s |
 
-From some thousand tokens on, most of the time goes into attention, whose work grows with the square of the length. The
-table is from before attention took its queries in batches (docs/design.md). That halves its time: on a slower day of the
-same kind of machine a prompt of 12,736 tokens went from 25 to 15 minutes, and one of 3,911 tokens stayed at 3, most of
-which was the disk. On Qwen3-0.6B, 11,396 tokens went from 243 to 142 s. (Measured with
-batches of 48 queries; the 96 used now were a little faster in a benchmark of attention alone.)
-
-Loading experts was made faster after these tables. Qwen3-Coder-30B-A3B in Q4_K_M, a server with a full cache, the mean
-of two runs before and after:
-
-| | loading, before | now | all, before | now |
-| --- | --- | --- | --- | --- |
-| prompt of 29 tokens | 3.3 s | 2.6 s | 5.8 s | 5.2 s |
-| then one of 2,343 tokens | 7.2 s | 2.1 s | 53 s | 45 s |
-| each further token, from the tenth on | 27-63 ms | 13-32 ms | 238 ms | 226 ms |
-
-The whole times vary by a tenth or more between runs, the loading by less.
+From some thousand tokens on, most of the time goes into attention, whose work grows with the square of the length.
 
 ## Testing
 

@@ -10,8 +10,8 @@
 # block into float32, to exactly the values that the reference decoder gives.
 
 import platform.sys as sys;
-from kernel.expanders import (expandBytes, expandFp8, expandNibbles, expandNibblesPlus, expandNvfp4, expandSixes,
-    expandSixesPlus, narrowNibbles, narrowSixes, turnBytes);
+from kernel.expanders import (addBytes, addNibbles, addNibblesPlus, addSixes, addSixesPlus, expandBytes, expandFp8,
+    expandNibbles, expandNibblesPlus, expandNvfp4, expandSixes, expandSixesPlus, narrowNibbles, narrowSixes, turnBytes);
 from platform.cpu import (LEVEL_AVX2, LEVEL_AVX512);
 
 # What a matrix is stored in. The first three are plain numbers.
@@ -237,6 +237,21 @@ func partScales(level: int, head: int, parts: int, target: int): void {
 ## The float32 values of `count` inputs from input `first` on, of the packed block at `block`, with the
 ## vector instructions of `level`.
 pub func expandRows(level: int, format: int, block: int, first: int, count: int, target: int, scratch: int): void {
+    readRows(level, format, block, first, count, 0, target, scratch);
+}
+
+## Whether `sumRows` can do it.
+pub func canSumRows(level: int, format: int): bool {
+    return level >= LEVEL_AVX2 and format >= F_Q4_0;
+}
+
+## target[j] += the sum over the same rows of x[i] times their values: what a tile of one row makes of them, bit for bit,
+## but they stay in the registers.
+pub func sumRows(level: int, format: int, block: int, first: int, count: int, x: int, target: int, scratch: int): void {
+    readRows(level, format, block, first, count, x, target, scratch);
+}
+
+func readRows(level: int, format: int, block: int, first: int, count: int, x: int, target: int, scratch: int): void {
     let g = groupInputs(format);
     let part = scaleInputs(format);
     let head = headBytes(format);
@@ -291,7 +306,6 @@ pub func expandRows(level: int, format: int, block: int, first: int, count: int,
                 partScales(level, group, group + (if (lows) { 8 } else { 4 }) * WIDE + at, scales);
                 if (lows) {
                     partScales(level, group + 4 * WIDE, group + 8 * WIDE + parts + at, minimums);
-                    negate(minimums);
                 }
             } else {
                 decodeHalves(WIDE, group, scales);
@@ -302,6 +316,19 @@ pub func expandRows(level: int, format: int, block: int, first: int, count: int,
             let less = codeOffset(format);
             if (not vector) {
                 plainCodes(n, row, codes, scales, less, if (lows) { minimums } else { 0 }, out);
+            } else if (x != 0) {
+                let xs = x + 4 * (i - first);
+                if (row == 64) {
+                    addBytes(widest, n, codes, scales, 0, 0, target, xs);
+                } else if (row == 32 and lows) {
+                    addNibblesPlus(widest, n, codes, scales, minimums, less, target, xs);
+                } else if (row == 32) {
+                    addNibbles(widest, n, codes, scales, 0, less, target, xs);
+                } else if (lows) {
+                    addSixesPlus(widest, n, codes, scales, minimums, less, target, xs);
+                } else {
+                    addSixes(widest, n, codes, scales, 0, less, target, xs);
+                }
             } else if (row == 64) {
                 expandBytes(widest, n, codes, scales, 0, 0, out);
             } else if (row == 32 and lows) {
@@ -470,6 +497,10 @@ pub func packQuant(level: int, matrix: int, first: int, count: int, block: int, 
             }
             packCodes(level, 16, WIDE, scratch + PART_BYTES, group + (if (hasMinimum(format)) { 8 } else { 4 }) * WIDE,
                 scratch + 16384);
+            if (hasMinimum(format)) {
+                # a minimum is subtracted in the K types: stored with the other sign, it is added in all
+                negate(group + 4 * WIDE);
+            }
         }
         packCodes(level, g, rowBytes(format), scratch, group + headBytes(format), scratch + 16384);
         b = b + 1;
