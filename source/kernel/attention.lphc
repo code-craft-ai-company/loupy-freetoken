@@ -9,9 +9,10 @@
 
 import platform.sys as sys;
 from kernel.amx import (tilesLeave);
-from platform.cpu import (LEVEL_AMX);
-from kernel.ops import (BLOCK, EXP_SCRATCH, TILE, addProduct, amxNarrow, amxPair, amxProduct, copyFloats,
-    rmsNorm, rotate, softmax, zeroFloats);
+from kernel.tiles import (rowTops, rowWeights);
+from platform.cpu import (LEVEL_AMX, LEVEL_AVX512);
+from kernel.ops import (BLOCK, EXP_SCRATCH, addProduct, amxNarrow, amxPair, amxProduct, copyFloats, expShifted, largest,
+    rmsNorm, rotate, scaleFloats, zeroFloats);
 
 # The arguments of the two jobs, as words. `A_COUNT` to `A_FIRST` belong to both.
 pub const A_COUNT: int = 0;
@@ -35,24 +36,59 @@ pub const A_QUERY_NORM: int = 17;
 pub const A_KEY_NORM: int = 18;
 pub const A_EPS: int = 19;
 pub const A_ROPE: int = 20;
+pub const A_SHARE: int = 21;
 
-## Queries of one unit, some tiles. A page of keys or values is read from memory once for all of them: at some thousand
-## tokens the KV of one head is larger than the L2 cache, and reading it for every tile takes longer than the arithmetic.
-const BATCH: int = 96;
-## float32 values for the shape, a page in pairs and a narrow batch, for AMX and heads of up to AMX_DIM values.
-const AMX_ROOM: int = 20496;
-const AMX_DIM: int = 256;
+## The most queries of one unit: some tokens for the heads that share their keys and values. The keys and values are read
+## from memory once for all of them; at some thousand tokens that takes longer than the arithmetic for a few.
+const QUERIES: int = 768;
+## So many positions, some pages, for so many queries are computed at a time, from the scores to the sum of the values:
+## what the L1 cache holds. The strips begin at the same positions for every unit, so a result does not depend on the
+## queries that are computed with it. ROWS is a multiple of the rows of a tile, which are 6 without AMX.
+const STRIP: int = 256;
+const ROWS: int = 30;
+const AMX_ROWS: int = 32;
+## A pass of fewer tokens than this does without AMX.
+const AMX_FROM: int = 12;
+## The score of a position that a query does not see.
+const HIDDEN: float = -1.0e30;
 
-pub func attentionUnits(count: int, heads: int): int {
-    return (count + BATCH - 1) / BATCH * heads;
+## How many of the heads with the same keys and values one unit takes: all of them, unless that leaves threads idle.
+pub func attentionShare(count: int, heads: int, kvHeads: int, threads: int): int {
+    var share = heads / kvHeads;
+    while (share > 1) {
+        let units = attentionUnits(count, heads, kvHeads, share);
+        if (units % threads == 0 or units >= 4 * threads) {
+            return share;
+        }
+        share = (share + 1) / 2;
+    }
+    return 1;
 }
 
-## float32 values of scratch that attentionBatch needs for sequences of up to `longest` tokens.
-pub func attentionScratch(longest: int): int {
-    return EXP_SCRATCH + BATCH * (longest + BLOCK) + AMX_ROOM;
+pub func attentionUnits(count: int, heads: int, kvHeads: int, share: int): int {
+    return kvHeads * parts(heads / kvHeads, share) * parts(count, tokensOf(share));
 }
 
-## Unit `unit`: one head for one batch of tokens. Every token sees the positions up to its own.
+func parts(n: int, size: int): int {
+    return (n + size - 1) / size;
+}
+
+func tokensOf(share: int): int {
+    return if (share < QUERIES) { QUERIES / share } else { 1 };
+}
+
+## float32 values of scratch that attentionBatch needs for heads of `dim` values: some scores; the largest score and the
+## sum of every query; the same of some; queries and results; for AMX the shape of its tiles, a strip in pairs and some
+## rows in bf16.
+pub func attentionScratch(dim: int): int {
+    let some = AMX_ROWS * STRIP;
+    return EXP_SCRATCH + some + 4 * QUERIES + 2 * AMX_ROWS + 2 * QUERIES * dim + 16 + STRIP * dim + some / 2;
+}
+
+## Unit `unit`: some heads with the same keys and values for some tokens. Every token sees the positions up to its own.
+##
+## The softmax goes along with the strips: each adds e^(score - top) times its values, where `top` is the largest score of
+## the row so far. A larger one scales down what was added before. The division by the sum comes last.
 pub func attentionBatch(level: int, args: int, unit: int, scratch: int): void {
     let count = sys.getI64(args + 8 * A_COUNT);
     let kvHeads = sys.getI64(args + 8 * A_KV_HEADS);
@@ -62,80 +98,177 @@ pub func attentionBatch(level: int, args: int, unit: int, scratch: int): void {
     let pageTable = sys.getI64(args + 8 * A_PAGE_TABLE);
     let outStride = sys.getI64(args + 8 * A_OUT_STRIDE);
     let scale = sys.getF64(args + 8 * A_SCALE) as float32;
+    let share = sys.getI64(args + 8 * A_SHARE);
 
-    let batches = (count + BATCH - 1) / BATCH;
-    let h = unit / batches;
-    let t0 = unit % batches * BATCH;
-    let rows = if (count - t0 < BATCH) { count - t0 } else { BATCH };
-    let kv = h * kvHeads / sys.getI64(args + 8 * A_HEADS);
-    # the positions before the first token of the batch
+    let tokens = tokensOf(share);
+    let batches = parts(count, tokens);
+    let group = sys.getI64(args + 8 * A_HEADS) / kvHeads;
+    let part = unit / batches;
+    let kv = part / parts(group, share);
+    let inner = part % parts(group, share) * share;
+    let h0 = kv * group + inner;
+    let heads = if (group - inner < share) { group - inner } else { share };
+    let t0 = unit % batches * tokens;
+    let rows = heads * (if (count - t0 < tokens) { count - t0 } else { tokens });
+    # the positions before the first token of the unit, and those that its last token sees
     let before = sys.getI64(args + 8 * A_FIRST) + t0;
-    let pages = (before + rows + pageSize - 1) / pageSize;
-    let width = pages * pageSize;
+    let seen = before + rows / heads;
+
+    let amx = level >= LEVEL_AMX and count >= AMX_FROM and dim % 32 == 0 and pageSize == BLOCK;
+    let most = if (amx) { AMX_ROWS } else { ROWS };
     let scores = scratch + 4 * EXP_SCRATCH;
-    let queries = sys.getI64(args + 8 * A_QUERIES) + 4 * (t0 * queryStride + h * dim);
-    let keys = sys.getI64(args + 8 * A_KEYS);
-    zeroFloats(rows * width, scores);
-    let amx = level >= LEVEL_AMX and rows >= 8 and dim <= AMX_DIM and dim % 32 == 0 and pageSize == BLOCK;
-    let shape = scores + 4 * BATCH * width;
-    let pairs = shape + 64;
-    let narrow = pairs + 2 * BLOCK * AMX_DIM;
+    let sums = scores + 4 * AMX_ROWS * STRIP;
+    let tops = sums + 8 * QUERIES;
+    let ofRows = tops + 8 * QUERIES;
+    let queries = ofRows + 8 * AMX_ROWS;
+    let results = queries + 4 * QUERIES * dim;
+    let shape = results + 4 * QUERIES * dim;
+    let keyPairs = shape + 64;
+    let valuePairs = keyPairs + 2 * STRIP * dim;
+    let narrow = valuePairs + 2 * STRIP * dim;
+    let source = sys.getI64(args + 8 * A_QUERIES);
+    var r = 0;
+    while (r < rows) {
+        copyFloats(dim, queries + 4 * r * dim, source + 4 * ((t0 + r / heads) * queryStride + (h0 + r % heads) * dim));
+        r = r + 1;
+    }
     if (amx) {
-        amxNarrow(rows, dim, queries, queryStride, narrow);
+        # in place: a row in bf16 is not longer than the rows before it
+        amxNarrow(rows, dim, queries, dim, queries);
     }
-    var p = 0;
-    while (p < pages) {
-        let at = 4 * pageSize * dim * (sys.getI64(pageTable + 8 * p) * kvHeads + kv);
-        let t = firstTile(p * pageSize, before);
-        if (amx) {
-            amxPair(pageSize, dim, keys + at, pageSize, pairs);
-            amxProduct(rows - t, pageSize, dim, narrow + 2 * t * dim, 2 * dim, pairs,
-                scores + 4 * (t * width + p * pageSize), width, shape);
-            p = p + 1;
-            continue;
-        }
-        addProduct(level, rows - t, pageSize, dim, queries + 4 * t * queryStride, queryStride, keys + at, pageSize,
-            scores + 4 * (t * width + p * pageSize), width);
-        p = p + 1;
-    }
-    let out = sys.getI64(args + 8 * A_OUT) + 4 * (t0 * outStride + h * dim);
-    var t = 0;
-    while (t < rows) {
-        let row = scores + 4 * t * width;
-        let own = before + t + 1;
-        softmax(level, own, row, scale, scratch);
-        # later positions, of which some hold nothing yet, get no weight
-        zeroFloats(width - own, row + 4 * own);
-        zeroFloats(dim, out + 4 * t * outStride);
-        t = t + 1;
-    }
+    zeroFloats(rows * dim, results);
+    zeroFloats(2 * rows, sums);
+
+    let keys = sys.getI64(args + 8 * A_KEYS);
     let values = sys.getI64(args + 8 * A_VALUES);
-    p = 0;
-    while (p < pages) {
-        let at = 4 * pageSize * dim * (sys.getI64(pageTable + 8 * p) * kvHeads + kv);
-        let left = before + rows - p * pageSize;
-        let t = firstTile(p * pageSize, before);
+    var s = 0;
+    while (s < seen) {
+        let pages = parts(if (seen - s < STRIP) { seen - s } else { STRIP }, pageSize);
+        let page = s / pageSize;
         if (amx) {
-            # the whole page: positions that no row sees have no weight
-            amxNarrow(rows - t, pageSize, scores + 4 * (t * width + p * pageSize), width, narrow);
-            amxPair(dim, pageSize, values + at, dim, pairs);
-            amxProduct(rows - t, dim, pageSize, narrow, 2 * pageSize, pairs, out + 4 * t * outStride, outStride, shape);
-            p = p + 1;
-            continue;
+            var p = 0;
+            while (p < pages) {
+                let at = 4 * pageSize * dim * (sys.getI64(pageTable + 8 * (page + p)) * kvHeads + kv);
+                amxPair(pageSize, dim, keys + at, pageSize, keyPairs + 2 * p * pageSize * dim, dim);
+                amxPair(dim, pageSize, values + at, dim, valuePairs + 32 * p * pageSize, pages * pageSize);
+                p = p + 1;
+            }
         }
-        addProduct(level, rows - t, dim, if (left < pageSize) { left } else { pageSize },
-            scores + 4 * (t * width + p * pageSize), width, values + at, dim, out + 4 * t * outStride, outStride);
-        p = p + 1;
+        r = heads * firstToken(s, before);
+        while (r < rows) {
+            let n = if (rows - r < most) { rows - r } else { most };
+            # what the last of these queries sees; with AMX the others are computed as well, and get no weight
+            let own = before + (r + n - 1) / heads + 1 - s;
+            let used = if (amx or own >= pages * pageSize) { pages } else { parts(own, pageSize) };
+            if (!amx) {
+                zeroFloats(n * STRIP, scores);
+            }
+            var p = 0;
+            while (p < used) {
+                let y = scores + 4 * p * pageSize;
+                if (amx) {
+                    amxProduct(true, n, pageSize, dim, queries + 2 * r * dim, 2 * dim, keyPairs + 2 * p * pageSize * dim,
+                        y, STRIP, shape);
+                } else {
+                    let k = keys + 4 * pageSize * dim * (sys.getI64(pageTable + 8 * (page + p)) * kvHeads + kv);
+                    addProduct(level, n, pageSize, dim, queries + 4 * r * dim, dim, k, pageSize, y, STRIP);
+                }
+                p = p + 1;
+            }
+            weigh(level, n, used * pageSize, before + 1 - s, r, heads, scores, scale, sums, tops, ofRows, dim, results,
+                scratch);
+            let y = results + 4 * r * dim;
+            if (amx) {
+                let k = pages * pageSize;
+                amxNarrow(n, k, scores, STRIP, narrow);
+                amxProduct(false, n, dim, k, narrow, 2 * k, valuePairs, y, dim, shape);
+            } else {
+                p = 0;
+                while (p < used) {
+                    let v = values + 4 * pageSize * dim * (sys.getI64(pageTable + 8 * (page + p)) * kvHeads + kv);
+                    addProduct(level, n, dim, pageSize, scores + 4 * p * pageSize, STRIP, v, dim, y, dim);
+                    p = p + 1;
+                }
+            }
+            r = r + n;
+        }
+        s = s + STRIP;
     }
     if (amx) {
         tilesLeave();
     }
+    let out = sys.getI64(args + 8 * A_OUT);
+    r = 0;
+    while (r < rows) {
+        let target = out + 4 * ((t0 + r / heads) * outStride + (h0 + r % heads) * dim);
+        copyFloats(dim, target, results + 4 * r * dim);
+        scaleFloats(dim, target, (1.0 / sys.getF64(sums + 8 * r)) as float32);
+        r = r + 1;
+    }
 }
 
-## The first token of the batch that sees position `position`, rounded down to a whole tile. `before`: the positions
-## before the batch.
-func firstTile(position: int, before: int): int {
-    return if (position > before) { (position - before) / TILE * TILE } else { 0 };
+## Turn `width` scores of `n` queries from `first` on into weights. The first token of the unit sees `own` of these
+## positions, the next one more; what a query does not see gets no weight, or one that is lost in rounding (2^-126 of the
+## largest). `sums`, float64 values, `tops` and `results` are those of the strips before; a sum of 0 stands for none.
+func weigh(level: int, n: int, width: int, own: int, first: int, heads: int, scores: int, scale: float32, sums: int,
+        tops: int, some: int, dim: int, results: int, scratch: int): void {
+    let whole = level >= LEVEL_AVX512 and width % 32 == 0;
+    var i = 0;
+    while (i < n) {
+        let sees = own + (first + i) / heads;
+        if (sees < width) {
+            fill(width - sees, scores + 4 * (i * STRIP + sees), HIDDEN as float32);
+        }
+        i = i + 1;
+    }
+    if (whole) {
+        rowTops(n, width / 32, scores, 4 * STRIP, some);
+    }
+    i = 0;
+    while (i < n) {
+        let r = first + i;
+        let most = if (whole) { sys.getF32(some + 4 * i) as float32 } else {
+            largest(level, width, scores + 4 * i * STRIP, scratch) };
+        let sum = sums + 8 * r;
+        if (sys.getF64(sum) == 0.0) {
+            sys.putF32(tops + 4 * r, most);
+        } else if (most > (sys.getF32(tops + 4 * r) as float32)) {
+            let one = scratch + 4 * EXP_SCRATCH - 4;
+            sys.putF32(one, sys.getF32(tops + 4 * r));
+            let less = expShifted(level, 1, one, most, scale, scratch);
+            sys.putF64(sum, sys.getF64(sum) * less);
+            scaleFloats(dim, results + 4 * r * dim, less as float32);
+            sys.putF32(tops + 4 * r, most);
+        }
+        i = i + 1;
+    }
+    if (whole) {
+        sys.putF32(scratch, scale);
+        rowWeights(n, width / 32, scores, 4 * STRIP, tops + 4 * first, scratch, some);
+    }
+    i = 0;
+    while (i < n) {
+        let sum = sums + 8 * (first + i);
+        sys.putF64(sum, sys.getF64(sum) + (if (whole) { sys.getF32(some + 4 * i) } else {
+            expShifted(level, width, scores + 4 * i * STRIP, sys.getF32(tops + 4 * (first + i)) as float32, scale,
+                scratch) }));
+        i = i + 1;
+    }
+}
+
+func fill(n: int, x: int, value: float32): void {
+    @unsafe("overlay: n float32 values")
+    var xx: buffer[float32, 1073741824] = x;
+    var j = 0;
+    while (j < n) {
+        xx[j] = value;
+        j = j + 1;
+    }
+}
+
+## The first token of the unit that sees `position`; `before`: the positions before the unit.
+func firstToken(position: int, before: int): int {
+    return if (position > before) { position - before } else { 0 };
 }
 
 ## Token `t` before attention: normalise and rotate its queries and keys, and store its keys and values in its page.

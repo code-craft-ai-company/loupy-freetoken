@@ -113,7 +113,17 @@ the shorter prompt takes some 20 s less:
 differ from those without it. Further tokens take as long as before, and so do short prompts, which wait for the disk. A
 prompt of 2,343 tokens took 15 s with it and 32 s without in the same hour.
 
-From some thousand tokens on, most of the time goes into attention, whose work grows with the square of the length.
+From some thousand tokens on, most of the time goes into attention, whose work grows with the square of the length. The
+table above is from before the last step, which reads the keys and values once for all the heads that share them. That
+step on a prompt of 14,201 tokens, by a server whose cache was full, in a slower hour of the same machine; two runs each
+with `--amx`, one without:
+
+| | before | now |
+| --- | --- | --- |
+| first token with `--amx` | 226 and 187 s | 145 and 161 s |
+| of which attention | 150 and 119 s | 80 and 89 s |
+| first token without | 473 s | 395 s |
+| each further token | 0.6-0.7 s | 0.4-0.5 s |
 
 ## Testing
 

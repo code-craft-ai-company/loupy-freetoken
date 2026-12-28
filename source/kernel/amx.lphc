@@ -146,3 +146,77 @@ pub func tiles2(parts: int, x: int, xStride: int, w: int, wNext: int, y: int, yS
         clobbers: ["rax", "r10", "r11", "r12", "r13", "r14", "r15", "memory", "cc"]
     }
 }
+
+## 1 to 16 rows by 32 columns and `parts` x 32 inputs, at least 1. `w`: 16 columns, and `wNext` bytes on the next 16.
+## Strides in bytes. The tiles have been set for the number of rows. What was in `y` is not added to.
+@unsafe("the memory belongs to the caller; the processor has the instructions")
+pub func clear1(parts: int, x: int, xStride: int, w: int, wNext: int, y: int, yStride: int): void {
+    asm {
+        "mov r11d, 64\n"
+        "mov r12, r9\n"
+        "mov r14, rdi\n"
+        "mov r15, rdx\n"
+        "lea r10, [rdx + rbx]\n"
+        "tilezero tmm0\n"
+        "tilezero tmm1\n"
+        "2:\n"
+        "tileloadd tmm4, [r14 + rsi*1]\n"
+        "tileloadd tmm6, [r15 + r11*1]\n"
+        "tdpbf16ps tmm0, tmm4, tmm6\n"
+        "tileloadd tmm7, [r10 + r11*1]\n"
+        "tdpbf16ps tmm1, tmm4, tmm7\n"
+        "add r14, 64\n"
+        "add r15, 1024\n"
+        "add r10, 1024\n"
+        "dec r12\n"
+        "jnz 2b\n"
+        "tilestored [rcx + r8*1], tmm0\n"
+        "tilestored [rcx + 64 + r8*1], tmm1\n"
+        in: "rdi" = x, "rsi" = xStride, "rdx" = w, "rcx" = y, "r8" = yStride, "r9" = parts, "rbx" = wNext
+        clobbers: ["rax", "r10", "r11", "r12", "r13", "r14", "r15", "memory", "cc"]
+    }
+}
+
+## 17 to 32 rows by 32 columns and `parts` x 32 inputs, at least 1. `w`: 16 columns, and `wNext` bytes on the next 16.
+## Strides in bytes. The tiles have been set for the number of rows. What was in `y` is not added to.
+@unsafe("the memory belongs to the caller; the processor has the instructions")
+pub func clear2(parts: int, x: int, xStride: int, w: int, wNext: int, y: int, yStride: int): void {
+    asm {
+        "mov r11d, 64\n"
+        "mov r12, r9\n"
+        "mov r14, rdi\n"
+        "mov r15, rdx\n"
+        "lea r10, [rdx + rbx]\n"
+        "mov rax, rsi\n"
+        "shl rax, 4\n"
+        "add rax, rdi\n"
+        "mov r13, r8\n"
+        "shl r13, 4\n"
+        "add r13, rcx\n"
+        "tilezero tmm0\n"
+        "tilezero tmm1\n"
+        "tilezero tmm2\n"
+        "tilezero tmm3\n"
+        "2:\n"
+        "tileloadd tmm4, [r14 + rsi*1]\n"
+        "tileloadd tmm6, [r15 + r11*1]\n"
+        "tdpbf16ps tmm0, tmm4, tmm6\n"
+        "tileloadd tmm7, [r10 + r11*1]\n"
+        "tdpbf16ps tmm1, tmm4, tmm7\n"
+        "tileloadd tmm5, [rax + rsi*1]\n"
+        "tdpbf16ps tmm2, tmm5, tmm6\n"
+        "tdpbf16ps tmm3, tmm5, tmm7\n"
+        "add rax, 64\n"
+        "add r14, 64\n"
+        "add r15, 1024\n"
+        "add r10, 1024\n"
+        "dec r12\n"
+        "jnz 2b\n"
+        "tilestored [rcx + r8*1], tmm0\n"
+        "tilestored [rcx + 64 + r8*1], tmm1\n"
+        "tilestored [r13 + r8*1], tmm2\n"
+        "tilestored [r13 + 64 + r8*1], tmm3\n"
+        in: "rdi" = x, "rsi" = xStride, "rdx" = w, "rcx" = y, "r8" = yStride, "r9" = parts, "rbx" = wNext
+        clobbers: ["rax", "r10", "r11", "r12", "r13", "r14", "r15", "memory", "cc"]
+    }
+}

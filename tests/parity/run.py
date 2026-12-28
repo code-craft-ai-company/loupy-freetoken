@@ -38,6 +38,12 @@ AMX_FROM = 12
 # With AMX sums are rounded in another order, so an answer may leave that of a reference that rounds the same values where
 # this preferred its token by less than this.
 UNDECIDED = 0.25
+# Nor is that enough where the router of a layer is undecided between two experts. So an answer that leaves the reference
+# elsewhere has to be one that the reference gives as well when values change by about this before they are rounded, in
+# one of some attempts.
+NUDGE = 2e-7
+ATTEMPTS = 12
+nudges: torch.Generator | None = None
 failures = 0
 # for every answer with AMX: the tokens before it left the reference's, and how many there are
 agreed: list[tuple[int, int]] = []
@@ -192,6 +198,8 @@ exact_linear = torch.nn.functional.linear
 
 
 def rounded(t: torch.Tensor) -> torch.Tensor:
+    if nudges:
+        t = t * (1 + NUDGE * torch.randn(t.shape, generator=nudges))
     return t.to(torch.bfloat16).to(torch.float32)
 
 
@@ -240,6 +248,22 @@ def answers(model: Path, prompts: list[list[int]], count: int,
     return out
 
 
+def within_rounding(model: Path, prompt: list[int], tokens: list[int]) -> bool:
+    """Whether the reference begins its answer with `tokens`, or is undecided there, after a nudge."""
+    global nudges
+    try:
+        for seed in range(ATTEMPTS):
+            nudges = torch.Generator().manual_seed(seed)
+            with rounding():
+                (ids, margins), = answers(model, [prompt], len(tokens))
+            at = next((k for k, (a, b) in enumerate(zip(tokens, ids)) if a != b), len(tokens) - 1)
+            if tokens == ids or at == len(tokens) - 1 and margins[at] < UNDECIDED:
+                return True
+    finally:
+        nudges = None
+    return False
+
+
 def check_products() -> None:
     _, *lines = probe("products")
     wrong: dict[int, list[str]] = {level: [] for level in range(cpu_level() + 1)}
@@ -276,7 +300,8 @@ def check_generation(name: str, model: Path, tmp: Path, prompts, count: int, set
                 agreed.append((next((k for k, (a, b) in enumerate(zip(tokens, ids)) if a != b), count), count))
             if tokens != ids:
                 at = next((k for k, (a, b) in enumerate(zip(tokens, ids)) if a != b), min(len(tokens), len(ids)))
-                if level == AMX and margins[min(at, count - 1)] < UNDECIDED:
+                if level == AMX and (margins[min(at, count - 1)] < UNDECIDED or at < len(tokens)
+                                     and within_rounding(reference or model, prompts[i], tokens[:at + 1])):
                     continue
                 wrong.append(f"prompt {i}: token {at} of {count} differs; the reference preferred its own by "
                              f"{margins[min(at, count - 1)]:.4f}")

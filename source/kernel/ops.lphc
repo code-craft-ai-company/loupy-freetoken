@@ -9,7 +9,7 @@
 
 from core.math import (sqrt);
 import platform.sys as sys;
-from kernel.amx import (narrowRow, pairRows, tiles1, tiles2, tilesLeave, tilesSet);
+from kernel.amx import (clear1, clear2, narrowRow, pairRows, tiles1, tiles2, tilesLeave, tilesSet);
 from kernel.quant import (canSumRows, expandRows, isQuantized, packQuant, quantBlockBytes, sumRows, F_F32, M_ADDRESS,
     M_FORMAT, M_INPUTS, M_OUTPUTS);
 from kernel.tiles import (expAvx2, expAvx512, largestAvx2, largestAvx512, tileAvx512, tileAvx2);
@@ -142,6 +142,17 @@ pub func zeroFloats(n: int, y: int): void {
     var j = 0;
     while (j < n) {
         yy[j] = 0.0 as float32;
+        j = j + 1;
+    }
+}
+
+## y[j] *= factor.
+pub func scaleFloats(n: int, y: int, factor: float32): void {
+    @unsafe("overlay: n float32 values")
+    var yy: buffer[float32, 1073741824] = y;
+    var j = 0;
+    while (j < n) {
+        yy[j] = yy[j] * factor;
         j = j + 1;
     }
 }
@@ -310,8 +321,8 @@ pub func multiplyBlocks(level: int, first: int, end: int, rows: int, inputs: int
                 w = scratch;
                 widenBf16(k * BLOCK, source + 2 * i * BLOCK, w);
             }
-            amxPair(BLOCK, k, w, BLOCK, pairs);
-            amxProduct(rows, BLOCK, k, narrow, 2 * k, pairs, y + 4 * b * BLOCK, yStride, shape);
+            amxPair(BLOCK, k, w, BLOCK, pairs, k);
+            amxProduct(false, rows, BLOCK, k, narrow, 2 * k, pairs, y + 4 * b * BLOCK, yStride, shape);
             b = b + 1;
         }
         i = i + k;
@@ -329,17 +340,20 @@ pub func amxNarrow(rows: int, k: int, x: int, xStride: int, target: int): void {
 }
 
 ## `k` rows of `n` values to the pairs that amxProduct takes, 16 columns at a time. `k` is even, `n` a multiple of 16.
-pub func amxPair(n: int, k: int, w: int, wStride: int, target: int): void {
+## They are the rows from `target` on of a matrix of `all` rows.
+pub func amxPair(n: int, k: int, w: int, wStride: int, target: int, all: int): void {
     var j = 0;
     while (j < n) {
-        pairRows(k / 2, w + 4 * j, 4 * wStride, target + 2 * j * k);
+        pairRows(k / 2, w + 4 * j, 4 * wStride, target + 2 * j * all);
         j = j + 16;
     }
 }
 
-## y[t][j] += sum over i < k of x[t][i] * w[i][j] with x from amxNarrow and w from amxPair. `n` and `k` are multiples of
-## 32. `shape`: 64 bytes of scratch. The caller calls tilesLeave when it has done all of its products.
-pub func amxProduct(rows: int, n: int, k: int, x: int, xBytes: int, w: int, y: int, yStride: int, shape: int): void {
+## y[t][j] += sum over i < k of x[t][i] * w[i][j] with x from amxNarrow and w from amxPair; `clear`: = instead of +=.
+## `n` and `k` are multiples of 32. `shape`: 64 bytes of scratch. The caller calls tilesLeave when it has done all of
+## its products.
+pub func amxProduct(clear: bool, rows: int, n: int, k: int, x: int, xBytes: int, w: int, y: int, yStride: int,
+        shape: int): void {
     var set = 0;
     var t = 0;
     while (t < rows) {
@@ -348,13 +362,21 @@ pub func amxProduct(rows: int, n: int, k: int, x: int, xBytes: int, w: int, y: i
             tileShape(count, shape);
             set = count;
         }
+        let xx = x + t * xBytes;
         var j = 0;
         while (j < n) {
             let yy = y + 4 * (t * yStride + j);
-            if (count > 16) {
-                tiles2(k / 32, x + t * xBytes, xBytes, w + 2 * j * k, 32 * k, yy, 4 * yStride);
+            let ww = w + 2 * j * k;
+            if (clear) {
+                if (count > 16) {
+                    clear2(k / 32, xx, xBytes, ww, 32 * k, yy, 4 * yStride);
+                } else {
+                    clear1(k / 32, xx, xBytes, ww, 32 * k, yy, 4 * yStride);
+                }
+            } else if (count > 16) {
+                tiles2(k / 32, xx, xBytes, ww, 32 * k, yy, 4 * yStride);
             } else {
-                tiles1(k / 32, x + t * xBytes, xBytes, w + 2 * j * k, 32 * k, yy, 4 * yStride);
+                tiles1(k / 32, xx, xBytes, ww, 32 * k, yy, 4 * yStride);
             }
             j = j + 32;
         }
@@ -498,7 +520,7 @@ func expStrip(n: int, x: int, scratch: int): void {
 }
 
 ## x[j] = e^((x[j] - top) * factor); the sum of the results. `scratch`: EXP_SCRATCH float32 values.
-func expShifted(level: int, n: int, x: int, top: float32, factor: float32, scratch: int): float {
+pub func expShifted(level: int, n: int, x: int, top: float32, factor: float32, scratch: int): float {
     @unsafe("overlay: the half of the scratch that expStrip does not use; expAvx512 and expAvx2 write the first 16")
     var sums: buffer[float, 32] = scratch + 4 * STRIP;
     let lanes = if (level >= LEVEL_AVX512) { 16 } else if (level >= LEVEL_AVX2) { 8 } else { 1 };
@@ -541,7 +563,7 @@ func expShifted(level: int, n: int, x: int, top: float32, factor: float32, scrat
 }
 
 ## The largest of `n` values. `scratch`: 16 float32 values.
-func largest(level: int, n: int, x: int, scratch: int): float32 {
+pub func largest(level: int, n: int, x: int, scratch: int): float32 {
     @unsafe("overlay: n float32 values")
     var xx: buffer[float32, 1073741824] = x;
     var top = xx[0];

@@ -161,9 +161,56 @@ def largest(name: str, prefix: str, lanes: int) -> str:
                 "n: int, x: int, top: int", '"rdi" = x, "rdx" = top, "rcx" = n', code, prefix, 4, "")
 
 
+def reduce(op: str) -> list[str]:
+    """The sixteen float32 values of zmm6 to one in xmm6."""
+    return ["vextractf64x4 ymm7, zmm6, 1", f"v{op}ps ymm6, ymm6, ymm7", "vextractf128 xmm7, ymm6, 1",
+            f"v{op}ps xmm6, xmm6, xmm7", "vmovhlps xmm7, xmm6, xmm6", f"v{op}ps xmm6, xmm6, xmm7",
+            "vmovshdup xmm7, xmm6", f"v{op}ss xmm6, xmm6, xmm7"]
+
+
+def row_tops() -> str:
+    code = ["mov r10, rdi", "mov r11, rsi", "mov r12, r8",
+            "2:", "vmovups zmm6, zmmword ptr [r11]", "vmovaps zmm7, zmm6", "mov r14, r11", "mov r15, rcx",
+            "3:", "vmaxps zmm6, zmm6, zmmword ptr [r14]", "vmaxps zmm7, zmm7, zmmword ptr [r14 + 64]",
+            "add r14, 128", "dec r15", "jnz 3b", "vmaxps zmm6, zmm6, zmm7", *reduce("max"),
+            "vmovss dword ptr [r12], xmm6", "add r11, rdx", "add r12, 4", "dec r10", "jnz 2b"]
+    return loop("rowTops", "## The largest value of each of `rows` rows, `stride` bytes apart, of `n` x 32 float32 values. AVX-512.",
+                "rows: int, n: int, x: int, stride: int, tops: int",
+                '"rdi" = rows, "rsi" = x, "rdx" = stride, "rcx" = n, "r8" = tops', code, "z", 8, "r10 r11 r12 r14 r15")
+
+
+def row_weights() -> str:
+    # 2^f for 0 <= f < 1, to 8e-8 of the value; the lowest exponent; the factor of the scores comes from the caller
+    constants = [1.4426950408889634, -126.0, 0.0018775766948238015, 0.008989340625703335, 0.05582631751894951,
+                 0.24015361070632935, 0.6931530833244324, 0.9999999403953552]
+    code = [f"vbroadcastss zmm{9 + i}, dword ptr [rip + 5f + {4 * i}]" for i in range(len(constants))]
+    code += ["vmulps zmm9, zmm9, dword ptr [r9]{1to16}", "mov r10, rdi", "mov r11, rsi", "mov r12, r8", "mov r13, rbx",
+             "2:", "vbroadcastss zmm8, dword ptr [r12]", "vmulps zmm8, zmm8, zmm9", "vpxorq zmm6, zmm6, zmm6",
+             "vpxorq zmm7, zmm7, zmm7", "mov r14, r11", "mov r15, rcx", "3:"]
+    # t = (x - top) * factor / ln 2; with n the whole number below it, 2^(t - n) * 2^n
+    both = [(0, 1, 2, 6, ""), (3, 4, 5, 7, " + 64")]
+    for t, n, y, _, at in both:
+        code += [f"vmovups zmm{t}, zmmword ptr [r14{at}]", f"vfmsub213ps zmm{t}, zmm9, zmm8", f"vmaxps zmm{t}, zmm{t}, zmm10",
+                 f"vrndscaleps zmm{n}, zmm{t}, 9", f"vsubps zmm{t}, zmm{t}, zmm{n}", f"vmovaps zmm{y}, zmm11"]
+    for c in range(12, 17):
+        code += [f"vfmadd213ps zmm{y}, zmm{t}, zmm{c}" for t, _, y, _, _ in both]
+    for _, n, y, total, at in both:
+        code += [f"vscalefps zmm{y}, zmm{y}, zmm{n}", f"vmovups zmmword ptr [r14{at}], zmm{y}",
+                 f"vaddps zmm{total}, zmm{total}, zmm{y}"]
+    words = ",".join(str(struct.unpack("<I", struct.pack("<f", c))[0]) for c in constants)
+    code += ["add r14, 128", "dec r15", "jnz 3b", "vaddps zmm6, zmm6, zmm7", *reduce("add"), "vmovss dword ptr [r13], xmm6",
+             "add r11, rdx", "add r12, 4", "add r13, 4", "dec r10", "jnz 2b", "jmp 6f", "5:", f".long {words}", "6:"]
+    return loop("rowWeights", "## x = e^((x - top) * factor) for `rows` rows, `stride` bytes apart, of `n` x 32 float32 values, each with a top of its\n"
+                "## own, no smaller than its values. `sums`: the sum of each row. `factor`: the address of a float32 value. AVX-512.",
+                "rows: int, n: int, x: int, stride: int, tops: int, factor: int, sums: int",
+                '"rdi" = rows, "rsi" = x, "rdx" = stride, "rcx" = n, "r8" = tops, "r9" = factor, "rbx" = sums', code, "z", 17,
+                "r10 r11 r12 r13 r14 r15")
+
+
 text = HEAD
 text += "".join(tile("z", 16, 4, t) for t in range(1, ROWS + 1)) + dispatch("tileAvx512", "512")
 text += tile("y", 8, 8, 1) + "".join(tile("y", 8, 2, t) for t in range(2, ROWS + 1)) + dispatch("tileAvx2", "2")
 text += exponential("expAvx512", "z", 16) + exponential("expAvx2", "y", 8)
 text += largest("largestAvx512", "z", 16) + largest("largestAvx2", "y", 8)
+text += row_tops() + row_weights()
 Path(__file__).resolve().parents[1].joinpath("source/kernel/tiles.lphc").write_text(text)

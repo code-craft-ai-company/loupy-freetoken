@@ -72,7 +72,7 @@ pub class Engine {
         let checkpoint: Checkpoint = openCheckpoint(files);
         let limit = if (args.context < config.maxPositions) { args.context } else { config.maxPositions };
         let numPages = (limit + PAGE_SIZE - 1) / PAGE_SIZE;
-        let pool = Pool(args.threads, numPages * PAGE_SIZE, config.expertIntermediate, args.level);
+        let pool = Pool(args.threads, config.headDim, config.expertIntermediate, args.level);
         let widest = if (args.chunk > 0) { args.chunk } else if (config.moeLayers() > 0) { MOE_CHUNK } else { DENSE_CHUNK };
         let chunk = if (widest < limit) { widest } else { limit };
         var slots = args.expertSlots;

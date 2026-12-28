@@ -7,9 +7,9 @@
 import platform.sys as sys;
 from core.math import (cos, sin, pow, sqrt);
 from kernel.ops import (EXP_SCRATCH, alignedWidth, rmsNorm);
-from kernel.attention import (attentionUnits, A_COUNT, A_HEADS, A_KV_HEADS, A_DIM, A_PAGE_SIZE, A_QUERIES,
-    A_QUERY_STRIDE, A_KEYS, A_VALUES, A_PAGE_TABLE, A_FIRST, A_OUT, A_OUT_STRIDE, A_SCALE, A_KEY_ROWS, A_VALUE_ROWS,
-    A_KV_STRIDE, A_QUERY_NORM, A_KEY_NORM, A_EPS, A_ROPE);
+from kernel.attention import (attentionShare, attentionUnits, A_COUNT, A_HEADS, A_KV_HEADS, A_DIM, A_PAGE_SIZE,
+    A_QUERIES, A_QUERY_STRIDE, A_KEYS, A_VALUES, A_PAGE_TABLE, A_FIRST, A_OUT, A_OUT_STRIDE, A_SCALE, A_KEY_ROWS, A_VALUE_ROWS,
+    A_KV_STRIDE, A_QUERY_NORM, A_KEY_NORM, A_EPS, A_ROPE, A_SHARE);
 from kernel.mixture import (RUN_WORDS, X_COUNT, X_EXPERTS, X_FIRST, X_HIDDEN, X_INPUT, X_NORMALIZE, X_ORDER, X_PICKS,
     X_RESULT, X_ROWS, X_RUNS, X_ROW_OF, X_SCORES, X_SCORE_STRIDE, X_STRIDE, X_TOKENS, X_TOP, X_WEIGHTS);
 from kernel.parallel import (Pool, JOB_ATTENTION, JOB_BLEND, JOB_GATHER, JOB_HEADS, JOB_ROUTE, ROW_GROUP);
@@ -329,7 +329,9 @@ pub class Qwen3Model {
         pool.setFloatArg(A_EPS, g.normEps);
         pool.setArg(A_ROPE, this.rope);
         pool.run(JOB_HEADS, (count + ROW_GROUP - 1) / ROW_GROUP);
-        pool.run(JOB_ATTENTION, attentionUnits(count, g.heads));
+        let share = attentionShare(count, g.heads, g.kvHeads, pool.threads);
+        pool.setArg(A_SHARE, share);
+        pool.run(JOB_ATTENTION, attentionUnits(count, g.heads, g.kvHeads, share));
         layer.output.apply(pool, count, this.attended, wide, this.result, stride);
     }
 
