@@ -8,7 +8,10 @@
 # several queries at a time.
 
 import platform.sys as sys;
-from kernel.ops import (BLOCK, EXP_SCRATCH, TILE, addProduct, copyFloats, rmsNorm, rotate, softmax, zeroFloats);
+from kernel.amx import (tilesLeave);
+from platform.cpu import (LEVEL_AMX);
+from kernel.ops import (BLOCK, EXP_SCRATCH, TILE, addProduct, amxNarrow, amxPair, amxProduct, copyFloats,
+    rmsNorm, rotate, softmax, zeroFloats);
 
 # The arguments of the two jobs, as words. `A_COUNT` to `A_FIRST` belong to both.
 pub const A_COUNT: int = 0;
@@ -36,6 +39,9 @@ pub const A_ROPE: int = 20;
 ## Queries of one unit, some tiles. A page of keys or values is read from memory once for all of them: at some thousand
 ## tokens the KV of one head is larger than the L2 cache, and reading it for every tile takes longer than the arithmetic.
 const BATCH: int = 96;
+## float32 values for the shape, a page in pairs and a narrow batch, for AMX and heads of up to AMX_DIM values.
+const AMX_ROOM: int = 20496;
+const AMX_DIM: int = 256;
 
 pub func attentionUnits(count: int, heads: int): int {
     return (count + BATCH - 1) / BATCH * heads;
@@ -43,7 +49,7 @@ pub func attentionUnits(count: int, heads: int): int {
 
 ## float32 values of scratch that attentionBatch needs for sequences of up to `longest` tokens.
 pub func attentionScratch(longest: int): int {
-    return EXP_SCRATCH + BATCH * (longest + BLOCK);
+    return EXP_SCRATCH + BATCH * (longest + BLOCK) + AMX_ROOM;
 }
 
 ## Unit `unit`: one head for one batch of tokens. Every token sees the positions up to its own.
@@ -70,10 +76,24 @@ pub func attentionBatch(level: int, args: int, unit: int, scratch: int): void {
     let queries = sys.getI64(args + 8 * A_QUERIES) + 4 * (t0 * queryStride + h * dim);
     let keys = sys.getI64(args + 8 * A_KEYS);
     zeroFloats(rows * width, scores);
+    let amx = level >= LEVEL_AMX and rows >= 8 and dim <= AMX_DIM and dim % 32 == 0 and pageSize == BLOCK;
+    let shape = scores + 4 * BATCH * width;
+    let pairs = shape + 64;
+    let narrow = pairs + 2 * BLOCK * AMX_DIM;
+    if (amx) {
+        amxNarrow(rows, dim, queries, queryStride, narrow);
+    }
     var p = 0;
     while (p < pages) {
         let at = 4 * pageSize * dim * (sys.getI64(pageTable + 8 * p) * kvHeads + kv);
         let t = firstTile(p * pageSize, before);
+        if (amx) {
+            amxPair(pageSize, dim, keys + at, pageSize, pairs);
+            amxProduct(rows - t, pageSize, dim, narrow + 2 * t * dim, 2 * dim, pairs,
+                scores + 4 * (t * width + p * pageSize), width, shape);
+            p = p + 1;
+            continue;
+        }
         addProduct(level, rows - t, pageSize, dim, queries + 4 * t * queryStride, queryStride, keys + at, pageSize,
             scores + 4 * (t * width + p * pageSize), width);
         p = p + 1;
@@ -95,9 +115,20 @@ pub func attentionBatch(level: int, args: int, unit: int, scratch: int): void {
         let at = 4 * pageSize * dim * (sys.getI64(pageTable + 8 * p) * kvHeads + kv);
         let left = before + rows - p * pageSize;
         let t = firstTile(p * pageSize, before);
+        if (amx) {
+            # the whole page: positions that no row sees have no weight
+            amxNarrow(rows - t, pageSize, scores + 4 * (t * width + p * pageSize), width, narrow);
+            amxPair(dim, pageSize, values + at, dim, pairs);
+            amxProduct(rows - t, dim, pageSize, narrow, 2 * pageSize, pairs, out + 4 * t * outStride, outStride, shape);
+            p = p + 1;
+            continue;
+        }
         addProduct(level, rows - t, dim, if (left < pageSize) { left } else { pageSize },
             scores + 4 * (t * width + p * pageSize), width, values + at, dim, out + 4 * t * outStride, outStride);
         p = p + 1;
+    }
+    if (amx) {
+        tilesLeave();
     }
 }
 

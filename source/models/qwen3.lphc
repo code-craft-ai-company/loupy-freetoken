@@ -12,7 +12,7 @@ from kernel.attention import (attentionUnits, A_COUNT, A_HEADS, A_KV_HEADS, A_DI
     A_KV_STRIDE, A_QUERY_NORM, A_KEY_NORM, A_EPS, A_ROPE);
 from kernel.mixture import (RUN_WORDS, X_COUNT, X_EXPERTS, X_FIRST, X_HIDDEN, X_INPUT, X_NORMALIZE, X_ORDER, X_PICKS,
     X_RESULT, X_ROWS, X_RUNS, X_ROW_OF, X_SCORES, X_SCORE_STRIDE, X_STRIDE, X_TOKENS, X_TOP, X_WEIGHTS);
-from kernel.parallel import (Pool, JOB_ATTENTION, JOB_BLEND, JOB_GATHER, JOB_HEADS, JOB_ROUTE, ROW_GROUP, TOKEN_GROUP);
+from kernel.parallel import (Pool, JOB_ATTENTION, JOB_BLEND, JOB_GATHER, JOB_HEADS, JOB_ROUTE, ROW_GROUP);
 from models.config import (ModelConfig);
 from models.packed import (PackedMatrix, RowReader, loadVector);
 from models.safetensors import (Checkpoint, Tensor);
@@ -113,7 +113,7 @@ pub class Qwen3Model {
     pub let config: ModelConfig;
     pub let chunk: int;
     pub let pageSize: int;
-    let pool: Pool;
+    pub let pool: Pool;
     let embedding: RowReader;
     let head: PackedMatrix;
     let finalNorm: int;
@@ -206,7 +206,7 @@ pub class Qwen3Model {
         this.filled = sys.pagesAlloc(8 * (g.experts + 1));
         this.order = sys.pagesAlloc(8 * chunk * (g.expertsPerToken + 1));
         this.rowOf = sys.pagesAlloc(8 * chunk * (g.expertsPerToken + 1));
-        this.runs = sys.pagesAlloc(8 * RUN_WORDS * (chunk * g.expertsPerToken / TOKEN_GROUP + g.experts + 1));
+        this.runs = sys.pagesAlloc(8 * RUN_WORDS * (chunk * g.expertsPerToken / pool.rowGroup + g.experts + 1));
         this.guesses = sys.pagesAlloc(8 * chunk * (g.expertsPerToken + 1));
         this.guessWeights = sys.pagesAlloc(4 * chunk * (g.expertsPerToken + 1));
         this.guessed = sys.pagesAlloc(8 * (g.experts + 1));
@@ -488,7 +488,7 @@ pub class Qwen3Model {
             let last = sys.getI64(this.starts + 8 * (wanted[i] + 1));
             while (at < last) {
                 let words = this.runs + 8 * RUN_WORDS * units;
-                let rows = if (last - at < TOKEN_GROUP) { last - at } else { TOKEN_GROUP };
+                let rows = if (last - at < this.pool.rowGroup) { last - at } else { this.pool.rowGroup };
                 sys.putI64(words, cache.addressOf(place, wanted[i]));
                 sys.putI64(words + 8, at);
                 sys.putI64(words + 16, rows);

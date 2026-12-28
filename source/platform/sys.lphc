@@ -27,6 +27,7 @@ const MADV_HUGEPAGE: int = 14;
 const HUGE_FROM: int = 4194304;
 const SYS_SYSINFO: int = 99;
 const SYS_GETRANDOM: int = 318;
+const SYS_ARCH_PRCTL: int = 158;
 const EAGAIN_RESULT: int = -11;
 const EINTR_RESULT: int = -4;
 
@@ -204,6 +205,12 @@ func numberIn(path: string, label: string): int {
         i = i + 1;
     }
     return v;
+}
+
+## Ask for the tile registers of AMX, which Linux gives only to processes that asked.
+pub func tilesPermitted(): bool {
+    # ARCH_REQ_XCOMP_PERM, XFEATURE_XTILEDATA
+    return syscall6(SYS_ARCH_PRCTL, 4131, 18, 0, 0, 0, 0) == 0;
 }
 
 ## A random number that is not negative.

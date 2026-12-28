@@ -107,6 +107,14 @@ of the 6144 experts, one run each:
 | next request, which repeats all but some 130 tokens | 8 s | 9 s |
 | each further token | 0.4 s | 0.6 s |
 
+`--amx` uses the matrix unit of newer Intel processors (Sapphire Rapids and later) for prompts. It rounds, so answers can
+differ from those without it. Further tokens take as long as before, and so do short prompts, which wait for the disk. A
+prompt of 2,343 tokens took 15 s with it and 32 s without in the same hour, and the longer ones, one run each:
+
+| prompt | 4,531 tokens | 13,356 tokens |
+| --- | --- | --- |
+| first token after | 69 s | 3 1/3 min |
+
 From some thousand tokens on, most of the time goes into attention, whose work grows with the square of the length.
 
 ## Testing
