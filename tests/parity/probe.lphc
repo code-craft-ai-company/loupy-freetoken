@@ -222,7 +222,7 @@ func productError(level: int, rows: int, outputs: int, inputs: int, wide: bool):
     var worst = 0.0;
     var b = 0;
     while (b < packedBlocks(outputs)) {
-        packBlock(b, words, packed, scratch);
+        packBlock(level, b, words, packed, scratch);
         multiplyBlock(level, b, rows, inputs, x, inputs, y, stride, packed, format, scratch);
         b = b + 1;
     }
@@ -505,6 +505,11 @@ func main(): int {
         weights(a[1], a[2], a[3].toInt());
     } else if (what == "products") {
         products();
+    } else if (what == "memory") {
+        println(i"{$ sys.memoryAvailable() $}");
+        if (a.len() > 5) {
+            println(i"{$ sys.groupLeft(a[1], a[2], a[3], a[4], a[5].toInt()) $}");
+        }
     } else if (what == "curves") {
         curves();
     } else if (what == "sample") {

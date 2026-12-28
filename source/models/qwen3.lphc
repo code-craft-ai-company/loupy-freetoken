@@ -145,11 +145,15 @@ pub class Qwen3Model {
     let filled: int;
     let order: int;
     let rowOf: int;
+    # for `guessNext`: the picks, their weights, and which experts are among them
+    let guesses: int;
+    let guessWeights: int;
+    let guessed: int;
     ## The logits of the last forward pass: `config.vocab` float32 values.
     pub let logits: int;
 
-    ## `chunk`: the most tokens of one pass. `positions`: the longest sequence. `expertSlots` and
-    ## `expertBytes`: see expertPools.
+    ## `chunk`: the most tokens of one pass. `positions`: the longest sequence. `expertSlots` and `expertBytes`: see
+    ## expertPools; when both are 0, the experts get most of the memory that is left.
     new(pool: Pool, c: Checkpoint, g: ModelConfig, chunk: int, pageSize: int, numPages: int, positions: int,
             expertSlots: int, expertBytes: int) {
         this.pool = pool;
@@ -172,15 +176,6 @@ pub class Qwen3Model {
             let layer = loadLayer(pool, c, g, i, index);
             this.layers.push(layer);
             i = i + 1;
-        }
-        if (moe > 0) {
-            let sources = expertSources(c, g);
-            var pools: list[int] = [];
-            var places: list[int] = [];
-            this.experts = expertPools(sources, g.experts, g.expertIntermediate, g.hidden, expertSlots, expertBytes,
-                edits: pools, edits: places);
-            this.poolOf = pools;
-            this.placeOf = places;
         }
         this.layerFloats = numPages * pageSize * g.kvHeads * g.headDim;
         this.keys = sys.pagesAlloc(4 * g.layers * numPages * pageSize * g.kvHeads * g.headDim);
@@ -206,7 +201,24 @@ pub class Qwen3Model {
         this.filled = sys.pagesAlloc(8 * (g.experts + 1));
         this.order = sys.pagesAlloc(8 * chunk * (g.expertsPerToken + 1));
         this.rowOf = sys.pagesAlloc(8 * chunk * (g.expertsPerToken + 1));
+        this.guesses = sys.pagesAlloc(8 * chunk * (g.expertsPerToken + 1));
+        this.guessWeights = sys.pagesAlloc(4 * chunk * (g.expertsPerToken + 1));
+        this.guessed = sys.pagesAlloc(8 * (g.experts + 1));
         this.logits = sys.pagesAlloc(4 * alignedWidth(g.vocab));
+        if (moe > 0) {
+            # what was allocated above counts as used once it is touched
+            let room = 8 * g.layers * this.layerFloats + hidden * (3 + g.expertsPerToken)
+                + 8 * chunk * (alignedWidth(g.heads * g.headDim) + alignedWidth(g.kvHeads * g.headDim) + alignedWidth(widest));
+            let bytes = if (expertSlots > 0 or expertBytes > 0) { expertBytes }
+                else { largest((sys.memoryAvailable() - room) / 10 * 9, 1) };
+            let sources = expertSources(c, g);
+            var pools: list[int] = [];
+            var places: list[int] = [];
+            this.experts = expertPools(sources, g.experts, g.expertIntermediate, g.hidden, expertSlots, bytes,
+                edits: pools, edits: places);
+            this.poolOf = pools;
+            this.placeOf = places;
+        }
     }
 
     ## The expert cache: a pool for each layout, none for a dense model.
@@ -251,7 +263,7 @@ pub class Qwen3Model {
             this.addResult(count);
             this.normalized(count, layer.postNorm);
             if (layer.moeIndex >= 0) {
-                this.mixture(layer, count);
+                this.mixture(layer, i, count);
             } else {
                 this.dense(layer, count);
             }
@@ -331,30 +343,20 @@ pub class Qwen3Model {
 
     ## Route every token to its best experts, then run the experts one after the other, each on all of its tokens. Those in memory come
     ## first, while the others are read from the disk; `blendToken` adds their outputs in a fixed order.
-    func mixture(layer: DecoderLayer, count: int): void {
+    func mixture(layer: DecoderLayer, index: int, count: int): void {
         let g: ModelConfig = this.config;
         let pool: Pool = this.pool;
         let cache: ExpertCache = this.experts[this.poolOf[layer.moeIndex]];
         let stride = alignedWidth(g.hidden);
-        let routes = alignedWidth(g.experts);
         let top = g.expertsPerToken;
-        let gate: PackedMatrix = layer.mlp[0];
-        gate.apply(pool, count, this.normed, stride, this.router, routes);
-        pool.setArg(X_TOKENS, count);
-        pool.setArg(X_EXPERTS, g.experts);
-        pool.setArg(X_TOP, top);
-        pool.setArg(X_SCORES, this.router);
-        pool.setArg(X_SCORE_STRIDE, routes);
-        pool.setArg(X_PICKS, this.picks);
-        pool.setArg(X_WEIGHTS, this.pickWeights);
-        pool.setArg(X_NORMALIZE, if (g.normTopK) { 1 } else { 0 });
-        pool.run(JOB_ROUTE, (count + ROW_GROUP - 1) / ROW_GROUP);
+        this.route(layer, count, this.normed, this.picks, this.pickWeights);
         let place = this.placeOf[layer.moeIndex];
         let picked = this.group(count * top);
         var wanted: list[int] = [];
         safe {
             wanted = cache.expect(place, picked);
         }
+        this.guessNext(index + 1, count);
         var first = 0;
         while (first < wanted.len()) {
             let end = if (wanted.len() - first < cache.batch) { wanted.len() } else { first + cache.batch };
@@ -373,6 +375,57 @@ pub class Qwen3Model {
         pool.setArg(X_RESULT, this.result);
         pool.setArg(X_ROW_OF, this.rowOf);
         pool.run(JOB_BLEND, (count + ROW_GROUP - 1) / ROW_GROUP);
+    }
+
+    ## Choose the experts of `count` rows by the router of a layer.
+    func route(layer: DecoderLayer, count: int, rows: int, picks: int, weights: int): void {
+        let g: ModelConfig = this.config;
+        let pool: Pool = this.pool;
+        let routes = alignedWidth(g.experts);
+        let gate: PackedMatrix = layer.mlp[0];
+        gate.apply(pool, count, rows, alignedWidth(g.hidden), this.router, routes);
+        pool.setArg(X_TOKENS, count);
+        pool.setArg(X_EXPERTS, g.experts);
+        pool.setArg(X_TOP, g.expertsPerToken);
+        pool.setArg(X_SCORES, this.router);
+        pool.setArg(X_SCORE_STRIDE, routes);
+        pool.setArg(X_PICKS, picks);
+        pool.setArg(X_WEIGHTS, weights);
+        pool.setArg(X_NORMALIZE, if (g.normTopK) { 1 } else { 0 });
+        pool.run(JOB_ROUTE, (count + ROW_GROUP - 1) / ROW_GROUP);
+    }
+
+    ## Let the disk begin with the experts of layer `index` while the layer before it is computed. Its router gets x as it
+    ## is, without that layer's experts and its own attention: these change few of the picks. Uses `result` as room.
+    func guessNext(index: int, count: int): void {
+        let g: ModelConfig = this.config;
+        if (index >= g.layers) {
+            return;
+        }
+        let layer: DecoderLayer = this.layers[index];
+        if (layer.moeIndex < 0) {
+            return;
+        }
+        let cache: ExpertCache = this.experts[this.poolOf[layer.moeIndex]];
+        if (cache.slots == cache.total()) {
+            return;
+        }
+        this.pool.normalize(count, g.hidden, alignedWidth(g.hidden), this.result, this.x, layer.postNorm, g.normEps);
+        this.route(layer, count, this.result, this.guesses, this.guessWeights);
+        sys.bytesZero(this.guessed, 8 * g.experts);
+        var i = 0;
+        while (i < count * g.expertsPerToken) {
+            sys.putI64(this.guessed + 8 * sys.getI64(this.guesses + 8 * i), 1);
+            i = i + 1;
+        }
+        let place = this.placeOf[layer.moeIndex];
+        i = 0;
+        while (i < g.experts) {
+            if (sys.getI64(this.guessed + 8 * i) != 0) {
+                cache.hint(place, i);
+            }
+            i = i + 1;
+        }
     }
 
     func setRows(top: int, stride: int): void {
@@ -452,4 +505,8 @@ func ropeTable(positions: int, dim: int, theta: float): int {
         j = j + 1;
     }
     return table;
+}
+
+func largest(a: int, b: int): int {
+    return if (a > b) { a } else { b };
 }

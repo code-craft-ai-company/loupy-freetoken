@@ -130,26 +130,64 @@ pub func memoryTotal(): int {
     return total;
 }
 
-## The bytes of main memory that programs can still get: what is free or holds file pages that can be dropped, and no more
-## than the limit of the control group, as in a container. Half of the memory when the system does not say.
+## The bytes of main memory that this process can still get: what is free or holds file pages that can be dropped, and no
+## more than its control group has left, as in a container. Half of the memory when the system does not say.
 pub func memoryAvailable(): int {
     let kib = numberIn("/proc/meminfo", "MemAvailable:");
-    let limit = numberIn("/sys/fs/cgroup/memory.max", "");
-    let free = if (kib > 0) { 1024 * kib } else { memoryTotal() / 2 };
-    return if (limit > 0 and limit < free) { limit } else { free };
+    var free = if (kib > 0) { 1024 * kib } else { memoryTotal() / 2 };
+    # a line for each hierarchy: its number, its controllers and the path of the group; no controllers in version 2
+    for (line in headOf("/proc/self/cgroup").split("\n")) {
+        let parts = line.split(":");
+        if (parts.len() < 3) {
+            continue;
+        }
+        if (parts[1] == "") {
+            free = groupLeft("/sys/fs/cgroup", parts[2], "/memory.max", "anon ", free);
+        } else if (parts[1].split(",").contains("memory")) {
+            free = groupLeft("/sys/fs/cgroup/memory", parts[2], "/memory.limit_in_bytes", "total_rss ", free);
+        }
+    }
+    return free;
 }
 
-## The whole number after the first `label` in the first 4 KiB of a system file; -1 when there is none.
-func numberIn(path: string, label: string): int {
+## The least of `free` and what the group at `path` and the groups around it have left. `used`: the entry of memory.stat
+## for memory that cannot be dropped. In a container the path may be that of the host, of which only the root is there.
+pub func groupLeft(root: string, path: string, limitName: string, used: string, free: int): int {
+    var least = free;
+    var group = if (path == "/") { "" } else { path };
+    while (true) {
+        let limit = numberIn(root + group + limitName, "");
+        if (limit > 0) {
+            let taken = numberIn(root + group + "/memory.stat", used);
+            let left = if (taken < limit) { limit - (if (taken > 0) { taken } else { 0 }) } else { 0 };
+            least = if (left < least) { left } else { least };
+        }
+        let up = group.lastIndexOf("/");
+        if (up < 0) {
+            return least;
+        }
+        group = group.slice(0, up);
+    }
+    return least;
+}
+
+## The first 4 KiB of a system file, "" when there is none.
+func headOf(path: string): string {
     let fd = openReadOnly(path);
     if (fd < 0) {
-        return -1;
+        return "";
     }
     let block = pagesAlloc(4096);
     let n = fdRead(fd, block, 4096);
     fdClose(fd);
-    let text = stringLoad(block, n);
+    let text = if (n > 0) { stringLoad(block, n) } else { "" };
     pagesFree(block, 4096);
+    return text;
+}
+
+## The whole number after the first `label` in the first 4 KiB of a system file; -1 when there is none.
+func numberIn(path: string, label: string): int {
+    let text = headOf(path);
     let at = text.indexOf(label);
     if (at < 0) {
         return -1;

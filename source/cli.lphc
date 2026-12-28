@@ -46,7 +46,7 @@ both:
   --threads N                  (one a processor)
   --max-seq-len-override N     the longest prompt and answer together (4096)
   --max-prefill-length N       prompt tokens of one pass (2048 with experts, else 256)
-  --moe-cache-size N           experts to keep in memory (as many as fit in 3/4 of what is available)
+  --moe-cache-size N           experts to keep in memory (as many as fit in 9/10 of the memory that is left)
   --moe-cache-rate X           the same as a share of all experts, 0 to 1
   --moe-cache-mem SIZE         the same as an amount, such as 12GiB or 800MiB
 """;

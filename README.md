@@ -101,6 +101,17 @@ same kind of machine a prompt of 12,736 tokens went from 25 to 15 minutes, and o
 which was the disk. On Qwen3-0.6B, 11,396 tokens went from 243 to 142 s. (Measured with
 batches of 48 queries; the 96 used now were a little faster in a benchmark of attention alone.)
 
+Loading experts was made faster after these tables. Qwen3-Coder-30B-A3B in Q4_K_M, a server with a full cache, the mean
+of two runs before and after:
+
+| | loading, before | now | all, before | now |
+| --- | --- | --- | --- | --- |
+| prompt of 29 tokens | 3.3 s | 2.6 s | 5.8 s | 5.2 s |
+| then one of 2,343 tokens | 7.2 s | 2.1 s | 53 s | 45 s |
+| each further token, from the tenth on | 27-63 ms | 13-32 ms | 238 ms | 226 ms |
+
+The whole times vary by a tenth or more between runs, the loading by less.
+
 ## Testing
 
 ```bash
