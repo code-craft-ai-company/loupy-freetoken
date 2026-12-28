@@ -26,8 +26,13 @@ Tensors are raw addresses, not Loup objects. Every heavy product has the shape
 - **Layout.** A weight matrix is packed in blocks of 64 outputs, `[input][output]`, the order in which a tile reads it.
   bf16 weights stay bf16 and are widened to float32 a part of a block at a time, once for up to 48 tokens. A KV page
   has 64 positions and stores its keys as `[dim][position]`, so attention needs no packing.
-- **Attention in batches.** At some thousand tokens the keys and values of one head do not fit in the L2 cache. 96
-  queries go through them together, a page at a time, so a page is read from memory once for 16 tiles.
+- **Attention in batches.** At some thousand tokens the keys and values do not fit in any cache, and reading them takes
+  longer than the arithmetic for a few queries. So up to 768 queries go through them together: some tokens for all the
+  query heads that share a key head, 96 tokens where 8 do. A strip of 256 positions at a time, some 30 queries go from
+  the scores to the weights to the sum of the values, which stays within the L1 cache. The softmax needs the largest
+  score of the whole row and the sum of all weights, which are not known yet: a strip counts from the largest score so
+  far, a larger one scales down what was added before, and the division by the sum comes last. The strips begin at the
+  same positions for all queries, so a result does not depend on the others in the batch.
 - **Quantised weights** keep the codes and scales of the checkpoint, in the same blocks of 64 outputs: a group of
   inputs is a head with the scales of the 64 outputs and then a row of 64 codes for each input. `kernel/quant.lphc`
   packs them and expands a part at a time to float32, like bf16, and the tiles do the rest. Codes take 4, 6 or 8 bits;
@@ -45,7 +50,8 @@ Tensors are raw addresses, not Loup objects. Every heavy product has the shape
   uses it for its two products as well. Inputs, quantised weights, keys and scores are rounded to 8 significant bits,
   numbers near zero below the normal range count as zero, and a sum is no longer in the order of the inputs. So an
   answer can leave that of the reference, where two tokens or two experts are almost equally likely, and AMX is never
-  chosen by itself. The tests compare it with a reference that rounds the same values.
+  chosen by itself. The tests compare it with a reference that rounds the same values; an answer may leave that only
+  where the reference itself does when its values change by 2e-7 before they are rounded.
 - **Results.** Without AMX, a tile adds the products of a sum in the order of the inputs, so a row does not depend on
   the number of threads or on the rows computed with it. It does depend on the instructions: FMA rounds once where plain loops round
   twice.

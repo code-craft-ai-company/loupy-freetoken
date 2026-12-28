@@ -1022,3 +1022,125 @@ pub func largestAvx2(n: int, x: int, top: int): void {
         clobbers: ["memory", "cc", "ymm0", "ymm1", "ymm2", "ymm3"]
     }
 }
+
+## The largest value of each of `rows` rows, `stride` bytes apart, of `n` x 32 float32 values. AVX-512.
+@unsafe("the memory belongs to the caller; the processor has the instructions")
+pub func rowTops(rows: int, n: int, x: int, stride: int, tops: int): void {
+    asm {
+        "mov r10, rdi\n"
+        "mov r11, rsi\n"
+        "mov r12, r8\n"
+        "2:\n"
+        "vmovups zmm6, zmmword ptr [r11]\n"
+        "vmovaps zmm7, zmm6\n"
+        "mov r14, r11\n"
+        "mov r15, rcx\n"
+        "3:\n"
+        "vmaxps zmm6, zmm6, zmmword ptr [r14]\n"
+        "vmaxps zmm7, zmm7, zmmword ptr [r14 + 64]\n"
+        "add r14, 128\n"
+        "dec r15\n"
+        "jnz 3b\n"
+        "vmaxps zmm6, zmm6, zmm7\n"
+        "vextractf64x4 ymm7, zmm6, 1\n"
+        "vmaxps ymm6, ymm6, ymm7\n"
+        "vextractf128 xmm7, ymm6, 1\n"
+        "vmaxps xmm6, xmm6, xmm7\n"
+        "vmovhlps xmm7, xmm6, xmm6\n"
+        "vmaxps xmm6, xmm6, xmm7\n"
+        "vmovshdup xmm7, xmm6\n"
+        "vmaxss xmm6, xmm6, xmm7\n"
+        "vmovss dword ptr [r12], xmm6\n"
+        "add r11, rdx\n"
+        "add r12, 4\n"
+        "dec r10\n"
+        "jnz 2b\n"
+        "vzeroupper\n"
+        in: "rdi" = rows, "rsi" = x, "rdx" = stride, "rcx" = n, "r8" = tops
+        clobbers: ["r10", "r11", "r12", "r14", "r15", "memory", "cc", "zmm0", "zmm1", "zmm2", "zmm3", "zmm4", "zmm5", "zmm6",
+        "zmm7"]
+    }
+}
+
+## x = e^((x - top) * factor) for `rows` rows, `stride` bytes apart, of `n` x 32 float32 values, each with a top of its
+## own, no smaller than its values. `sums`: the sum of each row. `factor`: the address of a float32 value. AVX-512.
+@unsafe("the memory belongs to the caller; the processor has the instructions")
+pub func rowWeights(rows: int, n: int, x: int, stride: int, tops: int, factor: int, sums: int): void {
+    asm {
+        "vbroadcastss zmm9, dword ptr [rip + 5f + 0]\n"
+        "vbroadcastss zmm10, dword ptr [rip + 5f + 4]\n"
+        "vbroadcastss zmm11, dword ptr [rip + 5f + 8]\n"
+        "vbroadcastss zmm12, dword ptr [rip + 5f + 12]\n"
+        "vbroadcastss zmm13, dword ptr [rip + 5f + 16]\n"
+        "vbroadcastss zmm14, dword ptr [rip + 5f + 20]\n"
+        "vbroadcastss zmm15, dword ptr [rip + 5f + 24]\n"
+        "vbroadcastss zmm16, dword ptr [rip + 5f + 28]\n"
+        "vmulps zmm9, zmm9, dword ptr [r9]{1to16}\n"
+        "mov r10, rdi\n"
+        "mov r11, rsi\n"
+        "mov r12, r8\n"
+        "mov r13, rbx\n"
+        "2:\n"
+        "vbroadcastss zmm8, dword ptr [r12]\n"
+        "vmulps zmm8, zmm8, zmm9\n"
+        "vpxorq zmm6, zmm6, zmm6\n"
+        "vpxorq zmm7, zmm7, zmm7\n"
+        "mov r14, r11\n"
+        "mov r15, rcx\n"
+        "3:\n"
+        "vmovups zmm0, zmmword ptr [r14]\n"
+        "vfmsub213ps zmm0, zmm9, zmm8\n"
+        "vmaxps zmm0, zmm0, zmm10\n"
+        "vrndscaleps zmm1, zmm0, 9\n"
+        "vsubps zmm0, zmm0, zmm1\n"
+        "vmovaps zmm2, zmm11\n"
+        "vmovups zmm3, zmmword ptr [r14 + 64]\n"
+        "vfmsub213ps zmm3, zmm9, zmm8\n"
+        "vmaxps zmm3, zmm3, zmm10\n"
+        "vrndscaleps zmm4, zmm3, 9\n"
+        "vsubps zmm3, zmm3, zmm4\n"
+        "vmovaps zmm5, zmm11\n"
+        "vfmadd213ps zmm2, zmm0, zmm12\n"
+        "vfmadd213ps zmm5, zmm3, zmm12\n"
+        "vfmadd213ps zmm2, zmm0, zmm13\n"
+        "vfmadd213ps zmm5, zmm3, zmm13\n"
+        "vfmadd213ps zmm2, zmm0, zmm14\n"
+        "vfmadd213ps zmm5, zmm3, zmm14\n"
+        "vfmadd213ps zmm2, zmm0, zmm15\n"
+        "vfmadd213ps zmm5, zmm3, zmm15\n"
+        "vfmadd213ps zmm2, zmm0, zmm16\n"
+        "vfmadd213ps zmm5, zmm3, zmm16\n"
+        "vscalefps zmm2, zmm2, zmm1\n"
+        "vmovups zmmword ptr [r14], zmm2\n"
+        "vaddps zmm6, zmm6, zmm2\n"
+        "vscalefps zmm5, zmm5, zmm4\n"
+        "vmovups zmmword ptr [r14 + 64], zmm5\n"
+        "vaddps zmm7, zmm7, zmm5\n"
+        "add r14, 128\n"
+        "dec r15\n"
+        "jnz 3b\n"
+        "vaddps zmm6, zmm6, zmm7\n"
+        "vextractf64x4 ymm7, zmm6, 1\n"
+        "vaddps ymm6, ymm6, ymm7\n"
+        "vextractf128 xmm7, ymm6, 1\n"
+        "vaddps xmm6, xmm6, xmm7\n"
+        "vmovhlps xmm7, xmm6, xmm6\n"
+        "vaddps xmm6, xmm6, xmm7\n"
+        "vmovshdup xmm7, xmm6\n"
+        "vaddss xmm6, xmm6, xmm7\n"
+        "vmovss dword ptr [r13], xmm6\n"
+        "add r11, rdx\n"
+        "add r12, 4\n"
+        "add r13, 4\n"
+        "dec r10\n"
+        "jnz 2b\n"
+        "jmp 6f\n"
+        "5:\n"
+        ".long 1069066811,3271294976,989206789,1007896583,1030007331,1047915220,1060205179,1065353215\n"
+        "6:\n"
+        "vzeroupper\n"
+        in: "rdi" = rows, "rsi" = x, "rdx" = stride, "rcx" = n, "r8" = tops, "r9" = factor, "rbx" = sums
+        clobbers: ["r10", "r11", "r12", "r13", "r14", "r15", "memory", "cc", "zmm0", "zmm1", "zmm2", "zmm3", "zmm4", "zmm5",
+        "zmm6", "zmm7", "zmm8", "zmm9", "zmm10", "zmm11", "zmm12", "zmm13", "zmm14", "zmm15", "zmm16"]
+    }
+}

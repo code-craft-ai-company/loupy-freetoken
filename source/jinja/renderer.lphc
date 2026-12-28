@@ -1784,7 +1784,7 @@ func quoteRepr(s: string): string {
             out.push("\\r");
         } else if (c == "\t") {
             out.push("\\t");
-        } else if (isControl(c) or c == "\x7f") {
+        } else if (isControl(c) or (c.byteLength() == 1 and (c.byteAt(0) as int) == 127)) {
             out.push(controlText(c, "\\x"));
         } else {
             out.push(c);

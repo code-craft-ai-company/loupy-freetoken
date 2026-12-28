@@ -258,10 +258,10 @@ pub class Pool {
     let scratch: int;
     var handles: list[ThreadHandle[int]] = [];
 
-    ## `longest`: the most positions that attention looks back on. `level`: the vector instructions to use, one of
+    ## `headDim`: the values of one attention head. `level`: the vector instructions to use, one of
     ## platform/cpu.lphc, or -1 for the best that gives exact results. One that the machine does not have becomes that.
     ## `middle`: the inner width of an expert.
-    new(threads: int, longest: int, middle: int, level: int) {
+    new(threads: int, headDim: int, middle: int, level: int) {
         this.threads = threads;
         this.state = sys.pagesAlloc(4096);
         let best = cpuLevel();
@@ -271,7 +271,7 @@ pub class Pool {
         let rows = if (amx) { AMX_ROWS } else { TOKEN_GROUP };
         this.rowGroup = rows;
         sys.putI64(this.state + ROWS, rows);
-        let general = 4 * (PRODUCT_SCRATCH + AMX_SCRATCH + attentionScratch(longest) + 4096);
+        let general = 4 * (PRODUCT_SCRATCH + AMX_SCRATCH + attentionScratch(headDim) + 4096);
         sys.putI64(this.state + MIDDLE_AT, general);
         let each = general + 8 * rows * alignedWidth(middle);
         this.scratch = sys.pagesAlloc(each * threads);

@@ -32,14 +32,14 @@ pub func {name}({parameters}): void {{
 '''
 
 
-def tiles(both: bool) -> str:
-    """Up to 32 rows (tiles 0 to 3) or 16 (0 and 1) by 32 columns."""
+def tiles(both: bool, clear: bool) -> str:
+    """Up to 32 rows (tiles 0 to 3) or 16 (0 and 1) by 32 columns; `clear`: the sums begin at zero."""
     # x and w move on in registers of their own
     code = ["mov r11d, 64", "mov r12, r9", "mov r14, rdi", "mov r15, rdx", "lea r10, [rdx + rbx]"]
     if both:
         code += ["mov rax, rsi", "shl rax, 4", "add rax, rdi", "mov r13, r8", "shl r13, 4", "add r13, rcx"]
     sums = [(0, "rcx"), (1, "rcx + 64")] + ([(2, "r13"), (3, "r13 + 64")] if both else [])
-    code += [f"tileloadd tmm{n}, [{at} + r8*1]" for n, at in sums]
+    code += [f"tilezero tmm{n}" if clear else f"tileloadd tmm{n}, [{at} + r8*1]" for n, at in sums]
     code += ["2:", "tileloadd tmm4, [r14 + rsi*1]", "tileloadd tmm6, [r15 + r11*1]", "tdpbf16ps tmm0, tmm4, tmm6",
              "tileloadd tmm7, [r10 + r11*1]", "tdpbf16ps tmm1, tmm4, tmm7"]
     if both:
@@ -48,8 +48,9 @@ def tiles(both: bool) -> str:
     code += [f"tilestored [{at} + r8*1], tmm{n}" for n, at in sums]
     rows = "17 to 32" if both else "1 to 16"
     return function(f"## {rows} rows by 32 columns and `parts` x 32 inputs, at least 1. `w`: 16 columns, and `wNext` bytes on the next 16.\n"
-                    "## Strides in bytes. The tiles have been set for the number of rows.",
-                    f"tiles{2 if both else 1}", "parts: int, x: int, xStride: int, w: int, wNext: int, y: int, yStride: int",
+                    "## Strides in bytes. The tiles have been set for the number of rows."
+                    + (" What was in `y` is not added to." if clear else ""),
+                    f"{'clear' if clear else 'tiles'}{2 if both else 1}", "parts: int, x: int, xStride: int, w: int, wNext: int, y: int, yStride: int",
                     '"rdi" = x, "rsi" = xStride, "rdx" = w, "rcx" = y, "r8" = yStride, "r9" = parts, "rbx" = wNext',
                     code, "rax r10 r11 r12 r13 r14 r15")
 
@@ -84,5 +85,5 @@ pub func tilesLeave(): void {
 '''
 
 
-text = HEAD + pairs + narrow + shape + leave + tiles(False) + tiles(True)
+text = HEAD + pairs + narrow + shape + leave + "".join(tiles(both, clear) for clear in (False, True) for both in (False, True))
 Path(__file__).resolve().parents[1].joinpath("source/kernel/amx.lphc").write_text(text)

@@ -151,9 +151,9 @@ func writeConfig(w: Writer, g: GgufFile, untied: bool, path: string): void {
         w.text("\"norm_topk_prob\":true,");
     }
     if (scaling != "none") {
-        w.text("\"rope_scaling\":\{\"rope_type\":");
+        w.text("\"rope_scaling\":{\"rope_type\":");
         w.quote(scaling);
-        w.text("\},");
+        w.text("},");
     }
     writeFloat(w, "rope_theta", g.floatOf(kind + ".rope.freq_base", 0.0));
     w.text("\"eos_token_id\":[");
@@ -163,7 +163,7 @@ func writeConfig(w: Writer, g: GgufFile, untied: bool, path: string): void {
         w.number(id);
         first = false;
     }
-    w.text(if (untied) { "],\"tie_word_embeddings\":false\}" } else { "],\"tie_word_embeddings\":true\}" });
+    w.text(if (untied) { "],\"tie_word_embeddings\":false}" } else { "],\"tie_word_embeddings\":true}" });
 }
 
 ## The rows of the embedding, which may be more than the tokens.
@@ -232,7 +232,7 @@ func writeTokenizer(w: Writer, g: GgufFile, path: string): void {
         throw GgufError(path + " has no complete vocabulary");
     }
     # every Qwen release normalises to NFC, which a GGUF file does not say
-    w.text("{\"normalizer\":\{\"type\":\"NFC\"\},\"split\":\"qwen2\",\"added_tokens\":[");
+    w.text("{\"normalizer\":{\"type\":\"NFC\"},\"split\":\"qwen2\",\"added_tokens\":[");
     var at = g.textsAt("tokenizer.ggml.tokens");
     var i = 0;
     var first = true;
@@ -240,17 +240,17 @@ func writeTokenizer(w: Writer, g: GgufFile, path: string): void {
         let size = sys.getI64(at);
         # 3: control, 4: added by the user
         if (kinds[i] == 3 or kinds[i] == 4) {
-            w.text(if (first) { "\{" } else { ",\{" });
+            w.text(if (first) { "{" } else { ",{" });
             writeInt(w, "id", i);
             w.text(if (kinds[i] == 3) { "\"special\":true,\"content\":" } else { "\"special\":false,\"content\":" });
             w.quoteBytes(at + 8, size);
-            w.text("\}");
+            w.text("}");
             first = false;
         }
         at = at + 8 + size;
         i = i + 1;
     }
-    w.text("],\"model\":\{\"type\":\"BPE\",\"vocab\":\{");
+    w.text("],\"model\":{\"type\":\"BPE\",\"vocab\":{");
     at = g.textsAt("tokenizer.ggml.tokens");
     i = 0;
     first = true;
@@ -266,7 +266,7 @@ func writeTokenizer(w: Writer, g: GgufFile, path: string): void {
         at = at + 8 + size;
         i = i + 1;
     }
-    w.text("\},\"merges\":[");
+    w.text("},\"merges\":[");
     at = g.textsAt("tokenizer.ggml.merges");
     i = 0;
     while (i < g.countOf("tokenizer.ggml.merges")) {
@@ -276,7 +276,7 @@ func writeTokenizer(w: Writer, g: GgufFile, path: string): void {
         at = at + 8 + size;
         i = i + 1;
     }
-    w.text("]\}\}");
+    w.text("]}}");
 }
 
 func writeTokenizerConfig(w: Writer, g: GgufFile): void {
