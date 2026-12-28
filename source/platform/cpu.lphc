@@ -2,15 +2,19 @@
 
 # Which vector instructions the processor and the system offer.
 
+from platform.sys import (tilesPermitted);
+
 ## Neither of the two below.
 pub const LEVEL_PLAIN: int = 0;
 ## AVX2 and FMA.
 pub const LEVEL_AVX2: int = 1;
 pub const LEVEL_AVX512: int = 2;
+## AMX with bf16, on top of AVX-512. Never chosen by itself, because its products are rounded.
+pub const LEVEL_AMX: int = 3;
 
 ## The registers eax, ebx, ecx, edx of a leaf of cpuid.
 @unsafe("the cpuid instruction; rbx is put back because the compiler may keep something in it")
-func cpuid(leaf: int): (int, int, int, int) {
+func cpuid(leaf: int, part: int): (int, int, int, int) {
     var a: int = 0;
     var b: int = 0;
     var c: int = 0;
@@ -21,10 +25,24 @@ func cpuid(leaf: int): (int, int, int, int) {
         "mov r9, rbx\n"
         "mov rbx, r8\n"
         out: a = "rax", b = "r9", c = "rcx", d = "rdx"
-        in: "rax" = leaf, "rcx" = 0
+        in: "rax" = leaf, "rcx" = part
         clobbers: ["r8"]
     }
     return (a, b, c, d);
+}
+
+## Ask the system for AMX, for this thread and those that it starts later; false when there is none.
+pub func amxStart(): bool {
+    if (cpuLevel() < LEVEL_AVX512) {
+        return false;
+    }
+    let features = cpuid(7, 0).3;
+    # AMX-BF16, AMX-TILE, AVX512-BF16, and the state of the tiles saved by the system
+    if ((cpuid(7, 1).0 >> 5) & 1 == 0 or (features >> 22) & 1 == 0 or (features >> 24) & 1 == 0
+            or savedState() & 393216 != 393216) {
+        return false;
+    }
+    return tilesPermitted();
 }
 
 ## The register state that the system saves for a thread.
@@ -41,14 +59,14 @@ func savedState(): int {
 }
 
 pub func cpuLevel(): int {
-    let most = cpuid(0);
-    let one = cpuid(1);
+    let most = cpuid(0, 0);
+    let one = cpuid(1, 0);
     let fma = (one.2 >> 12) & 1;
     let saves = (one.2 >> 27) & 1;
     if (most.0 < 7 or fma == 0 or saves == 0) {
         return LEVEL_PLAIN;
     }
-    let features = cpuid(7).1;
+    let features = cpuid(7, 0).1;
     let state = savedState();
     if ((features >> 16) & 1 == 1 and state & 230 == 230) {
         return LEVEL_AVX512;

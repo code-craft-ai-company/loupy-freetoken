@@ -10,6 +10,7 @@ from models.config import (ConfigError);
 from models.safetensors import (CheckpointError);
 from models.gguf import (GgufError);
 from models.model_files import (ModelFiles);
+from platform.cpu import (LEVEL_AMX);
 from platform.threads import (processorCount);
 from server.api_server import (ApiServer);
 from server.requests import (SamplingDefaults, samplingDefaults);
@@ -49,6 +50,8 @@ both:
   --moe-cache-size N           experts to keep in memory (as many as fit in 9/10 of the memory that is left)
   --moe-cache-rate X           the same as a share of all experts, 0 to 1
   --moe-cache-mem SIZE         the same as an amount, such as 12GiB or 800MiB
+  --amx                        use the matrix unit of newer Intel processors: long prompts are faster, but it rounds,
+                               so that answers can differ
 """;
 }
 
@@ -203,6 +206,9 @@ func openEngine(o: Options, files: ModelFiles): Engine {
         throw UsageError("give only one of --moe-cache-size, --moe-cache-rate and --moe-cache-mem");
     }
     safe {
+        if (o.has("--amx")) {
+            a.level = LEVEL_AMX;
+        }
         a.threads = o.number("--threads", processorCount(), 1, 256);
         a.context = o.number("--max-seq-len-override", 4096, 2, 1048576);
         a.chunk = o.number("--max-prefill-length", 0, 1, 4096);
@@ -216,6 +222,9 @@ func openEngine(o: Options, files: ModelFiles): Engine {
     let engine = Engine(files, a);
     let ms = (clock.monotonicNs() - start) / 1000000;
     printErr(i"loaded {$ files.path $} ({$ engine.config.modelType $}, {$ engine.config.layers $} layers) in {$ ms $} ms; {$ a.threads $} threads, context {$ engine.context $}");
+    if (o.has("--amx")) {
+        printErr(if (engine.usesAmx()) { "using AMX" } else { "this machine has no AMX; computing without it" });
+    }
     for (cache in engine.model.expertCaches()) {
         printErr(i"expert cache: {$ cache.slots $} of {$ cache.total() $} experts, {$ cache.slots * cache.slotBytes / 1048576 $} MiB");
     }
@@ -256,7 +265,7 @@ func optionsOf(args: list[string], own: list[string], flags: list[string]): Opti
     }
     let o = Options();
     safe {
-        o.read(args, known, flags);
+        o.read(args, known, flags + ["--amx"]);
     }
     return o;
 }

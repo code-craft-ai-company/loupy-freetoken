@@ -38,8 +38,16 @@ Tensors are raw addresses, not Loup objects. Every heavy product has the shape
   registers. It gives the bits that a tile gives.
 - **Whole experts.** When there are enough parts for all threads, a thread takes up to 48 tokens through an expert from
   start to end, and the threads meet once for all experts of a layer that are in memory, not five times for each.
-- **Results.** A tile adds the products of a sum in the order of the inputs, so a row does not depend on the number of
-  threads or on the rows computed with it. It does depend on the instructions: FMA rounds once where plain loops round
+- **AMX**, only with `--amx`. The matrix unit multiplies 16 rows by 16 columns of bf16 pairs in one instruction,
+  `kernel/amx.lphc` by `tools/make_amx.py`. Weights in bf16 pairs are made from the same float32 parts of a block that
+  the tiles read, so the packed weights and the cache are the same. That preparation costs more than the product, so up to
+  192 rows share it instead of 48; fewer than 12 rows, such as a single token, go through the vector tiles. Attention
+  uses it for its two products as well. Inputs, quantised weights, keys and scores are rounded to 8 significant bits,
+  numbers near zero below the normal range count as zero, and a sum is no longer in the order of the inputs. So an
+  answer can leave that of the reference, where two tokens or two experts are almost equally likely, and AMX is never
+  chosen by itself. The tests compare it with a reference that rounds the same values.
+- **Results.** Without AMX, a tile adds the products of a sum in the order of the inputs, so a row does not depend on
+  the number of threads or on the rows computed with it. It does depend on the instructions: FMA rounds once where plain loops round
   twice.
 - **The exponential** of the softmax and the activation is inline assembly too, also by `tools/make_tiles.py`, for the
   same reason as the expansion: the plain loop took 13 cycles a value.

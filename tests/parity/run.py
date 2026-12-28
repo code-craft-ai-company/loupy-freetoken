@@ -8,6 +8,7 @@ Needs torch, transformers, tokenizers, jinja2 and gguf, and `tools/build.sh test
 build/probe` first.
 """
 
+from collections import Counter
 import json
 import random
 import shutil
@@ -15,19 +16,31 @@ import subprocess
 import sys
 import tempfile
 import unicodedata
+from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 from make_quantized import KINDS
 from safetensors.torch import load_file
 from tokenizers import Tokenizer
 from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers.models.qwen3 import modeling_qwen3
+from transformers.models.qwen3_moe import modeling_qwen3_moe
 
 ROOT = Path(__file__).resolve().parents[2]
 PROBE = ROOT / "build/probe"
 # the instructions that a run may use, by the levels of source/platform/cpu.lphc
-LEVELS = {-1: "best instructions", 0: "plain loops", 1: "AVX2", 2: "AVX-512"}
+LEVELS = {-1: "best instructions", 0: "plain loops", 1: "AVX2", 2: "AVX-512", 3: "AMX"}
+AMX = 3
+# the fewest rows that go through AMX, as in source/kernel/ops.lphc
+AMX_FROM = 12
+# With AMX sums are rounded in another order, so an answer may leave that of a reference that rounds the same values where
+# this preferred its token by less than this.
+UNDECIDED = 0.25
 failures = 0
+# for every answer with AMX: the tokens before it left the reference's, and how many there are
+agreed: list[tuple[int, int]] = []
 
 
 def probe(*args) -> list[str]:
@@ -175,7 +188,37 @@ def check_sampler(tmp: Path) -> None:
         report(f"sampler: temperature {temperature}, top-k {k}, top-p {p}", wrong)
 
 
-def answers(model: Path, prompts: list[list[int]], count: int, attention: str = "eager") -> list[tuple[list[int], list[float]]]:
+exact_linear = torch.nn.functional.linear
+
+
+def rounded(t: torch.Tensor) -> torch.Tensor:
+    return t.to(torch.bfloat16).to(torch.float32)
+
+
+def rounded_linear(x: torch.Tensor, weight: torch.Tensor, bias=None) -> torch.Tensor:
+    return exact_linear(x, weight, bias) if x.shape[-2] < AMX_FROM else exact_linear(rounded(x), rounded(weight), bias)
+
+
+def rounded_attention(module, q, k, v, mask, scaling, **_):
+    same = rounded if q.shape[2] >= AMX_FROM else lambda t: t
+    k, v = (t.repeat_interleave(module.num_key_value_groups, dim=1) for t in (k, v))
+    scores = same(q) @ same(k).transpose(2, 3) * scaling
+    weights = torch.softmax(scores if mask is None else scores + mask, -1)
+    return (same(weights) @ same(v)).transpose(1, 2).contiguous(), weights
+
+
+@contextmanager
+def rounding():
+    """The reference rounds what source/kernel/ops.lphc rounds with AMX."""
+    # the function, because the experts and the router are not Linear modules
+    with (patch.object(torch.nn.functional, "linear", rounded_linear),
+          patch.object(modeling_qwen3, "eager_attention_forward", rounded_attention),
+          patch.object(modeling_qwen3_moe, "eager_attention_forward", rounded_attention)):
+        yield
+
+
+def answers(model: Path, prompts: list[list[int]], count: int,
+            attention: str = "eager") -> list[tuple[list[int], list[float]]]:
     """Greedy answers of the reference in float32, and by how much each token beat the next one."""
     net = AutoModelForCausalLM.from_pretrained(model, dtype=torch.float32, attn_implementation=attention).eval()
     out = []
@@ -187,7 +230,7 @@ def answers(model: Path, prompts: list[list[int]], count: int, attention: str = 
                 cache = net(feed[:, at:at + 1024], past_key_values=cache, use_cache=True, logits_to_keep=1).past_key_values
             feed = feed[:, cache.get_seq_length() if cache else 0:]
             for _ in range(count):
-                step = net(feed, past_key_values=cache, use_cache=True)
+                step = net(feed, past_key_values=cache, use_cache=True, logits_to_keep=1)
                 cache = step.past_key_values
                 top = step.logits[0, -1].topk(2)
                 ids.append(int(top.indices[0]))
@@ -198,8 +241,9 @@ def answers(model: Path, prompts: list[list[int]], count: int, attention: str = 
 
 
 def check_products() -> None:
-    best, *lines = probe("products")
-    wrong: dict[int, list[str]] = {level: [] for level in range(int(best) + 1)}
+    _, *lines = probe("products")
+    wrong: dict[int, list[str]] = {level: [] for level in range(cpu_level() + 1)}
+    shapes = Counter(int(line.split()[0]) for line in lines)
     for line in lines:
         level, rows, outputs, inputs, *errors = line.split()
         for kind, e in zip(["float32", "bfloat16"], map(float, errors), strict=True):
@@ -208,21 +252,32 @@ def check_products() -> None:
                 wrong[int(level)].append(f"{rows} rows, {outputs} x {inputs} in {kind}: "
                                          + ("a row depends on the others" if e < 0 else f"error {e}"))
     for level, bad in wrong.items():
-        report(f"products with {LEVELS[level]}: {len(lines) // len(wrong)} shapes", bad)
+        report(f"products with {LEVELS[level]}: {shapes[level]} shapes", bad)
 
 
 def check_generation(name: str, model: Path, tmp: Path, prompts, count: int, settings,
                      reference: Path | None = None, context: int = 4096) -> None:
     (tmp / "ids.json").write_text(json.dumps(prompts))
     want = answers(reference or model, prompts, count, "eager" if context <= 4096 else "sdpa")
+    exact = want
     for threads, slots, chunk, level in settings:
+        if level > cpu_level():
+            continue
+        want = exact
+        if level == AMX and context <= 4096:
+            with rounding():
+                want = answers(reference or model, prompts, count)
         got = probe("generate", model, tmp / "ids.json", threads, slots, chunk, count, level, context)
         wrong, cached = [], []
         for i, (line, (ids, margins)) in enumerate(zip(got, want, strict=True)):
             first, *tokens = map(int, line.split())
             cached.append(first)
+            if level == AMX:
+                agreed.append((next((k for k, (a, b) in enumerate(zip(tokens, ids)) if a != b), count), count))
             if tokens != ids:
                 at = next((k for k, (a, b) in enumerate(zip(tokens, ids)) if a != b), min(len(tokens), len(ids)))
+                if level == AMX and margins[min(at, count - 1)] < UNDECIDED:
+                    continue
                 wrong.append(f"prompt {i}: token {at} of {count} differs; the reference preferred its own by "
                              f"{margins[min(at, count - 1)]:.4f}")
         if len({t for ids, _ in want for t in ids}) < 10:
@@ -239,7 +294,7 @@ def check_weights(name: str, model: Path, reference: Path, tmp: Path) -> None:
     """Every matrix but the vocabulary's, bit for bit, as the kernels and as the embedding read it."""
     want = {k: v for k, v in load_file(reference / "model.safetensors").items() if v.ndim == 2 and v.shape[0] < 9999}
     (tmp / "names.json").write_text(json.dumps([[k, *v.shape] for k, v in want.items()]))
-    for level in range(cpu_level() + 1):
+    for level in range(min(cpu_level(), AMX - 1) + 1):
         done = subprocess.run([PROBE, "weights", model, tmp / "names.json", str(level)], stdout=subprocess.PIPE,
                               check=True)
         got = torch.frombuffer(bytearray(done.stdout), dtype=torch.float32)
@@ -264,7 +319,8 @@ def check_quantized(dense: Path, tmp: Path, kinds: list[str]) -> None:
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         model = tmp / kind if (tmp / kind).exists() else min(tmp.glob(kind + "*.gguf"))
         check_weights(kind, model, tmp / (kind + "-float"), tmp)
-        check_generation(kind, model, tmp, prompts, 24, [(4, 0, 64, -1), (4, 10, 64, 1), (2, 10, 7, 0), (3, 30, 0, -1)],
+        check_generation(kind, model, tmp, prompts, 24,
+                         [(4, 0, 64, -1), (4, 10, 64, 1), (2, 10, 7, 0), (3, 30, 0, -1), (4, 10, 0, AMX)],
                          tmp / (kind + "-float"))
         if kind == "Q4_K":
             check_tokenizer(dense, tmp, model)
@@ -295,7 +351,8 @@ def main() -> None:
             long = [rng.randrange(1000, 100000) for _ in range(300)]
             # the third and fourth prompt share whole pages with the second
             prompts = [long[:1], long, long[:200] + long[:40], long, long[5:70]]
-            for kind, settings in {"bfloat16": [(1, 0, 256, -1), (4, 0, 256, 1), (4, 7, 256, 0), (3, 1, 50, -1), (4, 20, 90, -1)],
+            for kind, settings in {"bfloat16": [(1, 0, 256, -1), (4, 0, 256, 1), (4, 7, 256, 0), (3, 1, 50, -1),
+                                                (4, 20, 90, -1), (4, 7, 0, AMX)],
                                    "float16": [(4, 0, 256, -1), (4, 14, 0, -1)], "float32": [(4, 5, 256, 1)]}.items():
                 moe = tmp / kind
                 subprocess.run([sys.executable, Path(__file__).with_name("make_moe.py"), moe, dense, kind],
@@ -305,12 +362,13 @@ def main() -> None:
             tok = Tokenizer.from_file(str(dense / "tokenizer.json"))
             text = tok.encode((ROOT / "LICENSE").read_text()).ids
             prompts = [tok.encode("The capital of France is").ids, text[:400], text[:330] + text[:30], text[200:1200]]
-            check_generation("dense", dense, tmp, prompts, 24, [(4, 0, 256, -1), (3, 0, 100, 1), (4, 0, 300, 0)])
+            check_generation("dense", dense, tmp, prompts, 24,
+                             [(4, 0, 256, -1), (3, 0, 100, 1), (4, 0, 300, 0), (4, 0, 0, AMX)])
         if "long" in parts:
             tok = Tokenizer.from_file(str(dense / "tokenizer.json"))
             text = tok.encode("\n".join(p.read_text() for p in sorted((ROOT / "source").rglob("*.lphc")))).ids
             check_generation("long, dense", dense, tmp, [text[:12000], text[:11500] + text[20000:20900]], 24,
-                             [(4, 0, 0, -1), (4, 0, 2048, 1)], context=16384)
+                             [(4, 0, 0, -1), (4, 0, 2048, 1), (4, 0, 0, AMX)], context=16384)
             rng = random.Random(4)
             long = [rng.randrange(1000, 100000) for _ in range(12000)]
             moe = tmp / "long"
@@ -318,6 +376,9 @@ def main() -> None:
                            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             check_generation("long, MoE", moe, tmp, [long, long[:11500] + long[:900]], 24,
                              [(4, 0, 0, -1), (4, 20, 0, -1), (3, 7, 500, 0)], context=16384)
+    if agreed:
+        same, of = map(sum, zip(*agreed))
+        report(f"AMX: {same} of {of} tokens before an answer left the reference's", [] if same > of / 2 else ["too few"])
     print("failed" if failures else "all passed")
     sys.exit(1 if failures else 0)
 

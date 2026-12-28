@@ -9,10 +9,11 @@
 
 from core.math import (sqrt);
 import platform.sys as sys;
+from kernel.amx import (narrowRow, pairRows, tiles1, tiles2, tilesLeave, tilesSet);
 from kernel.quant import (canSumRows, expandRows, isQuantized, packQuant, quantBlockBytes, sumRows, F_F32, M_ADDRESS,
     M_FORMAT, M_INPUTS, M_OUTPUTS);
 from kernel.tiles import (expAvx2, expAvx512, largestAvx2, largestAvx512, tileAvx512, tileAvx2);
-from platform.cpu import (LEVEL_AVX2, LEVEL_AVX512);
+from platform.cpu import (LEVEL_AMX, LEVEL_AVX2, LEVEL_AVX512);
 
 ## Output columns of one block of a packed matrix: the columns of a tile.
 pub const BLOCK: int = 64;
@@ -26,6 +27,12 @@ const SHORT_DEPTH: int = 64;
 pub const PRODUCT_SCRATCH: int = 8448;
 ## Where the scratch for expanding begins, after DEPTH x BLOCK values.
 const EXPAND_AT: int = 8192;
+## The most rows of multiplyBlocks with AMX. Preparing the weights takes longer than the product, so many rows share it.
+pub const AMX_ROWS: int = 192;
+## Fewer rows go through the vector tiles.
+const AMX_FROM: int = 12;
+## float32 values of scratch that multiplyBlocks needs after PRODUCT_SCRATCH: the shape, the pairs, the narrowed rows.
+pub const AMX_SCRATCH: int = 16400;
 
 ## Widen `n` bf16 values to float32.
 pub func widenBf16(n: int, source: int, target: int): void {
@@ -266,6 +273,109 @@ pub func multiplyBlock(level: int, b: int, rows: int, inputs: int, x: int, xStri
         addProduct(level, rows, BLOCK, k, x + 4 * i, xStride, w, BLOCK, target, yStride);
         i = i + k;
     }
+}
+
+## Blocks `first` to `end` - 1 of the same product. With LEVEL_AMX and enough rows it is computed from bf16 values.
+## `scratch` has room for AMX_SCRATCH values more.
+pub func multiplyBlocks(level: int, first: int, end: int, rows: int, inputs: int, x: int, xStride: int, y: int,
+        yStride: int, packed: int, format: int, scratch: int): void {
+    var b = first;
+    if (level < LEVEL_AMX or rows < AMX_FROM or inputs % 32 != 0) {
+        while (b < end) {
+            multiplyBlock(level, b, rows, inputs, x, xStride, y, yStride, packed, format, scratch);
+            b = b + 1;
+        }
+        return;
+    }
+    let shape = scratch + 4 * PRODUCT_SCRATCH;
+    let pairs = shape + 64;
+    let narrow = pairs + 2 * DEPTH * BLOCK;
+    var t = 0;
+    while (t < rows) {
+        zeroFloats((end - first) * BLOCK, y + 4 * (t * yStride + first * BLOCK));
+        t = t + 1;
+    }
+    var i = 0;
+    while (i < inputs) {
+        let k = if (inputs - i < DEPTH) { inputs - i } else { DEPTH };
+        amxNarrow(rows, k, x + 4 * i, xStride, narrow);
+        b = first;
+        while (b < end) {
+            let source = packed + b * blockBytes(inputs, format);
+            var w = source + 4 * i * BLOCK;
+            if (isQuantized(format)) {
+                w = scratch;
+                expandRows(level, format, source, i, k, w, scratch + 4 * EXPAND_AT);
+            } else if (format != F_F32) {
+                w = scratch;
+                widenBf16(k * BLOCK, source + 2 * i * BLOCK, w);
+            }
+            amxPair(BLOCK, k, w, BLOCK, pairs);
+            amxProduct(rows, BLOCK, k, narrow, 2 * k, pairs, y + 4 * b * BLOCK, yStride, shape);
+            b = b + 1;
+        }
+        i = i + k;
+    }
+    tilesLeave();
+}
+
+## `rows` rows of `k` values, a multiple of 32, to bf16, close together.
+pub func amxNarrow(rows: int, k: int, x: int, xStride: int, target: int): void {
+    var t = 0;
+    while (t < rows) {
+        narrowRow(k / 32, x + 4 * t * xStride, target + 2 * t * k);
+        t = t + 1;
+    }
+}
+
+## `k` rows of `n` values to the pairs that amxProduct takes, 16 columns at a time. `k` is even, `n` a multiple of 16.
+pub func amxPair(n: int, k: int, w: int, wStride: int, target: int): void {
+    var j = 0;
+    while (j < n) {
+        pairRows(k / 2, w + 4 * j, 4 * wStride, target + 2 * j * k);
+        j = j + 16;
+    }
+}
+
+## y[t][j] += sum over i < k of x[t][i] * w[i][j] with x from amxNarrow and w from amxPair. `n` and `k` are multiples of
+## 32. `shape`: 64 bytes of scratch. The caller calls tilesLeave when it has done all of its products.
+pub func amxProduct(rows: int, n: int, k: int, x: int, xBytes: int, w: int, y: int, yStride: int, shape: int): void {
+    var set = 0;
+    var t = 0;
+    while (t < rows) {
+        let count = if (rows - t < 32) { rows - t } else { 32 };
+        if (count != set) {
+            tileShape(count, shape);
+            set = count;
+        }
+        var j = 0;
+        while (j < n) {
+            let yy = y + 4 * (t * yStride + j);
+            if (count > 16) {
+                tiles2(k / 32, x + t * xBytes, xBytes, w + 2 * j * k, 32 * k, yy, 4 * yStride);
+            } else {
+                tiles1(k / 32, x + t * xBytes, xBytes, w + 2 * j * k, 32 * k, yy, 4 * yStride);
+            }
+            j = j + 32;
+        }
+        t = t + count;
+    }
+}
+
+func tileShape(rows: int, shape: int): void {
+    let upper = if (rows > 16) { 16 } else { rows };
+    let lower = if (rows > 16) { rows - 16 } else { 16 };
+    sys.bytesZero(shape, 64);
+    sys.putU8(shape, 1);
+    var i = 0;
+    while (i < 8) {
+        # 0, 1 and 4: the sums and x of the upper rows; 2, 3 and 5: of the lower ones; 6 and 7: w
+        let own = if (i == 0 or i == 1 or i == 4) { upper } else if (i < 6) { lower } else { 16 };
+        sys.putU16(shape + 16 + 2 * i, 64);
+        sys.putU8(shape + 48 + i, own);
+        i = i + 1;
+    }
+    tilesSet(shape);
 }
 
 ## The root mean square normalisation of one row, in place: x * weight / sqrt(mean(x^2) + eps). `scratch`: 32 values.
