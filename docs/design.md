@@ -47,7 +47,10 @@ Tensors are raw addresses, not Loup objects. Every heavy product has the shape
   `kernel/amx.lphc` by `tools/make_amx.py`. Weights in bf16 pairs are made from the same float32 parts of a block that
   the tiles read, so the packed weights and the cache are the same. That preparation costs more than the product, so up to
   192 rows share it instead of 48; fewer than 12 rows, such as a single token, go through the vector tiles. Attention
-  uses it for its two products as well. Inputs, quantised weights, keys and scores are rounded to 8 significant bits,
+  uses it for its two products as well, and its pages are stored as the bf16 pairs that these take. That halves the
+  memory of the KV cache, which goes to the experts, and what a token reads of it. A single token widens a page
+  to float32 in the L1 cache just before the vector tiles use it, so its keys and values are rounded, but not its
+  query or its weights. Inputs, quantised weights, keys and scores are rounded to 8 significant bits,
   numbers near zero below the normal range count as zero, and a sum is no longer in the order of the inputs. So an
   answer can leave that of the reference, where two tokens or two experts are almost equally likely, and AMX is never
   chosen by itself. The tests compare it with a reference that rounds the same values; an answer may leave that only

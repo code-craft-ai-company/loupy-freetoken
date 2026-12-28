@@ -33,6 +33,30 @@ pub func pairRows(n: int, source: int, stride: int, target: int): void {
     }
 }
 
+## The reverse of pairRows: `n` rows of 16 pairs of bf16 to `n` x 2 rows of 16 float32 values, `stride` bytes apart.
+@unsafe("the memory belongs to the caller; the processor has the instructions")
+pub func unpairRows(n: int, source: int, target: int, stride: int): void {
+    asm {
+        "mov r10, rdi\n"
+        "mov r11, rsi\n"
+        "mov r12, rdx\n"
+        "2:\n"
+        "vmovdqu32 zmm0, zmmword ptr [r11]\n"
+        "vpslld zmm1, zmm0, 16\n"
+        "vpsrld zmm0, zmm0, 16\n"
+        "vpslld zmm0, zmm0, 16\n"
+        "vmovups zmmword ptr [r12], zmm1\n"
+        "vmovups zmmword ptr [r12 + rcx], zmm0\n"
+        "add r11, 64\n"
+        "lea r12, [r12 + 2*rcx]\n"
+        "dec r10\n"
+        "jnz 2b\n"
+        "vzeroupper\n"
+        in: "rdi" = n, "rsi" = source, "rdx" = target, "rcx" = stride
+        clobbers: ["r10", "r11", "r12", "zmm0", "zmm1", "memory", "cc"]
+    }
+}
+
 ## `n` x 32 float32 values to bf16.
 @unsafe("the memory belongs to the caller; the processor has the instructions")
 pub func narrowRow(n: int, source: int, target: int): void {

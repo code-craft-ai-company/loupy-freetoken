@@ -7,9 +7,9 @@
 import platform.sys as sys;
 from core.math import (cos, sin, pow, sqrt);
 from kernel.ops import (EXP_SCRATCH, alignedWidth, rmsNorm);
-from kernel.attention import (attentionShare, attentionUnits, A_COUNT, A_HEADS, A_KV_HEADS, A_DIM, A_PAGE_SIZE,
+from kernel.attention import (attentionShare, attentionUnits, storesHalf, A_COUNT, A_HEADS, A_KV_HEADS, A_DIM, A_PAGE_SIZE,
     A_QUERIES, A_QUERY_STRIDE, A_KEYS, A_VALUES, A_PAGE_TABLE, A_FIRST, A_OUT, A_OUT_STRIDE, A_SCALE, A_KEY_ROWS, A_VALUE_ROWS,
-    A_KV_STRIDE, A_QUERY_NORM, A_KEY_NORM, A_EPS, A_ROPE, A_SHARE);
+    A_KV_STRIDE, A_QUERY_NORM, A_KEY_NORM, A_EPS, A_ROPE, A_SHARE, A_HALF);
 from kernel.mixture import (RUN_WORDS, X_COUNT, X_EXPERTS, X_FIRST, X_HIDDEN, X_INPUT, X_NORMALIZE, X_ORDER, X_PICKS,
     X_RESULT, X_ROWS, X_RUNS, X_ROW_OF, X_SCORES, X_SCORE_STRIDE, X_STRIDE, X_TOKENS, X_TOP, X_WEIGHTS);
 from kernel.parallel import (Pool, JOB_ATTENTION, JOB_BLEND, JOB_GATHER, JOB_HEADS, JOB_ROUTE, ROW_GROUP);
@@ -124,8 +124,10 @@ pub class Qwen3Model {
     var placeOf: list[int] = [];
     let keys: int;
     let values: int;
-    # the KV of one layer, in float32 values
-    let layerFloats: int;
+    # the keys of one layer, in bytes; the values take as much
+    let layerBytes: int;
+    # whether they are bf16
+    let halfKv: bool;
     let rope: int;
     # activations, `chunk` rows each
     let x: int;
@@ -182,9 +184,10 @@ pub class Qwen3Model {
             this.layers.push(layer);
             i = i + 1;
         }
-        this.layerFloats = numPages * pageSize * g.kvHeads * g.headDim;
-        this.keys = sys.pagesAlloc(4 * g.layers * numPages * pageSize * g.kvHeads * g.headDim);
-        this.values = sys.pagesAlloc(4 * g.layers * numPages * pageSize * g.kvHeads * g.headDim);
+        this.halfKv = storesHalf(pool.level(), g.headDim, pageSize);
+        this.layerBytes = (if (this.halfKv) { 2 } else { 4 }) * numPages * pageSize * g.kvHeads * g.headDim;
+        this.keys = sys.pagesAlloc(g.layers * this.layerBytes);
+        this.values = sys.pagesAlloc(g.layers * this.layerBytes);
         this.rope = ropeTable(positions, g.headDim, g.ropeTheta);
         let hidden = 4 * chunk * alignedWidth(g.hidden);
         this.x = sys.pagesAlloc(hidden);
@@ -213,7 +216,7 @@ pub class Qwen3Model {
         this.logits = sys.pagesAlloc(4 * alignedWidth(g.vocab));
         if (moe > 0) {
             # what was allocated above counts as used once it is touched
-            let room = 8 * g.layers * this.layerFloats + hidden * (3 + g.expertsPerToken)
+            let room = 2 * g.layers * this.layerBytes + hidden * (3 + g.expertsPerToken)
                 + 8 * chunk * (alignedWidth(g.heads * g.headDim) + alignedWidth(g.kvHeads * g.headDim) + alignedWidth(widest));
             let bytes = if (expertSlots > 0 or expertBytes > 0) { expertBytes }
                 else { largest((sys.memoryAvailable() - room) / 10 * 9, 1) };
@@ -314,8 +317,9 @@ pub class Qwen3Model {
         pool.setArg(A_PAGE_SIZE, this.pageSize);
         pool.setArg(A_QUERIES, this.queries);
         pool.setArg(A_QUERY_STRIDE, wide);
-        pool.setArg(A_KEYS, this.keys + 4 * index * this.layerFloats);
-        pool.setArg(A_VALUES, this.values + 4 * index * this.layerFloats);
+        pool.setArg(A_KEYS, this.keys + index * this.layerBytes);
+        pool.setArg(A_VALUES, this.values + index * this.layerBytes);
+        pool.setArg(A_HALF, if (this.halfKv) { 1 } else { 0 });
         pool.setArg(A_PAGE_TABLE, pageTable);
         pool.setArg(A_FIRST, first);
         pool.setArg(A_OUT, this.attended);

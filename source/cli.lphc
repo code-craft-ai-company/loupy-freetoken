@@ -50,8 +50,8 @@ both:
   --moe-cache-size N           experts to keep in memory (as many as fit in 9/10 of the memory that is left)
   --moe-cache-rate X           the same as a share of all experts, 0 to 1
   --moe-cache-mem SIZE         the same as an amount, such as 12GiB or 800MiB
-  --amx                        use the matrix unit of newer Intel processors: long prompts are faster, but it rounds,
-                               so that answers can differ
+  --amx                        use the matrix unit of newer Intel processors: long prompts are faster and the KV cache
+                               takes half the memory, but it rounds, so that answers can differ
 """;
 }
 

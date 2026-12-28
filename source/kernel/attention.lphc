@@ -6,12 +6,15 @@
 # A page holds, for every head, its keys as [dim][position] and its values as [position][dim]. So both products of
 # attention, queries by keys and scores by values, have the shape of kernel/ops, and go through the same tiles for
 # several queries at a time.
+#
+# With AMX the pages are bf16, in the pairs that it takes (`storesHalf`): keys as [16 positions][2 dims], values as
+# [16 dims][2 positions]. That is half of the memory to hold and to read.
 
 import platform.sys as sys;
 from kernel.amx import (tilesLeave);
 from kernel.tiles import (rowTops, rowWeights);
 from platform.cpu import (LEVEL_AMX, LEVEL_AVX512);
-from kernel.ops import (BLOCK, EXP_SCRATCH, addProduct, amxNarrow, amxPair, amxProduct, copyFloats, expShifted, largest,
+from kernel.ops import (BLOCK, EXP_SCRATCH, addProduct, amxNarrow, amxProduct, amxUnpair, copyFloats, expShifted, largest,
     rmsNorm, rotate, scaleFloats, zeroFloats);
 
 # The arguments of the two jobs, as words. `A_COUNT` to `A_FIRST` belong to both.
@@ -37,6 +40,8 @@ pub const A_KEY_NORM: int = 18;
 pub const A_EPS: int = 19;
 pub const A_ROPE: int = 20;
 pub const A_SHARE: int = 21;
+## 1: the keys and values are bf16.
+pub const A_HALF: int = 22;
 
 ## The most queries of one unit: some tokens for the heads that share their keys and values. The keys and values are read
 ## from memory once for all of them; at some thousand tokens that takes longer than the arithmetic for a few.
@@ -51,6 +56,12 @@ const AMX_ROWS: int = 32;
 const AMX_FROM: int = 12;
 ## The score of a position that a query does not see.
 const HIDDEN: float = -1.0e30;
+
+## Whether the pages are bf16. They are at the level of AMX, where whole prompts are rounded in any case. Few tokens read
+## them as well, but do not round what they compute.
+pub func storesHalf(level: int, dim: int, pageSize: int): bool {
+    return level >= LEVEL_AMX and dim % 32 == 0 and pageSize == BLOCK;
+}
 
 ## How many of the heads with the same keys and values one unit takes: all of them, unless that leaves threads idle.
 pub func attentionShare(count: int, heads: int, kvHeads: int, threads: int): int {
@@ -78,11 +89,11 @@ func tokensOf(share: int): int {
 }
 
 ## float32 values of scratch that attentionBatch needs for heads of `dim` values: some scores; the largest score and the
-## sum of every query; the same of some; queries and results; for AMX the shape of its tiles, a strip in pairs and some
-## rows in bf16.
+## sum of every query; the same of some; queries and results; for AMX the shape of its tiles, a strip of keys
+## and one of values, and some rows in bf16.
 pub func attentionScratch(dim: int): int {
     let some = AMX_ROWS * STRIP;
-    return EXP_SCRATCH + some + 4 * QUERIES + 2 * AMX_ROWS + 2 * QUERIES * dim + 16 + STRIP * dim + some / 2;
+    return EXP_SCRATCH + some + 4 * QUERIES + 2 * AMX_ROWS + 2 * QUERIES * dim + 16 + 2 * STRIP * dim + some / 2;
 }
 
 ## Unit `unit`: some heads with the same keys and values for some tokens. Every token sees the positions up to its own.
@@ -114,7 +125,8 @@ pub func attentionBatch(level: int, args: int, unit: int, scratch: int): void {
     let before = sys.getI64(args + 8 * A_FIRST) + t0;
     let seen = before + rows / heads;
 
-    let amx = level >= LEVEL_AMX and count >= AMX_FROM and dim % 32 == 0 and pageSize == BLOCK;
+    let half = sys.getI64(args + 8 * A_HALF) == 1;
+    let amx = half and count >= AMX_FROM;
     let most = if (amx) { AMX_ROWS } else { ROWS };
     let scores = scratch + 4 * EXP_SCRATCH;
     let sums = scores + 4 * AMX_ROWS * STRIP;
@@ -123,9 +135,9 @@ pub func attentionBatch(level: int, args: int, unit: int, scratch: int): void {
     let queries = ofRows + 8 * AMX_ROWS;
     let results = queries + 4 * QUERIES * dim;
     let shape = results + 4 * QUERIES * dim;
-    let keyPairs = shape + 64;
-    let valuePairs = keyPairs + 2 * STRIP * dim;
-    let narrow = valuePairs + 2 * STRIP * dim;
+    let someKeys = shape + 64;
+    let someValues = someKeys + 4 * STRIP * dim;
+    let narrow = someValues + 4 * STRIP * dim;
     let source = sys.getI64(args + 8 * A_QUERIES);
     var r = 0;
     while (r < rows) {
@@ -141,6 +153,7 @@ pub func attentionBatch(level: int, args: int, unit: int, scratch: int): void {
 
     let keys = sys.getI64(args + 8 * A_KEYS);
     let values = sys.getI64(args + 8 * A_VALUES);
+    let pageBytes = (if (half) { 2 } else { 4 }) * pageSize * dim;
     var s = 0;
     while (s < seen) {
         let pages = parts(if (seen - s < STRIP) { seen - s } else { STRIP }, pageSize);
@@ -148,12 +161,14 @@ pub func attentionBatch(level: int, args: int, unit: int, scratch: int): void {
         if (amx) {
             var p = 0;
             while (p < pages) {
-                let at = 4 * pageSize * dim * (sys.getI64(pageTable + 8 * (page + p)) * kvHeads + kv);
-                amxPair(pageSize, dim, keys + at, pageSize, keyPairs + 2 * p * pageSize * dim, dim);
-                amxPair(dim, pageSize, values + at, dim, valuePairs + 32 * p * pageSize, pages * pageSize);
+                joinValues(dim, pageSize, values + pageBytes * (sys.getI64(pageTable + 8 * (page + p)) * kvHeads + kv),
+                    someValues + 32 * p * pageSize, pages * pageSize);
                 p = p + 1;
             }
         }
+        # the pages of this strip that are in float32 already
+        var readyKeys = if (half) { 0 } else { pages };
+        var readyValues = readyKeys;
         r = heads * firstToken(s, before);
         while (r < rows) {
             let n = if (rows - r < most) { rows - r } else { most };
@@ -166,11 +181,18 @@ pub func attentionBatch(level: int, args: int, unit: int, scratch: int): void {
             var p = 0;
             while (p < used) {
                 let y = scores + 4 * p * pageSize;
+                var k = keys + pageBytes * (sys.getI64(pageTable + 8 * (page + p)) * kvHeads + kv);
                 if (amx) {
-                    amxProduct(true, n, pageSize, dim, queries + 2 * r * dim, 2 * dim, keyPairs + 2 * p * pageSize * dim,
-                        y, STRIP, shape);
+                    amxProduct(true, n, pageSize, dim, queries + 2 * r * dim, 2 * dim, k, y, STRIP, shape);
                 } else {
-                    let k = keys + 4 * pageSize * dim * (sys.getI64(pageTable + 8 * (page + p)) * kvHeads + kv);
+                    if (half) {
+                        let wide = someKeys + 4 * p * pageSize * dim;
+                        if (p >= readyKeys) {
+                            amxUnpair(pageSize, dim, k, wide);
+                            readyKeys = p + 1;
+                        }
+                        k = wide;
+                    }
                     addProduct(level, n, pageSize, dim, queries + 4 * r * dim, dim, k, pageSize, y, STRIP);
                 }
                 p = p + 1;
@@ -181,11 +203,19 @@ pub func attentionBatch(level: int, args: int, unit: int, scratch: int): void {
             if (amx) {
                 let k = pages * pageSize;
                 amxNarrow(n, k, scores, STRIP, narrow);
-                amxProduct(false, n, dim, k, narrow, 2 * k, valuePairs, y, dim, shape);
+                amxProduct(false, n, dim, k, narrow, 2 * k, someValues, y, dim, shape);
             } else {
                 p = 0;
                 while (p < used) {
-                    let v = values + 4 * pageSize * dim * (sys.getI64(pageTable + 8 * (page + p)) * kvHeads + kv);
+                    var v = values + pageBytes * (sys.getI64(pageTable + 8 * (page + p)) * kvHeads + kv);
+                    if (half) {
+                        let wide = someValues + 4 * p * pageSize * dim;
+                        if (p >= readyValues) {
+                            amxUnpair(dim, pageSize, v, wide);
+                            readyValues = p + 1;
+                        }
+                        v = wide;
+                    }
                     addProduct(level, n, dim, pageSize, scores + 4 * p * pageSize, STRIP, v, dim, y, dim);
                     p = p + 1;
                 }
@@ -204,6 +234,15 @@ pub func attentionBatch(level: int, args: int, unit: int, scratch: int): void {
         copyFloats(dim, target, results + 4 * r * dim);
         scaleFloats(dim, target, (1.0 / sys.getF64(sums + 8 * r)) as float32);
         r = r + 1;
+    }
+}
+
+## Copy the values of a page, `positions` rows of `dim` in pairs, into those of a strip of `all` positions at `target`.
+func joinValues(dim: int, positions: int, page: int, target: int, all: int): void {
+    var j = 0;
+    while (j < dim) {
+        copyFloats(8 * positions, target + 2 * j * all, page + 2 * j * positions);
+        j = j + 16;
     }
 }
 
@@ -294,11 +333,39 @@ pub func headRow(args: int, t: int, scratch: int): void {
         let k = sys.getI64(args + 8 * A_KEY_ROWS) + 4 * (t * kvStride + h * dim);
         rmsNorm(dim, k, sys.getI64(args + 8 * A_KEY_NORM), eps, scratch);
         rotate(dim, k, table);
-        let at = 4 * pageSize * dim * (page * kvHeads + h);
-        storeColumn(dim, k, sys.getI64(args + 8 * A_KEYS) + at + 4 * slot, pageSize);
-        copyFloats(dim, sys.getI64(args + 8 * A_VALUES) + at + 4 * slot * dim,
-            sys.getI64(args + 8 * A_VALUE_ROWS) + 4 * (t * kvStride + h * dim));
+        let v = sys.getI64(args + 8 * A_VALUE_ROWS) + 4 * (t * kvStride + h * dim);
+        if (sys.getI64(args + 8 * A_HALF) == 1) {
+            let at = 2 * pageSize * dim * (page * kvHeads + h);
+            amxNarrow(1, dim, k, dim, scratch);
+            storePairs(dim, scratch, sys.getI64(args + 8 * A_KEYS) + at + 2 * dim * (slot / 16 * 16) + 4 * (slot % 16));
+            amxNarrow(1, dim, v, dim, scratch);
+            storeHalves(dim, scratch, sys.getI64(args + 8 * A_VALUES) + at + 64 * (slot / 2) + 2 * (slot % 2),
+                32 * pageSize);
+        } else {
+            let at = 4 * pageSize * dim * (page * kvHeads + h);
+            storeColumn(dim, k, sys.getI64(args + 8 * A_KEYS) + at + 4 * slot, pageSize);
+            copyFloats(dim, sys.getI64(args + 8 * A_VALUES) + at + 4 * slot * dim, v);
+        }
         h = h + 1;
+    }
+}
+
+## Write the `n` bf16 values at `x`, two at a time, 64 bytes apart: a position of a page of keys.
+func storePairs(n: int, x: int, target: int): void {
+    var i = 0;
+    while (i < n / 2) {
+        sys.putU32(target + 64 * i, sys.getU32(x + 4 * i));
+        i = i + 1;
+    }
+}
+
+## Write the `n` bf16 values at `x` to every second place from `target` on, 16 of them every `next` bytes: a position of
+## a page of values. Another thread may write the places between them.
+func storeHalves(n: int, x: int, target: int, next: int): void {
+    var j = 0;
+    while (j < n) {
+        sys.putU16(target + j / 16 * next + 4 * (j % 16), sys.getU16(x + 2 * j));
+        j = j + 1;
     }
 }
 
