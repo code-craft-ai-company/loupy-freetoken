@@ -34,6 +34,10 @@ Tensors are raw addresses, not Loup objects. Every heavy product has the shape
   5-bit ones take 6. The expansion gives exactly the values of the reference decoder. It is also inline assembly,
   `kernel/expanders.lphc` by `tools/make_expanders.py`, because Loup computes a float32 expression in 64 bits, which
   made the plain loops up to three times slower than bf16.
+- **One token.** A row alone uses each expanded value once, so expanding and multiplying are one step that never leaves the
+  registers. It gives the bits that a tile gives.
+- **Whole experts.** When there are enough parts for all threads, a thread takes up to 48 tokens through an expert from
+  start to end, and the threads meet once for all experts of a layer that are in memory, not five times for each.
 - **Results.** A tile adds the products of a sum in the order of the inputs, so a row does not depend on the number of
   threads or on the rows computed with it. It does depend on the instructions: FMA rounds once where plain loops round
   twice.
@@ -62,10 +66,11 @@ The number of slots changes the speed, never the output.
 A model that does not fit is limited by the disk, so this is about reading little and letting nothing wait:
 
 - **One pass.** A prompt of some hundred tokens uses most experts of every layer. All of it runs in one pass of up to
-  2048 tokens, since each pass has to read what is missing again.
+  4096 tokens, since each pass has to read what is missing again: 295 tokens in a second pass took 6 GB.
 - **What leaves.** While tokens are generated, the least recently used expert leaves, as upstream. In a pass that uses at
   least a quarter of a layer's experts that would always be one that is needed next, because the layers come round in a
-  fixed order; there an expert of the layer whose turn is farthest away leaves.
+  fixed order; there an expert of the layer whose turn is farthest away leaves, the one that the fewest tokens of the
+  pass used. So the answer finds the experts that its prompt used most.
 - **Reading.** Once a layer knows its experts, it asks the system for all that are missing (`madvise`), and computes those
   that are there first. Touching the mapped pages instead reads a few of them at a time.
 - **Order.** The outputs of the experts are kept and added up in the order of the experts, so the sum does not depend on

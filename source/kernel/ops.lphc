@@ -9,8 +9,8 @@
 
 from core.math import (sqrt);
 import platform.sys as sys;
-from kernel.quant import (expandRows, isQuantized, packQuant, quantBlockBytes, F_F32, M_ADDRESS, M_FORMAT,
-    M_INPUTS, M_OUTPUTS);
+from kernel.quant import (canSumRows, expandRows, isQuantized, packQuant, quantBlockBytes, sumRows, F_F32, M_ADDRESS,
+    M_FORMAT, M_INPUTS, M_OUTPUTS);
 from kernel.tiles import (expAvx2, expAvx512, largestAvx2, largestAvx512, tileAvx512, tileAvx2);
 from platform.cpu import (LEVEL_AVX2, LEVEL_AVX512);
 
@@ -18,14 +18,14 @@ from platform.cpu import (LEVEL_AVX2, LEVEL_AVX512);
 pub const BLOCK: int = 64;
 ## Rows of a tile.
 pub const TILE: int = 6;
-## Inputs of a packed block that are widened to float32 at a time: 64 KB, which stay in the L2 cache.
-const DEPTH: int = 256;
+## Inputs of a packed block that are widened to float32 at a time: 32 KB. With twice as much, long products take 7 % longer.
+const DEPTH: int = 128;
 ## The same for the rows of one tile only, where the widened values are used just once: they stay in the L1 cache.
 const SHORT_DEPTH: int = 64;
 ## float32 values of scratch that multiplyBlock needs.
-pub const PRODUCT_SCRATCH: int = 16640;
+pub const PRODUCT_SCRATCH: int = 8448;
 ## Where the scratch for expanding begins, after DEPTH x BLOCK values.
-const EXPAND_AT: int = 16384;
+const EXPAND_AT: int = 8192;
 
 ## Widen `n` bf16 values to float32.
 pub func widenBf16(n: int, source: int, target: int): void {
@@ -156,7 +156,7 @@ pub func packedBlocks(outputs: int): int {
 }
 
 ## Bytes of one block of a packed matrix.
-func blockBytes(inputs: int, format: int): int {
+pub func blockBytes(inputs: int, format: int): int {
     if (isQuantized(format)) {
         return quantBlockBytes(format, inputs);
     }
@@ -245,6 +245,10 @@ pub func multiplyBlock(level: int, b: int, rows: int, inputs: int, x: int, xStri
     while (t < rows) {
         zeroFloats(BLOCK, target + 4 * t * yStride);
         t = t + 1;
+    }
+    if (rows == 1 and isQuantized(format) and canSumRows(level, format)) {
+        sumRows(level, format, source, 0, inputs, x, target, scratch);
+        return;
     }
     let depth = if (rows <= TILE) { SHORT_DEPTH } else { DEPTH };
     var i = 0;

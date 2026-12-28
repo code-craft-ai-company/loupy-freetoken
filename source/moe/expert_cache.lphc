@@ -13,7 +13,8 @@
 
 import platform.sys as sys;
 from kernel.ops import (packedSize, alignedWidth);
-from kernel.parallel import (PackList, Pool);
+from kernel.mixture import (X_DOWN_FORMAT, X_GATE_BYTES, X_GATE_FORMAT, X_MIDDLE, X_UP_BYTES, X_UP_FORMAT);
+from kernel.parallel import (JOB_EXPERTS, PackList, Pool);
 from kernel.quant import (M_WORDS, F_F16);
 from models.packed import (describe, packTensor, packedFormat, storedBytes);
 from models.safetensors import (CheckpointError, Tensor);
@@ -128,6 +129,8 @@ pub class ExpertCache {
     var slotOf: list[int] = [];
     var keyOf: list[int] = [];
     var stamps: list[int] = [];
+    # by how many tokens each expert was used in the last wide pass
+    var uses: list[int] = [];
     var data: int = 0;
     var used: int = 0;
     var clock: int = 0;
@@ -137,6 +140,8 @@ pub class ExpertCache {
     # how many experts `fill` has looked at, and how many it has asked of the disk
     var filled: int = 0;
     var asked: int = 0;
+    ## Of the experts that `expect` returned, how many were there.
+    pub var ready: int = 0;
     pub var requests: int = 0;
     pub var misses: int = 0;
 
@@ -171,6 +176,7 @@ pub class ExpertCache {
         var i = 0;
         while (i < all) {
             this.slotOf.push(EMPTY);
+            this.uses.push(0);
             i = i + 1;
         }
         i = 0;
@@ -187,12 +193,18 @@ pub class ExpertCache {
 
     ## Say which experts of a layer a pass is about to use. Those that are missing are asked of the disk all at once.
     ## Returns the order in which to `ensure` them: those that are there first, so that they are computed meanwhile.
-    pub modifier func expect(layer: int, wanted: list[int]): list[int] {
+    ## `rows` has a word for each expert of the layer and one more: from where to where the rows of the expert go.
+    pub modifier func expect(layer: int, wanted: list[int], rows: int): list[int] {
         var there: list[int] = [];
         var missing: list[int] = [];
         this.clock = this.clock + 1;
         this.layer = layer;
         this.wide = 4 * wanted.len() >= this.experts;
+        var e = 0;
+        while (this.wide and e < this.experts) {
+            this.uses[layer * this.experts + e] = sys.getI64(rows + 8 * (e + 1)) - sys.getI64(rows + 8 * e);
+            e = e + 1;
+        }
         for (expert in wanted) {
             let key = layer * this.experts + expert;
             let slot = this.slotOf[key];
@@ -204,6 +216,7 @@ pub class ExpertCache {
                 there.push(expert);
             }
         }
+        this.ready = there.len();
         for (expert in missing) {
             there.push(expert);
         }
@@ -335,20 +348,34 @@ pub class ExpertCache {
         let layers = this.total() / this.experts;
         var best = -1;
         var bestTurns = 0;
+        var bestUses = 0;
         var i = 0;
         while (i < this.slots) {
             # how many layers pass before that of this expert has its turn again; in this layer the experts that are
             # there have been used before others are loaded
             let turns = if (this.wide) { (this.keyOf[i] / this.experts - this.layer - 1 + layers) % layers } else { 0 };
-            if (this.stamps[i] != this.clock and (best < 0 or turns > bestTurns
-                    or turns == bestTurns and this.stamps[i] < this.stamps[best])) {
+            let uses = if (this.wide) { this.uses[this.keyOf[i]] } else { 0 };
+            if (this.stamps[i] != this.clock and (best < 0 or turns > bestTurns or turns == bestTurns
+                    and (uses < bestUses or uses == bestUses and this.stamps[i] < this.stamps[best]))) {
                 best = i;
                 bestTurns = turns;
+                bestUses = uses;
             }
             i = i + 1;
         }
         this.slotOf[this.keyOf[best]] = EMPTY;
         return best;
+    }
+
+    ## Run `units` parts of experts, see kernel/mixture. The caller has set the arguments that concern rows and units.
+    pub func applyMany(pool: Pool, units: int): void {
+        pool.setArg(X_MIDDLE, this.intermediate);
+        pool.setArg(X_GATE_FORMAT, this.gateFormat);
+        pool.setArg(X_UP_FORMAT, this.upFormat);
+        pool.setArg(X_DOWN_FORMAT, this.downFormat);
+        pool.setArg(X_GATE_BYTES, this.gateBytes);
+        pool.setArg(X_UP_BYTES, this.upBytes);
+        pool.run(JOB_EXPERTS, units);
     }
 
     ## The expert at `packed` for `tokens` rows: down(silu(gate x) * up x). `gate` and `up` are room for the middle.

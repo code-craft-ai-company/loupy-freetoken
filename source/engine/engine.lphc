@@ -18,7 +18,7 @@ from models.safetensors import (Checkpoint, openCheckpoint);
 pub const PAGE_SIZE: int = 64;
 const DENSE_CHUNK: int = 256;
 # Every pass of a prompt needs most of the experts, so when they do not all fit, each pass reads them from the disk again.
-const MOE_CHUNK: int = 2048;
+const MOE_CHUNK: int = 4096;
 
 pub class RequestError : Exception {}
 
@@ -70,7 +70,7 @@ pub class Engine {
         let checkpoint: Checkpoint = openCheckpoint(files);
         let limit = if (args.context < config.maxPositions) { args.context } else { config.maxPositions };
         let numPages = (limit + PAGE_SIZE - 1) / PAGE_SIZE;
-        let pool = Pool(args.threads, numPages * PAGE_SIZE, args.level);
+        let pool = Pool(args.threads, numPages * PAGE_SIZE, config.expertIntermediate, args.level);
         let widest = if (args.chunk > 0) { args.chunk } else if (config.moeLayers() > 0) { MOE_CHUNK } else { DENSE_CHUNK };
         let chunk = if (widest < limit) { widest } else { limit };
         var slots = args.expertSlots;

@@ -10,13 +10,16 @@ from kernel.ops import (EXP_SCRATCH, alignedWidth, rmsNorm);
 from kernel.attention import (attentionUnits, A_COUNT, A_HEADS, A_KV_HEADS, A_DIM, A_PAGE_SIZE, A_QUERIES,
     A_QUERY_STRIDE, A_KEYS, A_VALUES, A_PAGE_TABLE, A_FIRST, A_OUT, A_OUT_STRIDE, A_SCALE, A_KEY_ROWS, A_VALUE_ROWS,
     A_KV_STRIDE, A_QUERY_NORM, A_KEY_NORM, A_EPS, A_ROPE);
-from kernel.mixture import (X_COUNT, X_EXPERTS, X_FIRST, X_HIDDEN, X_INPUT, X_NORMALIZE, X_ORDER, X_PICKS, X_RESULT,
-    X_ROWS, X_ROW_OF, X_SCORES, X_SCORE_STRIDE, X_STRIDE, X_TOKENS, X_TOP, X_WEIGHTS);
-from kernel.parallel import (Pool, JOB_ATTENTION, JOB_BLEND, JOB_GATHER, JOB_HEADS, JOB_ROUTE, ROW_GROUP);
+from kernel.mixture import (RUN_WORDS, X_COUNT, X_EXPERTS, X_FIRST, X_HIDDEN, X_INPUT, X_NORMALIZE, X_ORDER, X_PICKS,
+    X_RESULT, X_ROWS, X_RUNS, X_ROW_OF, X_SCORES, X_SCORE_STRIDE, X_STRIDE, X_TOKENS, X_TOP, X_WEIGHTS);
+from kernel.parallel import (Pool, JOB_ATTENTION, JOB_BLEND, JOB_GATHER, JOB_HEADS, JOB_ROUTE, ROW_GROUP, TOKEN_GROUP);
 from models.config import (ModelConfig);
 from models.packed import (PackedMatrix, RowReader, loadVector);
 from models.safetensors import (Checkpoint, Tensor);
 from moe.expert_cache import (ExpertCache, expertPools);
+
+# From how many units for each thread on an expert is run by one thread from start to end.
+const WHOLE_FROM: int = 2;
 
 class DecoderLayer {
     pub let inputNorm: int;
@@ -147,6 +150,8 @@ pub class Qwen3Model {
     let rowOf: int;
     # for `guessNext`: the picks, their weights, and which experts are among them
     let guesses: int;
+    # the units of a job that runs experts
+    let runs: int;
     let guessWeights: int;
     let guessed: int;
     ## The logits of the last forward pass: `config.vocab` float32 values.
@@ -201,6 +206,7 @@ pub class Qwen3Model {
         this.filled = sys.pagesAlloc(8 * (g.experts + 1));
         this.order = sys.pagesAlloc(8 * chunk * (g.expertsPerToken + 1));
         this.rowOf = sys.pagesAlloc(8 * chunk * (g.expertsPerToken + 1));
+        this.runs = sys.pagesAlloc(8 * RUN_WORDS * (chunk * g.expertsPerToken / TOKEN_GROUP + g.experts + 1));
         this.guesses = sys.pagesAlloc(8 * chunk * (g.expertsPerToken + 1));
         this.guessWeights = sys.pagesAlloc(4 * chunk * (g.expertsPerToken + 1));
         this.guessed = sys.pagesAlloc(8 * (g.experts + 1));
@@ -354,19 +360,19 @@ pub class Qwen3Model {
         let picked = this.group(count * top);
         var wanted: list[int] = [];
         safe {
-            wanted = cache.expect(place, picked);
+            wanted = cache.expect(place, picked, this.starts);
         }
         this.guessNext(index + 1, count);
         var first = 0;
         while (first < wanted.len()) {
-            let end = if (wanted.len() - first < cache.batch) { wanted.len() } else { first + cache.batch };
+            # all that are there at once, then the others as they come in
+            let most = if (first < cache.ready) { cache.ready - first } else { cache.batch };
+            let end = if (wanted.len() - first < most) { wanted.len() } else { first + most };
             safe {
                 cache.ensure(pool, place, wanted, first, end);
             }
-            while (first < end) {
-                this.runExpert(cache, wanted[first], cache.addressOf(place, wanted[first]), top, stride);
-                first = first + 1;
-            }
+            this.runExperts(cache, place, wanted, first, end, top, stride);
+            first = end;
         }
         pool.setArg(X_TOKENS, count);
         this.setRows(top, stride);
@@ -471,6 +477,41 @@ pub class Qwen3Model {
             i = i + 1;
         }
         return wanted;
+    }
+
+    ## Run the experts `wanted[first .. end - 1]`, each on the tokens that picked it.
+    func runExperts(cache: ExpertCache, place: int, wanted: list[int], first: int, end: int, top: int, stride: int): void {
+        var units = 0;
+        var i = first;
+        while (i < end) {
+            var at = sys.getI64(this.starts + 8 * wanted[i]);
+            let last = sys.getI64(this.starts + 8 * (wanted[i] + 1));
+            while (at < last) {
+                let words = this.runs + 8 * RUN_WORDS * units;
+                let rows = if (last - at < TOKEN_GROUP) { last - at } else { TOKEN_GROUP };
+                sys.putI64(words, cache.addressOf(place, wanted[i]));
+                sys.putI64(words + 8, at);
+                sys.putI64(words + 16, rows);
+                at = at + rows;
+                units = units + 1;
+            }
+            i = i + 1;
+        }
+        if (units >= WHOLE_FROM * this.pool.threads) {
+            this.setRows(top, stride);
+            this.pool.setArg(X_INPUT, this.normed);
+            this.pool.setArg(X_ORDER, this.order);
+            this.pool.setArg(X_FIRST, 0);
+            this.pool.setArg(X_RUNS, this.runs);
+            cache.applyMany(this.pool, units);
+            return;
+        }
+        # so few that threads would be idle at the end: all of them work on each
+        i = first;
+        while (i < end) {
+            this.runExpert(cache, wanted[i], cache.addressOf(place, wanted[i]), top, stride);
+            i = i + 1;
+        }
     }
 
     ## Run one expert on the tokens that picked it. Its output takes the place of its input in `expertRows`.

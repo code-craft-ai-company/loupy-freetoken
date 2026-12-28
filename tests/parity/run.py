@@ -117,6 +117,12 @@ def check_chat(model: Path, tmp: Path, port: Path | None = None) -> None:
     report(f"chat template: {len(requests)} requests", wrong)
 
 
+def check_alone() -> None:
+    wrong = [f"level {level}, type {kind}: {bits} sums differ, {zero} are zero"
+             for level, kind, bits, zero in map(str.split, probe("alone")) if int(bits) or int(zero) > 1]
+    report("a row alone gives the bits of a row among others, all GGUF types", wrong)
+
+
 def check_memory(tmp: Path) -> None:
     """What a control group has left, in the files of both versions."""
     wrong = []
@@ -275,6 +281,7 @@ def main() -> None:
         parts = sys.argv[2:] or ["products", "text", "sampler", "moe", "dense", "quantized", "long"]
         if "products" in parts:
             check_products()
+            check_alone()
             check_curves()
             check_memory(tmp)
         if "text" in parts:
