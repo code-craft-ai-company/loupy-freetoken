@@ -171,7 +171,7 @@ pub func packedSize(outputs: int, inputs: int, format: int): int {
 ## Pack block `b` of the matrix that the words at `matrix` describe (see kernel/quant). A plain matrix is row-major,
 ## [output][input], and becomes [input][output] in each block; its padding stays as it is and has to be zero.
 ## `scratch`: PACK_SCRATCH bytes.
-pub func packBlock(b: int, matrix: int, packed: int, scratch: int): void {
+pub func packBlock(level: int, b: int, matrix: int, packed: int, scratch: int): void {
     let format = sys.getI64(matrix + 8 * M_FORMAT);
     let outputs = sys.getI64(matrix + 8 * M_OUTPUTS);
     let inputs = sys.getI64(matrix + 8 * M_INPUTS);
@@ -180,7 +180,7 @@ pub func packBlock(b: int, matrix: int, packed: int, scratch: int): void {
     let count = if (outputs - first < BLOCK) { outputs - first } else { BLOCK };
     let target = packed + b * blockBytes(inputs, format);
     if (isQuantized(format)) {
-        packQuant(matrix, first, count, target, scratch);
+        packQuant(level, matrix, first, count, target, scratch);
         return;
     }
     # squares of 32 x 32 keep both sides of the transposition in the cache

@@ -54,7 +54,9 @@ atomically.
 The checkpoint is mapped, not read. A slot holds the three matrices of one expert, packed for the kernels. One pool
 serves all layers, as upstream's `unified` scope does. Files such as Q4_K_M store the experts of some layers in another
 format; each combination of formats has a pool of its own, with as many slots for a layer as the others. By default there
-is a slot for every expert, or as many as fit in three quarters of the memory that is available when the model is loaded.
+is a slot for every expert, or as many as fit in nine tenths of the memory that is left once
+the rest of the model has its share. The limit of the process's control group counts, as in a container; the kernel ends
+a process that goes beyond it.
 The number of slots changes the speed, never the output.
 
 A model that does not fit is limited by the disk, so this is about reading little and letting nothing wait:
@@ -70,8 +72,15 @@ A model that does not fit is limited by the disk, so this is about reading littl
   which of them were in memory.
 - **Idle time.** The server fills free slots while no client waits, a few experts at a time.
 
-Tried and left out: reading experts of later layers during a prompt. Those that are missing are mostly the ones that
-prompts do not use, and also a guess from the previous prompt read more than it saved.
+- **Looking ahead.** Before a layer runs its experts, the router of the next layer gets the hidden state as it is, and the
+  disk begins with the experts it picks. In a trace of 556 tokens 87 % of the experts that were then used were among
+  them.
+- **Packing** moves codes from the order of the checkpoint, output by output, to that of the tiles, input by input. That
+  is a transposition of bytes, in inline assembly by `tools/make_expanders.py`; byte by byte it was
+  most of the time that a long prompt spent on loading.
+
+Tried and left out: dropping experts by how often they were used, which in that trace missed as many as the least recently
+used; and reading experts of later layers because the previous prompt used them, which read more than it saved.
 
 ## Model files
 

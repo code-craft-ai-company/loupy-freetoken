@@ -11,7 +11,7 @@
 
 import platform.sys as sys;
 from kernel.expanders import (expandBytes, expandFp8, expandNibbles, expandNibblesPlus, expandNvfp4, expandSixes,
-    expandSixesPlus);
+    expandSixesPlus, narrowNibbles, narrowSixes, turnBytes);
 from platform.cpu import (LEVEL_AVX2, LEVEL_AVX512);
 
 # What a matrix is stored in. The first three are plain numbers.
@@ -34,10 +34,16 @@ pub const F_Q5_K: int = 12;
 pub const F_Q6_K: int = 13;
 
 const WIDE: int = 64;
+# Bits of each of four bytes.
+const SIX_BITS: int = 1061109567;
+const FOUR_BITS: int = 252645135;
+const UPPER_BITS: int = 808464432;
 ## float32 values of scratch that expandRows needs.
 pub const EXPAND_SCRATCH: int = 256;
 ## Bytes of scratch that packQuant needs.
 pub const PACK_SCRATCH: int = 20480;
+# In it, after the codes of WIDE outputs and 16 rows: the scales and minimums of the parts of a group, 16 for an output.
+const PART_BYTES: int = 17408;
 
 # The words that describe a matrix in a checkpoint.
 pub const M_FORMAT: int = 0;
@@ -438,7 +444,7 @@ func addMinimums(minimums: int, target: int): void {
 # --- packing ---
 
 ## Pack `count` outputs from output `first` on into the block at `block`; the rest of the block gets scales of zero.
-pub func packQuant(matrix: int, first: int, count: int, block: int, scratch: int): void {
+pub func packQuant(level: int, matrix: int, first: int, count: int, block: int, scratch: int): void {
     let format = sys.getI64(matrix + 8 * M_FORMAT);
     let inputs = sys.getI64(matrix + 8 * M_INPUTS);
     let g = groupInputs(format);
@@ -453,16 +459,26 @@ pub func packQuant(matrix: int, first: int, count: int, block: int, scratch: int
         }
         var o = 0;
         while (o < count) {
-            unpackGroup(matrix, format, first + o, b, o, group, scratch + o * g);
+            unpackGroup(matrix, format, first + o, b, o, group, scratch + o * g, scratch + PART_BYTES + o * 16);
             o = o + 1;
         }
-        packCodes(g, rowBytes(format), scratch, group + headBytes(format), scratch + 16384);
+        if (format >= F_Q4_K) {
+            # 16 parts for each output, to 16 rows
+            while (o < WIDE) {
+                sys.bytesZero(scratch + PART_BYTES + o * 16, 16);
+                o = o + 1;
+            }
+            packCodes(level, 16, WIDE, scratch + PART_BYTES, group + (if (hasMinimum(format)) { 8 } else { 4 }) * WIDE,
+                scratch + 16384);
+        }
+        packCodes(level, g, rowBytes(format), scratch, group + headBytes(format), scratch + 16384);
         b = b + 1;
     }
 }
 
-## One output of one group: its codes, a byte each, to `codes`, and its scales to column `o` of the head at `group`.
-func unpackGroup(matrix: int, format: int, output: int, b: int, o: int, group: int, codes: int): void {
+## One output of one group: its codes, a byte each, to `codes`, and its scales to column `o` of the head at `group`,
+## except that those of the 16 parts of a K type go to `parts`.
+func unpackGroup(matrix: int, format: int, output: int, b: int, o: int, group: int, codes: int, parts: int): void {
     let inputs = sys.getI64(matrix + 8 * M_INPUTS);
     let address = sys.getI64(matrix + 8 * M_ADDRESS);
     if (format == F_FP8) {
@@ -506,11 +522,7 @@ func unpackGroup(matrix: int, format: int, output: int, b: int, o: int, group: i
     }
     if (format == F_Q6_K) {
         halfTo(group + 4 * o, source + 208);
-        var p = 0;
-        while (p < 16) {
-            sys.putU8(group + 4 * WIDE + p * WIDE + o, sys.getU8(source + 192 + p));
-            p = p + 1;
-        }
+        sys.bytesCopy(parts, source + 192, 16);
         sixBits(source, source + 128, codes);
         sixBits(source + 64, source + 160, codes + 128);
         return;
@@ -518,20 +530,17 @@ func unpackGroup(matrix: int, format: int, output: int, b: int, o: int, group: i
     halfTo(group + 4 * o, source);
     halfTo(group + 4 * WIDE + 4 * o, source + 2);
     # eight scales and eight minimums of six bits each, in 12 bytes
-    var p = 0;
-    while (p < 8) {
-        let s = source + 4;
-        let scale = if (p < 4) { sys.getU8(s + p) & 63 }
-            else { (sys.getU8(s + p + 4) & 15) | ((sys.getU8(s + p - 4) >> 6) << 4) };
-        let least = if (p < 4) { sys.getU8(s + p + 4) & 63 }
-            else { (sys.getU8(s + p + 4) >> 4) | ((sys.getU8(s + p) >> 6) << 4) };
-        sys.putU8(group + 8 * WIDE + p * WIDE + o, scale);
-        sys.putU8(group + 16 * WIDE + p * WIDE + o, least);
-        p = p + 1;
-    }
+    # four at a time: the last four lie in the third word, with their upper bits in the first or second one
+    let s = sys.getU32(source + 4);
+    let m = sys.getU32(source + 8);
+    let rest = sys.getU32(source + 12);
+    sys.putU32(parts, s & SIX_BITS);
+    sys.putU32(parts + 4, rest & FOUR_BITS | (s >> 2) & UPPER_BITS);
+    sys.putU32(parts + 8, m & SIX_BITS);
+    sys.putU32(parts + 12, (rest >> 4) & FOUR_BITS | (m >> 2) & UPPER_BITS);
     let five = format == F_Q5_K;
     let low = source + (if (five) { 48 } else { 16 });
-    p = 0;
+    var p = 0;
     while (p < 4) {
         nibbleHalves(32, low + 32 * p, codes + 64 * p);
         if (five) {
@@ -645,8 +654,26 @@ func sixBits(low: int, high: int, codes: int): void {
     }
 }
 
-## Write the codes of WIDE outputs, `g` bytes each at `codes`, as `g` rows of `row` bytes. `line`: WIDE bytes of scratch.
-func packCodes(g: int, row: int, codes: int, target: int, line: int): void {
+## Write the codes of WIDE outputs, `g` bytes each at `codes`, as `g` rows of `row` bytes. `line`: 16 x WIDE bytes of scratch.
+func packCodes(level: int, g: int, row: int, codes: int, target: int, line: int): void {
+    if (level >= LEVEL_AVX2) {
+        var i = 0;
+        while (i < g) {
+            let to = target + i * row;
+            if (row == 64) {
+                turnBytes(codes + i, g, to);
+            } else {
+                turnBytes(codes + i, g, line);
+                if (row == 32) {
+                    narrowNibbles(line, 64, to);
+                } else {
+                    narrowSixes(line, 64, to);
+                }
+            }
+            i = i + 16;
+        }
+        return;
+    }
     @unsafe("overlay: g x WIDE bytes")
     var c: buffer[uint8, 1073741824] = codes;
     var i = 0;

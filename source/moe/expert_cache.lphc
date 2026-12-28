@@ -210,6 +210,15 @@ pub class ExpertCache {
         return there;
     }
 
+    ## Ask the disk for those of the experts of a layer that are missing: a guess at what will be wanted soon. A wrong one
+    ## costs only the reading.
+    pub func hint(layer: int, expert: int): void {
+        let key = layer * this.experts + expert;
+        if (this.slotOf[key] == EMPTY) {
+            this.readAhead(key);
+        }
+    }
+
     ## Read in and pack those of the experts `wanted[first .. end - 1]` that are missing, at most `batch` of them. Their
     ## addresses stay valid until the next call.
     pub modifier func ensure(pool: Pool, layer: int, wanted: list[int], first: int, end: int): void {

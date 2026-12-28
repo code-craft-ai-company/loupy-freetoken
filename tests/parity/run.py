@@ -117,6 +117,23 @@ def check_chat(model: Path, tmp: Path, port: Path | None = None) -> None:
     report(f"chat template: {len(requests)} requests", wrong)
 
 
+def check_memory(tmp: Path) -> None:
+    """What a control group has left, in the files of both versions."""
+    wrong = []
+    for limit, used, other in ("memory.max", "anon ", "file 9\n"), ("memory.limit_in_bytes", "total_rss ", "rss 5\n"):
+        root = tmp / limit
+        (root / "a" / "b").mkdir(parents=True)
+        for group, most, taken in ("a/b", "max" if limit == "memory.max" else 2**63 - 4096, 100), ("a", 5000, 700):
+            (root / group / limit).write_text(f"{most}\n")
+            (root / group / "memory.stat").write_text(f"{other}{used}{taken}\n")
+        # the group itself, one that is not there, the root, and less memory than the group allows
+        for path, free, want in ("/a/b", 9000, 4300), ("/a/b/none", 9000, 4300), ("/", 9000, 9000), ("/a", 40, 40):
+            got = int(probe("memory", str(root), path, "/" + limit, used, str(free))[1])
+            if got != want:
+                wrong.append(f"{limit} {path}: {got} instead of {want}")
+    report("memory that a control group has left", wrong)
+
+
 def check_curves() -> None:
     wrong: dict[int, list[str]] = {}
     for line in probe("curves"):
@@ -259,6 +276,7 @@ def main() -> None:
         if "products" in parts:
             check_products()
             check_curves()
+            check_memory(tmp)
         if "text" in parts:
             check_tokenizer(dense, tmp)
             check_chat(dense, tmp)

@@ -34,8 +34,8 @@ pub class EngineArgs {
     ## The most tokens of a prompt that run in one pass; 0 for DENSE_CHUNK or MOE_CHUNK.
     pub var chunk: int = 0;
     ## The size of the expert cache: slots, a share of all experts, or bytes; the first that is set counts. With none,
-    ## every expert has a slot, unless that takes more than three quarters of the memory that is available: then the cache
-    ## gets those.
+    ## every expert has a slot, unless that takes more than nine tenths of the memory that is left beside the rest of the
+    ## model: then the cache gets those.
     pub var expertSlots: int = 0;
     pub var expertRate: float = 0.0;
     pub var expertBytes: int = 0;
@@ -77,13 +77,8 @@ pub class Engine {
         if (slots == 0 and args.expertRate > 0.0) {
             slots = ceil((config.experts * config.moeLayers()) as float * args.expertRate) as int;
         }
-        var bytes = args.expertBytes;
-        if (slots == 0 and bytes == 0) {
-            let kv = 8 * config.layers * numPages * PAGE_SIZE * config.kvHeads * config.headDim;
-            bytes = largest((sys.memoryAvailable() - kv) / 4 * 3, 1);
-        }
         let model = Qwen3Model(pool, checkpoint, config, chunk, PAGE_SIZE, numPages, numPages * PAGE_SIZE,
-            slots, bytes);
+            slots, args.expertBytes);
         let sampler = Sampler(config.vocab);
         let pages = PageCache(numPages, PAGE_SIZE);
         this.config = config;
@@ -219,8 +214,4 @@ pub class Engine {
             this.computed = this.computed + count;
         }
     }
-}
-
-func largest(a: int, b: int): int {
-    return if (a > b) { a } else { b };
 }

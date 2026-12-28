@@ -69,7 +69,7 @@ pub class RowReader {
             readFloats(t, row * t.columns, t.columns, target);
             return;
         }
-        packQuant(this.words, row, 1, this.block, this.scratch);
+        packQuant(this.level, this.words, row, 1, this.block, this.scratch);
         expandRows(this.level, t.format, this.block, 0, t.columns, this.values, this.scratch);
         var i = 0;
         while (i < t.columns) {

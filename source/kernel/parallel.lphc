@@ -112,20 +112,20 @@ func runUnit(state: int, job: int, unit: int, scratch: int): void {
         let stride = 4 * arg(state, 1);
         gateSilu(level, arg(state, 0), arg(state, 2) + unit * stride, arg(state, 3) + unit * stride, scratch);
     } else if (job == JOB_PACK) {
-        packGroup(state + ARGS, arg(state, M_WORDS), PACK_GROUP * unit, scratch);
+        packGroup(level, state + ARGS, arg(state, M_WORDS), PACK_GROUP * unit, scratch);
     } else if (job == JOB_PACK_MANY) {
         let words = arg(state, 0) + unit * PACK_UNIT_BYTES;
-        packGroup(words, sys.getI64(words + 8 * M_WORDS), sys.getI64(words + 8 * (M_WORDS + 1)), scratch);
+        packGroup(level, words, sys.getI64(words + 8 * M_WORDS), sys.getI64(words + 8 * (M_WORDS + 1)), scratch);
     }
 }
 
 ## Pack up to PACK_GROUP blocks from block `first` on.
-func packGroup(words: int, target: int, first: int, scratch: int): void {
+func packGroup(level: int, words: int, target: int, first: int, scratch: int): void {
     let blocks = packedBlocks(sys.getI64(words + 8 * M_OUTPUTS));
     let end = if (blocks - first < PACK_GROUP) { blocks } else { first + PACK_GROUP };
     var b = first;
     while (b < end) {
-        packBlock(b, words, target, scratch);
+        packBlock(level, b, words, target, scratch);
         b = b + 1;
     }
 }
