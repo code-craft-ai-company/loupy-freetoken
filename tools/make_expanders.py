@@ -142,7 +142,7 @@ def expander(kind: str, wide: bool, total: bool = False) -> str:
     code += ["vzeroupper"]
     if wide and kind.startswith("Nibbles"):
         code += ["jmp 4f", "3:", ".byte " + ",".join(map(str, range(16))), "4:"]
-    lines = "\n".join('        "' + x.replace("{", "\\{").replace("}", "\\}") + '\\n"' for x in code)
+    lines = "\n".join('        "' + x + '\\n"' for x in code)
     regs = ", ".join(f'"{r(n)}"' for n in ([*range(21)] if wide else [*range(16)]) if total or n < 4 or 8 <= n < 16)
     more, bind = (", x: int", ', "rbx" = x') if total else ("", "")
     k = ' "k1",' if wide else ""
