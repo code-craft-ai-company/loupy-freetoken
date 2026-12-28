@@ -65,6 +65,14 @@ pairs = function(
      "jnz 2b", "vzeroupper", "jmp 4f", "3:",
      ".short " + ",".join(f"{i},{i + 16}" for i in range(16)), "4:"],
     "r10 r11 r12 zmm0 zmm1 zmm2")
+unpairs = function(
+    "## The reverse of pairRows: `n` rows of 16 pairs of bf16 to `n` x 2 rows of 16 float32 values, `stride` bytes apart.",
+    "unpairRows", "n: int, source: int, target: int, stride: int",
+    '"rdi" = n, "rsi" = source, "rdx" = target, "rcx" = stride',
+    ["mov r10, rdi", "mov r11, rsi", "mov r12, rdx", "2:", "vmovdqu32 zmm0, zmmword ptr [r11]", "vpslld zmm1, zmm0, 16",
+     "vpsrld zmm0, zmm0, 16", "vpslld zmm0, zmm0, 16", "vmovups zmmword ptr [r12], zmm1",
+     "vmovups zmmword ptr [r12 + rcx], zmm0", "add r11, 64", "lea r12, [r12 + 2*rcx]", "dec r10", "jnz 2b", "vzeroupper"],
+    "r10 r11 r12 zmm0 zmm1")
 narrow = function(
     "## `n` x 32 float32 values to bf16.", "narrowRow", "n: int, source: int, target: int",
     '"rdi" = n, "rsi" = source, "rdx" = target',
@@ -85,5 +93,5 @@ pub func tilesLeave(): void {
 '''
 
 
-text = HEAD + pairs + narrow + shape + leave + "".join(tiles(both, clear) for clear in (False, True) for both in (False, True))
+text = HEAD + pairs + unpairs + narrow + shape + leave + "".join(tiles(both, clear) for clear in (False, True) for both in (False, True))
 Path(__file__).resolve().parents[1].joinpath("source/kernel/amx.lphc").write_text(text)

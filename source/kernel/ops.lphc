@@ -9,7 +9,7 @@
 
 from core.math import (sqrt);
 import platform.sys as sys;
-from kernel.amx import (clear1, clear2, narrowRow, pairRows, tiles1, tiles2, tilesLeave, tilesSet);
+from kernel.amx import (clear1, clear2, narrowRow, pairRows, tiles1, tiles2, tilesLeave, tilesSet, unpairRows);
 from kernel.quant import (canSumRows, expandRows, isQuantized, packQuant, quantBlockBytes, sumRows, F_F32, M_ADDRESS,
     M_FORMAT, M_INPUTS, M_OUTPUTS);
 from kernel.tiles import (expAvx2, expAvx512, largestAvx2, largestAvx512, tileAvx512, tileAvx2);
@@ -345,6 +345,15 @@ pub func amxPair(n: int, k: int, w: int, wStride: int, target: int, all: int): v
     var j = 0;
     while (j < n) {
         pairRows(k / 2, w + 4 * j, 4 * wStride, target + 2 * j * all);
+        j = j + 16;
+    }
+}
+
+## The reverse of amxPair for a matrix of `k` rows: float32 values, `n` in a row.
+pub func amxUnpair(n: int, k: int, w: int, target: int): void {
+    var j = 0;
+    while (j < n) {
+        unpairRows(k / 2, w + 2 * j * k, target + 4 * j, 4 * n);
         j = j + 16;
     }
 }

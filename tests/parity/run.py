@@ -43,6 +43,9 @@ UNDECIDED = 0.25
 # one of some attempts.
 NUDGE = 2e-7
 ATTEMPTS = 12
+# A long prompt has no reference that rounds, because an attempt takes a quarter of an hour. After 12,000 tokens such a
+# nudge moves the lead of one token over another by some tenths, so an answer may leave the exact reference below this.
+UNDECIDED_LONG = 0.5
 nudges: torch.Generator | None = None
 failures = 0
 # for every answer with AMX: the tokens before it left the reference's, and how many there are
@@ -209,10 +212,12 @@ def rounded_linear(x: torch.Tensor, weight: torch.Tensor, bias=None) -> torch.Te
 
 def rounded_attention(module, q, k, v, mask, scaling, **_):
     same = rounded if q.shape[2] >= AMX_FROM else lambda t: t
+    # they are stored in bf16
+    k, v = rounded(k), rounded(v)
     k, v = (t.repeat_interleave(module.num_key_value_groups, dim=1) for t in (k, v))
-    scores = same(q) @ same(k).transpose(2, 3) * scaling
+    scores = same(q) @ k.transpose(2, 3) * scaling
     weights = torch.softmax(scores if mask is None else scores + mask, -1)
-    return (same(weights) @ same(v)).transpose(1, 2).contiguous(), weights
+    return (same(weights) @ v).transpose(1, 2).contiguous(), weights
 
 
 @contextmanager
@@ -300,7 +305,9 @@ def check_generation(name: str, model: Path, tmp: Path, prompts, count: int, set
                 agreed.append((next((k for k, (a, b) in enumerate(zip(tokens, ids)) if a != b), count), count))
             if tokens != ids:
                 at = next((k for k, (a, b) in enumerate(zip(tokens, ids)) if a != b), min(len(tokens), len(ids)))
-                if level == AMX and (margins[min(at, count - 1)] < UNDECIDED or at < len(tokens)
+                long = context > 4096
+                if level == AMX and (margins[min(at, count - 1)] < (UNDECIDED_LONG if long else UNDECIDED)
+                                     or not long and at < len(tokens)
                                      and within_rounding(reference or model, prompts[i], tokens[:at + 1])):
                     continue
                 wrong.append(f"prompt {i}: token {at} of {count} differs; the reference preferred its own by "

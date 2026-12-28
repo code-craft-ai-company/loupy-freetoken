@@ -110,7 +110,7 @@ the shorter prompt takes some 20 s less:
 | each further token | 0.4 s | 0.6 s |
 
 `--amx` uses the matrix unit of newer Intel processors (Sapphire Rapids and later) for prompts. It rounds, so answers can
-differ from those without it. Further tokens take as long as before, and so do short prompts, which wait for the disk. A
+differ from those without it. Short prompts take as long as before, since they wait for the disk. A
 prompt of 2,343 tokens took 15 s with it and 32 s without in the same hour.
 
 From some thousand tokens on, most of the time goes into attention, whose work grows with the square of the length. The
@@ -124,6 +124,17 @@ with `--amx`, one without:
 | of which attention | 150 and 119 s | 80 and 89 s |
 | first token without | 473 s | 395 s |
 | each further token | 0.6-0.7 s | 0.4-0.5 s |
+
+With `--amx` the KV cache is stored in bf16, which is what AMX computes with: 1.5 GiB instead of 3 for 16,384 tokens, so
+that 3120 experts fit and not 2640. The same machine in a faster hour, with `--amx` before and after that step, two runs
+each:
+
+| prompt | 4,564 tokens | 14,201 tokens |
+| --- | --- | --- |
+| first token | 32 and 32 s, now 28 and 30 s | 124 and 109 s, now 109 and 105 s |
+| each further token | 0.35 and 0.31 s, now 0.27 and 0.30 s | 0.49 and 0.43 s, now 0.36 and 0.36 s |
+
+Without `--amx` nothing is rounded and the KV cache stays in float32.
 
 ## Testing
 
