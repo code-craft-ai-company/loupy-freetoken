@@ -19,7 +19,8 @@ from platform.cpu import (LEVEL_AMX);
 pub const PAGE_SIZE: int = 64;
 const DENSE_CHUNK: int = 256;
 # Every pass of a prompt needs most of the experts, so when they do not all fit, each pass reads them from the disk again.
-const MOE_CHUNK: int = 4096;
+# Longer passes than this take too much room from the expert cache.
+const MOE_CHUNK: int = 8192;
 
 pub class RequestError : Exception {}
 

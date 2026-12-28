@@ -98,22 +98,20 @@ the same machine:
 | then a prompt of 2,343 tokens | 36 s | 29 s |
 | each further token | 187 ms | 165 ms |
 
-Long prompts take minutes, here with `--max-seq-len-override 16384`, whose KV cache takes 3 GiB and leaves room for 2832
-of the 6144 experts, one run each:
+Long prompts take minutes, here with `--max-seq-len-override 16384`, whose KV cache takes 3 GiB and leaves room for 2640
+of the 6144 experts. One run each, by a server that had just started, so that its expert cache was empty; with a full one
+the shorter prompt takes some 20 s less:
 
 | prompt | 4,531 tokens | 13,356 tokens |
 | --- | --- | --- |
-| first token after | 82 s | 5 1/2 min |
-| next request, which repeats all but some 130 tokens | 8 s | 9 s |
+| first token after | 93 s | 5 1/2 min |
+| the same with `--amx` | 52 s | 3 min |
+| next request, which repeats all but some 130 tokens | 9 s | 10 s |
 | each further token | 0.4 s | 0.6 s |
 
 `--amx` uses the matrix unit of newer Intel processors (Sapphire Rapids and later) for prompts. It rounds, so answers can
 differ from those without it. Further tokens take as long as before, and so do short prompts, which wait for the disk. A
-prompt of 2,343 tokens took 15 s with it and 32 s without in the same hour, and the longer ones, one run each:
-
-| prompt | 4,531 tokens | 13,356 tokens |
-| --- | --- | --- |
-| first token after | 69 s | 3 1/3 min |
+prompt of 2,343 tokens took 15 s with it and 32 s without in the same hour.
 
 From some thousand tokens on, most of the time goes into attention, whose work grows with the square of the length.
 

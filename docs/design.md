@@ -74,7 +74,9 @@ The number of slots changes the speed, never the output.
 A model that does not fit is limited by the disk, so this is about reading little and letting nothing wait:
 
 - **One pass.** A prompt of some hundred tokens uses most experts of every layer. All of it runs in one pass of up to
-  4096 tokens, since each pass has to read what is missing again: 295 tokens in a second pass took 6 GB.
+  8192 tokens, or as many as the context has, since each pass has to read what is missing again: 468 tokens in a second
+  pass took 10 s, as long as 1500 in the first. Room for 4096 tokens more costs as much memory as 192 experts of a 30B;
+  `--max-prefill-length` can give more to prompts that are longer still.
 - **What leaves.** While tokens are generated, the least recently used expert leaves, as upstream. In a pass that uses at
   least a quarter of a layer's experts that would always be one that is needed next, because the layers come round in a
   fixed order; there an expert of the layer whose turn is farthest away leaves, the one that the fewest tokens of the

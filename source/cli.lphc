@@ -46,7 +46,7 @@ generate: one answer on standard output
 both:
   --threads N                  (one a processor)
   --max-seq-len-override N     the longest prompt and answer together (4096)
-  --max-prefill-length N       prompt tokens of one pass (4096 with experts, else 256)
+  --max-prefill-length N       prompt tokens of one pass (8192 with experts, else 256)
   --moe-cache-size N           experts to keep in memory (as many as fit in 9/10 of the memory that is left)
   --moe-cache-rate X           the same as a share of all experts, 0 to 1
   --moe-cache-mem SIZE         the same as an amount, such as 12GiB or 800MiB
@@ -211,7 +211,7 @@ func openEngine(o: Options, files: ModelFiles): Engine {
         }
         a.threads = o.number("--threads", processorCount(), 1, 256);
         a.context = o.number("--max-seq-len-override", 4096, 2, 1048576);
-        a.chunk = o.number("--max-prefill-length", 0, 1, 4096);
+        a.chunk = o.number("--max-prefill-length", 0, 1, 1048576);
         a.expertSlots = o.number("--moe-cache-size", 0, 1, 1048576);
         a.expertRate = o.real("--moe-cache-rate", 0.0, 0.0, 1.0);
         if (o.has("--moe-cache-mem")) {
