@@ -91,10 +91,12 @@ pub class Renderer {
     new(tree: Template) {
         this.tree = tree;
         # the values 0 to 3
-        this.make(V_UNDEFINED, "", 0);
-        this.make(V_NONE, "", 0);
-        this.make(V_BOOL, "", 0);
-        this.make(V_BOOL, "", 1);
+        safe {
+            this.make(V_UNDEFINED, "", 0);
+            this.make(V_NONE, "", 0);
+            this.make(V_BOOL, "", 0);
+            this.make(V_BOOL, "", 1);
+        }
     }
 
     # --- making values ---
