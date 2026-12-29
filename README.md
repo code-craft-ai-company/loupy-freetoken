@@ -17,7 +17,7 @@ request at a time.** FreeToken's GPU backends and its other model families are n
 
 ## Building
 
-On Linux x86-64, with `clang` and the Loup toolchain that `tools/toolchain-pin.txt` names (1.36.1). With
+On Linux x86-64, with `clang` and a Loup toolchain that `tools/toolchain-pin.txt` names, such as 1.36.1. With
 `loup-install.sh` from code-craft-ai-company/loup-releases:
 
 ```bash
@@ -30,6 +30,17 @@ tools/build.sh
 
 This writes `build/ft` for this machine. `ARCH=x86-64-v3 tools/build.sh` makes one that runs on any processor with AVX2,
 and still uses AVX-512 for the matrix products where it finds it.
+
+For work on the source there is an incremental build, which compiles only the modules that changed: some 5 to 8 seconds
+after an edit instead of 25. It needs `loup-bootstrap` from Loup's `main`, a toolchain made with `bootstrap.sh` and
+`install.sh` there. `LOUP_HOME` says where that is:
+
+```bash
+LOUP_HOME=~/loup-main INCREMENTAL=1 tools/build.sh
+```
+
+Nothing is inlined from one module into another in such a build, and it reads prompts up to a tenth slower: use the
+other one to measure and to run.
 
 ## Using it
 
