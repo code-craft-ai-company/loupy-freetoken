@@ -17,51 +17,124 @@ request at a time.** FreeToken's GPU backends and its other model families are n
 
 ## Building
 
-On Linux x86-64, with `clang` and a Loup toolchain that `tools/toolchain-pin.txt` names, such as 1.36.1. With
-`loup-install.sh` from code-craft-ai-company/loup-releases:
+You need Linux on x86-64 with `clang` 17 or newer, `git` and `curl`. On Debian and Ubuntu:
 
 ```bash
-sh loup-install.sh --version 1.36.1 --no-modify-path
+sudo apt install clang git curl
+```
+
+Install the Loup toolchain, release 1.36.1, into `~/.loup`:
+
+```bash
+curl -fsSL https://github.com/code-craft-ai-company/loup-releases/releases/latest/download/loup-install.sh | sh -s -- --version 1.36.1 --no-modify-path
+```
+
+Get the source and build it, which takes about half a minute:
+
+```bash
+git clone https://github.com/code-craft-ai-company/loupy-freetoken.git
+```
+
+```bash
+cd loupy-freetoken
 ```
 
 ```bash
 tools/build.sh
 ```
 
-This writes `build/ft` for this machine. `ARCH=x86-64-v3 tools/build.sh` makes one that runs on any processor with AVX2,
-and still uses AVX-512 for the matrix products where it finds it.
+This writes the program, `build/ft`. It is one file that you can copy elsewhere, and it is made for this machine's
+processor. For one that runs on any processor with AVX2, and still uses AVX-512 for the matrix products where it finds it:
 
-For work on the source there is an incremental build, which compiles only the modules that changed: some 5 to 8 seconds
-after an edit instead of 25. It needs `loup-bootstrap` from Loup's `main`, a toolchain made with `bootstrap.sh` and
-`install.sh` there. `LOUP_HOME` says where that is:
+```bash
+ARCH=x86-64-v3 tools/build.sh
+```
+
+If the toolchain is not in `~/.loup`, say where it is with `LOUP_HOME`. `tools/toolchain-pin.txt` lists the versions that
+are accepted.
+
+## Running
+
+### Get a model
+
+`ft` runs Qwen3 and Qwen3-MoE models. A model is either a directory with `config.json`, `tokenizer.json` and
+`*.safetensors`, or a `.gguf` file, which needs nothing beside it. [docs/porting-status.md](docs/porting-status.md) lists
+the quantised formats. To try it out, Qwen3-0.6B is a download of 1.5 GB:
+
+```bash
+mkdir -p models/qwen3-0.6b && for f in config.json generation_config.json tokenizer.json tokenizer_config.json model.safetensors; do
+  curl -fL -o models/qwen3-0.6b/$f https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/$f || break
+done
+```
+
+What this engine is for is a mixture-of-experts model that is larger than the memory, such as Qwen3-Coder-30B-A3B in
+Q4_K_M, a file of 17.3 GiB that runs on a machine with 16 GiB:
+
+```bash
+curl -fL --create-dirs -o models/qwen3-coder-30b.gguf https://huggingface.co/unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF/resolve/main/Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf
+```
+
+### Ask one question
+
+```bash
+build/ft generate --model models/qwen3-0.6b --no-think --prompt "Name three rivers."
+```
+
+The answer goes to standard output. Without `--no-think`, a model that reasons first writes that too.
+
+### Run the server
+
+```bash
+build/ft serve --model models/qwen3-0.6b
+```
+
+It says `API server is ready to serve on 127.0.0.1:1919` when it is, and Ctrl-C ends it. It speaks OpenAI's protocol, so
+clients for that work with the base URL `http://127.0.0.1:1919/v1`. From another terminal:
+
+```bash
+curl http://127.0.0.1:1919/v1/chat/completions -d '{"messages": [{"role": "user", "content": "Hello"}]}'
+```
+
+With `"stream": true` in the request the answer arrives piece by piece. The server has no authentication, so put
+something in front of it before you let it listen on another address with `--host`.
+
+### Options worth knowing
+
+| option | what for |
+| --- | --- |
+| `--max-seq-len-override 16384` | prompt and answer together may have 4,096 tokens by default; longer requests are refused. More takes more memory |
+| `--amx` | much faster on long prompts, on Intel processors with a matrix unit (`grep amx_tile /proc/cpuinfo` finds it). It rounds, so answers can differ |
+| `--moe-cache-mem 8GiB` | memory for the experts. The default is most of what is free, so give less if other programs need it |
+| `--port 8080` | another port than 1919 |
+| `--threads 4` | fewer threads than processors |
+
+For the 30B model and long prompts, for example:
+
+```bash
+build/ft serve --model models/qwen3-coder-30b.gguf --max-seq-len-override 16384 --amx
+```
+
+The first requests to a model that is larger than the memory are slow, until the experts that are used most are in the
+cache. `build/ft --help` lists all options.
+
+## Working on the source
+
+An incremental build compiles only the modules that changed: some 5 to 8 seconds after an edit instead of 25. It needs
+Loup built from its `main`, and Rust to build that. In a checkout of Loup, this takes over an hour and some 11 GB of
+memory:
+
+```bash
+./bootstrap.sh --prefix ~/loup-main && ./install.sh --prefix ~/loup-main
+```
+
+Then, here:
 
 ```bash
 LOUP_HOME=~/loup-main INCREMENTAL=1 tools/build.sh
 ```
 
 Nothing is inlined from one module into another in such a build, and it reads prompts up to a tenth slower: use the
-other one to measure and to run.
-
-## Using it
-
-`MODEL` is a downloaded Qwen3 or Qwen3-MoE checkpoint: a directory with `config.json`, `tokenizer.json` and
-`*.safetensors`, or a `.gguf` file, which needs nothing beside it. [docs/porting-status.md](docs/porting-status.md) lists
-the quantised formats.
-
-```bash
-build/ft generate --model MODEL --no-think --prompt "Name three rivers."
-```
-
-```bash
-build/ft serve --model MODEL --moe-cache-mem 12GiB
-```
-
-```bash
-curl http://127.0.0.1:1919/v1/chat/completions -d '{"messages": [{"role": "user", "content": "Hello"}], "stream": true}'
-```
-
-`build/ft --help` lists the options. The server listens on 127.0.0.1 and has no authentication, so put something in
-front of it before you give it another `--host`.
+normal one to measure and to run.
 
 ## Speed
 
@@ -74,7 +147,7 @@ some 15 %:
 | each further token | 53-60 ms | 100-104 ms | 67-81 ms |
 
 The port computes in float32. PyTorch's bf16 is faster on prompts because it multiplies with AMX, which rounds the
-activations to bf16 as well; the port does not use AMX.
+activations to bf16 as well. The port does that only with `--amx`, which these numbers are without.
 
 Quantised weights save memory first, and some time for each token once the weights are what the processor waits for. The
 same model and prompt:
