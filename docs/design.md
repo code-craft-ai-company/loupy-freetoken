@@ -67,7 +67,7 @@ Tensors are raw addresses, not Loup objects. Every heavy product has the shape
 ## Threads
 
 Threads share raw memory only. A job is a number and a block of integers; the threads take its units from one atomic
-counter. No Loup object crosses a thread, because Loup 1.36.1 does not count references to shared collections
+counter. No Loup object crosses a thread, because Loup 1.36.3 does not count references to shared collections
 atomically.
 
 ## Expert cache
@@ -122,5 +122,6 @@ NFC uses the tables of Unicode 10, since that is what Hugging Face's `tokenizers
 
 ## Memory of a long-running server
 
-Loup 1.36.1 does not free strings that are built in the holes of `i"..."`. Code that runs for each request writes
-through `source/utils/writer.lphc` instead. Keep it so: a server otherwise grows with every token.
+With Loup 1.36.1 the server grew with every token where it built strings in the holes of `i"..."`. Code that runs for
+each request writes through `source/utils/writer.lphc` instead. Small programs do not show it, with 1.36.3 or before, so
+measure the memory of a long-running server before you go back to interpolation there.

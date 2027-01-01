@@ -23,10 +23,10 @@ You need Linux on x86-64 with `clang` 17 or newer, `git` and `curl`. On Debian a
 sudo apt install clang git curl
 ```
 
-Install the Loup toolchain, release 1.36.1, into `~/.loup`:
+Install the Loup toolchain, release 1.36.3, into `~/.loup`:
 
 ```bash
-curl -fsSL https://github.com/code-craft-ai-company/loup-releases/releases/latest/download/loup-install.sh | sh -s -- --version 1.36.1 --no-modify-path
+curl -fsSL https://github.com/code-craft-ai-company/loup-releases/releases/latest/download/loup-install.sh | sh -s -- --version 1.36.3 --no-modify-path
 ```
 
 Get the source and build it, which takes about half a minute:
@@ -119,18 +119,10 @@ cache. `build/ft --help` lists all options.
 
 ## Working on the source
 
-An incremental build compiles only the modules that changed: some 5 to 8 seconds after an edit instead of 25. It needs
-Loup built from its `main`, and Rust to build that. In a checkout of Loup, this takes over an hour and some 11 GB of
-memory:
+An incremental build compiles only the modules that changed: some 5 to 8 seconds after an edit instead of 25.
 
 ```bash
-./bootstrap.sh --prefix ~/loup-main && ./install.sh --prefix ~/loup-main
-```
-
-Then, here:
-
-```bash
-LOUP_HOME=~/loup-main INCREMENTAL=1 tools/build.sh
+INCREMENTAL=1 tools/build.sh
 ```
 
 Nothing is inlined from one module into another in such a build, and it reads prompts up to a tenth slower: use the

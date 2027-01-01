@@ -2,9 +2,8 @@
 
 # A growing buffer of bytes for answers and log lines.
 #
-# Loup 1.36.1 does not free the strings that fill the holes of an interpolated string, so a server that interpolates
-# for every token grows for ever. This writes each part straight to raw memory. Its state is raw memory too, which
-# lets any holder of the writer use it.
+# With Loup 1.36.1 a server that interpolated strings for every token grew for ever (docs/design.md). This writes each
+# part straight to raw memory. Its state is raw memory too, which lets any holder of the writer use it.
 
 import platform.sys as sys;
 

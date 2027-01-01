@@ -9,7 +9,7 @@
 # The matrix tiles are not affected: they are chosen when the program starts.
 #
 # INCREMENTAL=1 is for work on the source: the bootstrap compiler makes an object for each module, and compiles only
-# those that changed since the last time. It needs a build of Loup's main (README.md, Building).
+# those that changed since the last time.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 . tools/env.sh
