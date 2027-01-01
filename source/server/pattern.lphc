@@ -443,6 +443,14 @@ func isOne(set: list[int]): bool {
     return set.len() == 2 and set[0] == set[1];
 }
 
+func isSame(a: list[int], b: list[int]): bool {
+    var i = 0;
+    while (i < a.len() and i < b.len() and a[i] == b[i]) {
+        i = i + 1;
+    }
+    return i == a.len() and i == b.len();
+}
+
 func ordered(given: list[int]): list[int] {
     var out: list[int] = [];
     var begin = -1;
@@ -647,6 +655,9 @@ class Product {
     ## Between pairs: from, to, the set.
     let links: Table = Table();
     let good: Table = Table();
+    ## Of a pair its first step; of a step its set, its node and the next one.
+    let firstSteps: Table = Table();
+    let steps: Table = Table();
     var sets: list[list[int]] = [];
     # the sets cut by what they do to a tag: for a set and a part of the tag, three sets; -1: not known
     let cuts: Table = Table();
@@ -661,7 +672,7 @@ class Product {
     }
 
     pub func release(): void {
-        for (t in [this.known, this.ways, this.numbers, this.keys, this.links, this.good, this.cuts]) {
+        for (t in [this.known, this.ways, this.numbers, this.keys, this.links, this.good, this.firstSteps, this.steps, this.cuts]) {
             t.release();
         }
     }
@@ -732,7 +743,7 @@ class Product {
             while (link < this.links.size() and this.links.get(link) == i) {
                 let to = places[this.links.get(link + 1)];
                 if (to >= 0) {
-                    n = either(g, n, characters(g, this.sets[this.links.get(link + 2)], this.quoted, to));
+                    n = either(g, n, this.step(this.links.get(link + 1), this.links.get(link + 2), to));
                 }
                 link = link + 3;
             }
@@ -742,6 +753,26 @@ class Product {
             i = i + 1;
         }
         return places[0];
+    }
+
+    ## The node that reads a character of a set on the way to a pair. Many pairs have the same step.
+    func step(pair: int, set: int, place: int): int {
+        while (this.firstSteps.size() <= pair) {
+            this.firstSteps.push(-1);
+        }
+        var s = this.firstSteps.get(pair);
+        while (s >= 0) {
+            if (this.steps.get(s) == set) {
+                return this.steps.get(s + 1);
+            }
+            s = this.steps.get(s + 2);
+        }
+        let n = characters(this.g, this.sets[set], this.quoted, place);
+        this.steps.push(set);
+        this.steps.push(n);
+        this.steps.push(this.firstSteps.get(pair));
+        this.firstSteps.put(pair, this.steps.size() - 3);
+        return n;
     }
 
     func keyOf(state: int, length: int, tag: int): int {
@@ -824,7 +855,7 @@ class Product {
         let all: list[int] = this.sets[set];
         let others = if (next == 60) { [0, 59, 61, LAST] } else if (next < 60) { [0, next - 1, next + 1, 59, 61, LAST] } else {
             [0, 59, 61, next - 1, next + 1, LAST] };
-        this.cuts.put(cut, this.newSet(common(all, others)));
+        this.cuts.put(cut, if (isSame(common(all, others), all)) { set } else { this.newSet(common(all, others)) });
         this.cuts.put(cut + 1, this.newSet(common(all, [next, next])));
         this.cuts.put(cut + 2, if (next == 60) { -2 } else { this.newSet(common(all, [60, 60])) });
     }
