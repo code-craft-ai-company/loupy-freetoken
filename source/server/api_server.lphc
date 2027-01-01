@@ -234,8 +234,8 @@ pub class ApiServer {
         let calls = ToolCalls(format, doc, doc.member(0, "tools"));
         let inside = shape != COMPLETION and prompt.trimEnd().endsWith("<think>");
         let wish: Wish = readWish(doc, tools);
-        # a block of reasoning may follow unless the prompt has one that is closed
-        let thinks = shape != COMPLETION and not prompt.trimEnd().endsWith("</think>") and this.tokenizer.addedId("<think>") >= 0;
+        # a model that reasons may begin with that, unless the prompt has a block that is closed
+        let thinks = shape != COMPLETION and not prompt.trimEnd().endsWith("</think>") and this.chatTemplate.usesThinking();
         var guards: list[Guard] = [];
         if (wish.some()) {
             let grammar: Grammar = grammarFor(doc, wish, tools, format, inside, thinks);
