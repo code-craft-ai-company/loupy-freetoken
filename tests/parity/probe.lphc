@@ -14,7 +14,7 @@
 
 from core.math import (exp);
 import platform.sys as sys;
-from engine.engine import (Engine, EngineArgs);
+from engine.engine import (Engine, EngineArgs, RequestError);
 from engine.sample import (Sampler, SamplingParams);
 from kernel.parallel import (Pool);
 from kernel.quant import (expandRows, ggufRowBytes, isQuantized, F_BF16, F_F32, M_ADDRESS, M_FORMAT, M_INPUTS, M_OUTPUTS, M_WORDS);
@@ -25,12 +25,14 @@ from jinja.renderer import (Renderer);
 from models.packed import (RowReader, packTensor, packedFormat);
 from models.safetensors import (Checkpoint, Tensor, openCheckpoint);
 from models.model_files import (ModelFiles);
+from server.messages_request import (writeChatRequest);
 from server.reasoning import (ReasoningSplit);
-from server.tool_calls import (ToolCalls);
+from server.tool_calls import (ToolCalls, writeJson);
 from tokenizer.bpe import (Tokenizer);
 from tokenizer.chat import (ChatError, ChatTemplate);
-from utils.json import (jsonFile);
+from utils.json import (JsonDoc, jsonFile);
 from utils.writer import (Writer);
+from utils.client import (Client);
 
 func joinIds(ids: list[int]): string {
     var parts: list[string] = [];
@@ -509,7 +511,7 @@ func generate(directory: string, file: string, threads: int, slots: int, chunk: 
         safe {
             # as a server between two requests
             engine.loadAhead();
-            engine.start(prompt, params, -1);
+            engine.start(prompt, params, Client(-1));
             out.push(engine.cachedTokens);
             while (true) {
                 let t = engine.next();
@@ -553,6 +555,34 @@ func sample(file: string, count: int, temperature: float, topK: int, topP: float
     println(joinIds(seen));
 }
 
+## The chat requests for the Anthropic requests in a file, one a line; of one that is refused "error: " and why.
+func messages(path: string): void {
+    let all = jsonFile(path);
+    var one = all.firstOf(0);
+    while (one >= 0) {
+        # the conversion reads a whole document
+        let text = Writer();
+        writeJson(all, one, text);
+        let doc = JsonDoc(text.bytesAt(), text.size());
+        let out = Writer();
+        safe {
+            doc.parse();
+            try {
+                writeChatRequest(doc, out, false);
+            } catch (RequestError as e) {
+                out.clear();
+                out.text("error: " + e.message);
+            }
+            doc.release();
+        }
+        out.text("\n");
+        out.print(1);
+        out.release();
+        text.release();
+        one = all.nextOf(one);
+    }
+}
+
 func main(): int {
     let a = runtime.args();
     let what = a[0];
@@ -562,6 +592,8 @@ func main(): int {
         chat(a[1], a[2]);
     } else if (what == "calls") {
         calls(a[1].toInt(), a[2]);
+    } else if (what == "messages") {
+        messages(a[1]);
     } else if (what == "reasoning") {
         reasoning(a[1]);
     } else if (what == "jinja") {

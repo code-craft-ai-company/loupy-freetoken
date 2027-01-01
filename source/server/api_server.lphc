@@ -1,26 +1,35 @@
 @mode(host.native)
 
-# The OpenAI-compatible server.
-# Upstream: python/freetoken/server/{api_server,openai_api,control_api}.py. Requests run one after another, in the
-# order they connect. Not ported: the Anthropic and Responses APIs, metrics, the control plane.
+# The server of OpenAI's and Anthropic's protocols.
+# Upstream: python/freetoken/server/{api_server,openai_api,anthropic_api,control_api}.py. Requests run one after another,
+# in the order they connect. Not ported: the Responses API, metrics, the control plane.
 
 import platform.sys as sys;
 import system.time as clock;
 from engine.engine import (ClientGone, Engine, RequestError);
 from engine.sample import (SamplingParams);
 from models.model_files import (ModelFiles);
-from server.http import (HttpError, HttpRequest, beginEvents, sendBytes, sendJson);
-from server.reasoning import (ReasoningSplit);
+from server.answer import (Answer);
+from server.http import (HttpError, HttpRequest, sendBytes, sendJson);
+from server.messages_answer import (MessagesAnswer);
+from server.messages_request import (writeChatRequest);
+from server.openai_answer import (OpenAiAnswer);
 from server.requests import (SamplingDefaults, readSampling, readStops, readTools, refuseUnported, samplingDefaults);
-from server.tool_calls import (ToolCalls, E_ARGUMENTS, E_CALL, E_END, E_TEXT, TOOL_FORMAT_JSON, TOOL_FORMAT_XML);
+from server.tool_calls import (ToolCalls, TOOL_FORMAT_JSON, TOOL_FORMAT_XML);
 from tokenizer.bpe import (Tokenizer);
 from tokenizer.chat import (ChatError, ChatTemplate);
 from tokenizer.text_stream import (TextStream);
+from utils.client import (Client);
 from utils.json import (JsonDoc, JsonError, JSON_ARRAY, JSON_STRING);
 from utils.writer import (Writer);
 
 ## Seconds that a client may stay silent, or not read its answer.
 const CLIENT_SECONDS: int = 10;
+
+# the shapes of an answer
+const COMPLETION: int = 0;
+const CHAT: int = 1;
+const MESSAGES: int = 2;
 
 pub class ApiServer {
     let engine: Engine;
@@ -30,6 +39,9 @@ pub class ApiServer {
     let chatTemplate: ChatTemplate;
     let defaults: SamplingDefaults;
     var served: int = 0;
+    ## Whether the running request is one of Anthropic's, and whether its events have begun: errors differ.
+    var messages: bool = false;
+    var streaming: bool = false;
 
     new(engine: Engine, tokenizer: Tokenizer, chat: ChatTemplate, files: ModelFiles, name: string) {
         this.engine = engine;
@@ -58,6 +70,8 @@ pub class ApiServer {
 
     modifier func connection(fd: int): void {
         let request = HttpRequest(fd);
+        this.messages = false;
+        this.streaming = false;
         try {
             var some = false;
             safe {
@@ -67,20 +81,20 @@ pub class ApiServer {
                 this.route(request);
             }
         } catch (HttpError as e) {
-            sendError(fd, e.message.slice(0, 3).toInt(), e.message.slice(4));
+            this.fail(fd, e.message.slice(0, 3).toInt(), e.message.slice(4));
         } catch (JsonError as e) {
-            sendError(fd, 400, e.message);
+            this.fail(fd, 400, e.message);
         } catch (RequestError as e) {
-            sendError(fd, 400, e.message);
+            this.fail(fd, 400, e.message);
         } catch (ChatError as e) {
-            sendError(fd, 400, e.message);
+            this.fail(fd, 400, e.message);
         } catch (ClientGone as e) {
             let detail = if (e.message == "") { "" } else { ": " + e.message };
             printErr("the client closed the connection before its answer was complete" + detail);
         } catch (Exception as e) {
             # one failed request must not end the server
             printErr(i"error: {$ e.message $}");
-            sendError(fd, 500, "internal error");
+            this.fail(fd, 500, "internal error");
         }
         safe {
             this.engine.finish();
@@ -90,11 +104,12 @@ pub class ApiServer {
 
     modifier func route(r: HttpRequest): void {
         let known = r.path == "/health" or r.path == "/v1" or r.path == "/v1/models";
-        let post = r.path == "/v1/chat/completions" or r.path == "/v1/completions";
+        this.messages = r.path == "/v1/messages" or r.path == "/v1/messages/count_tokens";
+        let post = this.messages or r.path == "/v1/chat/completions" or r.path == "/v1/completions";
         if (not known and not post) {
-            sendError(r.fd, 404, i"there is no {$ r.path $}");
+            this.fail(r.fd, 404, i"there is no {$ r.path $}");
         } else if (post and r.method != "POST" or known and r.method != "GET") {
-            sendError(r.fd, 405, i"{$ r.method $} is not allowed for {$ r.path $}");
+            this.fail(r.fd, 405, i"{$ r.method $} is not allowed for {$ r.path $}");
         } else if (r.path == "/v1/models") {
             this.models(r.fd);
         } else if (known) {
@@ -109,11 +124,15 @@ pub class ApiServer {
                     doc.parse();
                 }
                 this.served = this.served + 1;
-                refuseUnported(doc, 0);
-                if (r.path == "/v1/completions") {
-                    this.complete(r.fd, doc);
+                if (this.messages) {
+                    this.converted(r.fd, doc, r.path != "/v1/messages");
                 } else {
-                    this.chat(r.fd, doc);
+                    refuseUnported(doc, 0);
+                    if (r.path == "/v1/completions") {
+                        this.complete(r.fd, doc);
+                    } else {
+                        this.chat(r.fd, doc, CHAT);
+                    }
                 }
             } finally {
                 safe {
@@ -121,6 +140,42 @@ pub class ApiServer {
                 }
             }
         }
+    }
+
+    ## A request of Anthropic's, as the chat request that it amounts to. `counting`: answer with the tokens of its prompt.
+    modifier func converted(fd: int, given: JsonDoc, counting: bool): void {
+        let body = Writer();
+        try {
+            writeChatRequest(given, body, counting);
+            let doc = JsonDoc(body.bytesAt(), body.size());
+            try {
+                safe {
+                    doc.parse();
+                }
+                if (counting) {
+                    this.count(fd, doc);
+                } else {
+                    this.chat(fd, doc, MESSAGES);
+                }
+            } finally {
+                safe {
+                    doc.release();
+                }
+            }
+        } finally {
+            body.release();
+        }
+    }
+
+    func count(fd: int, doc: JsonDoc): void {
+        readTools(doc, 0);
+        let ids: list[int] = this.tokenizer.encode(this.chatTemplate.render(doc, 0));
+        let w = Writer();
+        w.text("{\"input_tokens\":");
+        w.number(ids.len());
+        w.text("}");
+        sendJson(fd, 200, w);
+        w.release();
     }
 
     func models(fd: int): void {
@@ -151,28 +206,31 @@ pub class ApiServer {
         if (doc.kindOf(given) != JSON_STRING) {
             throw RequestError("prompt must be a string (token ids are not supported)");
         }
-        this.run(fd, doc, doc.textOf(given), false, false);
+        this.run(fd, doc, doc.textOf(given), COMPLETION, false);
     }
 
-    modifier func chat(fd: int, doc: JsonDoc): void {
+    modifier func chat(fd: int, doc: JsonDoc, shape: int): void {
         let tools = readTools(doc, 0);
         let prompt = this.chatTemplate.render(doc, 0);
-        this.run(fd, doc, prompt, true, tools);
+        this.run(fd, doc, prompt, shape, tools);
     }
 
-    modifier func run(fd: int, doc: JsonDoc, prompt: string, chat: bool, tools: bool): void {
+    modifier func run(fd: int, doc: JsonDoc, prompt: string, shape: int, tools: bool): void {
         let params: SamplingParams = readSampling(doc, 0, this.defaults);
         let stops: list[string] = readStops(doc, 0);
         let ids: list[int] = this.tokenizer.encode(prompt);
         let text = TextStream(this.tokenizer, stops);
         let format = if (this.chatTemplate.callsInXml()) { TOOL_FORMAT_XML } else { TOOL_FORMAT_JSON };
-        let inside = chat and prompt.trimEnd().endsWith("<think>");
-        let answer = Answer(fd, doc, this.served, chat, inside, tools, ToolCalls(format, doc, doc.member(0, "tools")));
+        let calls = ToolCalls(format, doc, doc.member(0, "tools"));
+        let inside = shape != COMPLETION and prompt.trimEnd().endsWith("<think>");
+        let client = Client(fd);
+        let answer: Answer = answerOf(shape, client, doc, this.served, inside, tools, calls);
         var reason = "stop";
         try {
             safe {
-                this.engine.start(ids, params, fd);
-                answer.begin();
+                this.engine.start(ids, params, client);
+                this.streaming = answer.stream;
+                answer.begin(this.engine);
                 while (not text.stopped) {
                     let token = this.engine.next();
                     if (token < 0) {
@@ -182,15 +240,39 @@ pub class ApiServer {
                     answer.add(text.push(token));
                 }
                 answer.add(text.flush());
-                answer.end(reason, this.engine);
+                answer.end(reason, text.stop, this.engine);
             }
         } finally {
             safe {
                 text.release();
+                answer.release();
             }
-            answer.release();
         }
         this.log();
+    }
+
+    ## Tell the client in its protocol, and as an event once there are some, that there is no answer or no more of it.
+    func fail(fd: int, status: int, message: string): void {
+        let w = Writer();
+        if (this.streaming) {
+            w.text(if (this.messages) { "event: error\ndata: " } else { "data: " });
+        }
+        w.text(if (this.messages) { "{\"type\":\"error\",\"error\":{\"type\":" } else { "{\"error\":{\"type\":" });
+        if (not this.messages) {
+            w.text(if (status >= 500) { "\"server_error\"" } else { "\"invalid_request_error\"" });
+        } else {
+            w.text(if (status >= 500) { "\"api_error\"" } else if (status == 404) { "\"not_found_error\"" } else { "\"invalid_request_error\"" });
+        }
+        w.text(",\"message\":");
+        w.quote(message);
+        w.text(if (this.messages) { "}}" } else { ",\"param\":null,\"code\":null}}" });
+        if (this.streaming) {
+            w.text("\n\n");
+            sendBytes(fd, w);
+        } else {
+            sendJson(fd, status, w);
+        }
+        w.release();
     }
 
     func log(): void {
@@ -215,304 +297,13 @@ pub class ApiServer {
     }
 }
 
-## One answer on its way to the client, whole or in events, in the shape of either endpoint.
-class Answer {
-    let fd: int;
-    let number: int;
-    let chat: bool;
-    let stream: bool;
-    let wantsUsage: bool;
-    let model: string;
-    let created: int;
-    let split: ReasoningSplit;
-    ## Whether tool calls are looked for in the answer.
-    let tools: bool;
-    let calls: ToolCalls;
-    ## The body or event that is being written.
-    let out: Writer;
-    ## The tool calls of a whole answer, and how many calls began in either kind.
-    let made: Writer;
-    var begun: int = 0;
-    var reasoning: list[string] = [];
-    var content: list[string] = [];
-
-    ## `inside`: the prompt opened the <think> block.
-    new(fd: int, doc: JsonDoc, number: int, chat: bool, inside: bool, tools: bool, calls: ToolCalls) {
-        this.fd = fd;
-        this.number = number;
-        this.chat = chat;
-        this.stream = doc.boolMember(0, "stream", false);
-        this.wantsUsage = doc.boolMember(doc.member(0, "stream_options"), "include_usage", false);
-        this.model = doc.textMember(0, "model", "");
-        this.created = seconds();
-        this.split = ReasoningSplit(inside, tools);
-        this.tools = tools;
-        this.calls = calls;
-        this.out = Writer();
-        this.made = Writer();
-    }
-
-    pub func release(): void {
-        this.out.release();
-        this.made.release();
-        this.calls.release();
-    }
-
-    func begin(): void {
-        if (not this.stream) {
-            return;
-        }
-        if (not beginEvents(this.fd)) {
-            throw ClientGone("");
-        }
-        if (this.chat) {
-            this.open();
-            this.out.text("{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"}");
-            this.closeChoice("");
-            this.sendEvent();
-        }
-    }
-
-    ## Everything of a body or event before its choices.
-    func open(): void {
-        let w = this.out;
-        w.clear();
-        if (this.stream) {
-            w.text("data: ");
-        }
-        w.text(if (this.chat) { "{\"id\":\"chatcmpl-" } else { "{\"id\":\"cmpl-" });
-        w.number(this.number);
-        w.text(if (this.chat) { "\",\"object\":\"chat.completion" } else { "\",\"object\":\"text_completion" });
-        w.text(if (this.stream) { ".chunk\",\"created\":" } else { "\",\"created\":" });
-        w.number(this.created);
-        w.text(",\"model\":");
-        w.quote(this.model);
-        w.text(",\"choices\":[");
-    }
-
-    ## `reason`: "" while the answer goes on.
-    func closeChoice(reason: string): void {
-        let w = this.out;
-        w.text(if (this.chat) { ",\"finish_reason\":" } else { ",\"logprobs\":null,\"finish_reason\":" });
-        if (reason == "") {
-            w.text("null");
-        } else {
-            w.quote(reason);
-        }
-        w.text("}]");
-    }
-
-    func sendEvent(): void {
-        this.out.text("}\n\n");
-        if (not sendBytes(this.fd, this.out)) {
-            throw ClientGone("");
-        }
-    }
-
-    ## Text that arrived, possibly none: a good time to notice that the client left.
-    modifier func add(text: string): void {
-        if (sys.socketGone(this.fd)) {
-            throw ClientGone("");
-        }
-        if (text == "") {
-            return;
-        }
-        if (not this.chat) {
-            this.put("", text);
-            return;
-        }
-        safe {
-            this.split.push(text);
-        }
-        this.found(this.split.reasoning, this.split.content);
-    }
-
-    ## Reasoning, and content that may have tool calls.
-    modifier func found(reasoning: string, content: string): void {
-        if (not this.tools) {
-            this.put(reasoning, content);
-            return;
-        }
-        this.put(reasoning, "");
-        if (content != "") {
-            safe {
-                this.calls.push(content);
-            }
-            this.putCalls();
-        }
-    }
-
-    ## What the parser of tool calls found last.
-    modifier func putCalls(): void {
-        let kinds: list[int] = this.calls.kinds;
-        let texts: list[string] = this.calls.texts;
-        var i = 0;
-        while (i < kinds.len()) {
-            let kind = kinds[i];
-            if (kind == E_TEXT) {
-                this.put("", texts[i]);
-            } else if (this.stream) {
-                this.callEvent(kind, texts[i]);
-            } else if (kind == E_CALL) {
-                if (this.begun > 0) {
-                    this.made.text(",");
-                }
-                this.callHead(this.made, texts[i]);
-            } else if (kind == E_ARGUMENTS) {
-                this.made.escape(texts[i]);
-            } else {
-                this.made.text("\"}}");
-            }
-            if (kind == E_CALL) {
-                this.begun = this.begun + 1;
-            }
-            i = i + 1;
-        }
-    }
-
-    func callEvent(kind: int, text: string): void {
-        if (kind == E_END) {
-            return;
-        }
-        let w = this.out;
-        this.open();
-        w.text("{\"index\":0,\"delta\":{\"tool_calls\":[");
-        if (kind == E_CALL) {
-            this.callHead(w, text);
-        } else {
-            w.text("{\"index\":");
-            w.number(this.begun - 1);
-            w.text(",\"function\":{\"arguments\":\"");
-            w.escape(text);
-        }
-        w.text("\"}}]}");
-        this.closeChoice("");
-        this.sendEvent();
-    }
-
-    ## A call up to the opening quote of its arguments.
-    func callHead(w: Writer, name: string): void {
-        w.text("{\"index\":");
-        w.number(this.begun);
-        w.text(",\"id\":\"call_");
-        w.escape(name.slice(0, 24).split("_").join("-"));
-        w.text("_");
-        w.number(this.begun);
-        w.text("_");
-        w.number(sys.randomInt() & 4294967295);
-        w.text("\",\"type\":\"function\",\"function\":{\"name\":");
-        w.quote(name);
-        w.text(",\"arguments\":\"");
-    }
-
-    modifier func put(reasoning: string, content: string): void {
-        if (not this.stream) {
-            this.reasoning.push(reasoning);
-            this.content.push(content);
-            return;
-        }
-        if (reasoning != "") {
-            this.delta("{\"index\":0,\"delta\":{\"reasoning_content\":", reasoning, "}");
-        }
-        if (content != "" and this.chat) {
-            this.delta("{\"index\":0,\"delta\":{\"content\":", content, "}");
-        } else if (content != "") {
-            this.delta("{\"index\":0,\"text\":", content, "");
-        }
-    }
-
-    func delta(before: string, text: string, after: string): void {
-        this.open();
-        this.out.text(before);
-        this.out.quote(text);
-        this.out.text(after);
-        this.closeChoice("");
-        this.sendEvent();
-    }
-
-    func usage(engine: Engine): void {
-        let w = this.out;
-        w.text(",\"usage\":{\"prompt_tokens\":");
-        w.number(engine.promptTokens);
-        w.text(",\"completion_tokens\":");
-        w.number(engine.producedTokens());
-        w.text(",\"total_tokens\":");
-        w.number(engine.promptTokens + engine.producedTokens());
-        if (engine.cachedTokens > 0) {
-            w.text(",\"prompt_tokens_details\":{\"cached_tokens\":");
-            w.number(engine.cachedTokens);
-            w.text("}");
-        }
-        w.text("}");
-    }
-
-    modifier func end(ended: string, engine: Engine): void {
-        safe {
-            this.split.flush();
-        }
-        this.found(this.split.reasoning, this.split.content);
-        if (this.tools) {
-            safe {
-                this.calls.flush();
-            }
-            this.putCalls();
-        }
-        let reason = if (this.begun > 0 and ended != "length") { "tool_calls" } else { ended };
-        let w = this.out;
-        this.open();
-        if (this.stream) {
-            w.text(if (this.chat) { "{\"index\":0,\"delta\":{}" } else { "{\"index\":0,\"text\":\"\"" });
-            this.closeChoice(reason);
-            this.sendEvent();
-            if (this.wantsUsage) {
-                this.open();
-                w.text("]");
-                this.usage(engine);
-                this.sendEvent();
-            }
-            w.clear();
-            w.text("data: [DONE]\n\n");
-            sendBytes(this.fd, w);
-            return;
-        }
-        let reasoning: string = this.reasoning.join("");
-        let content: string = this.content.join("");
-        if (not this.chat) {
-            w.text("{\"index\":0,\"text\":");
-            w.quote(content);
-        } else {
-            w.text("{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
-            # as upstream's one-shot parsers
-            w.quote(if (reasoning == "" and this.begun == 0) { content } else { content.trim() });
-            if (reasoning != "") {
-                w.text(",\"reasoning_content\":");
-                w.quote(reasoning.trim());
-            }
-            if (this.begun > 0) {
-                w.text(",\"tool_calls\":[");
-                w.bytes(this.made.bytesAt(), this.made.size());
-                w.text("]");
-            }
-            w.text("}");
-        }
-        this.closeChoice(reason);
-        this.usage(engine);
-        w.text("}");
-        sendJson(this.fd, 200, w);
-    }
-}
-
 func seconds(): int {
     return clock.realtimeNs() / 1000000000;
 }
 
-func sendError(fd: int, status: int, message: string): void {
-    let w = Writer();
-    w.text("{\"error\":{\"message\":");
-    w.quote(message);
-    w.text(",\"type\":");
-    w.text(if (status >= 500) { "\"server_error\"" } else { "\"invalid_request_error\"" });
-    w.text(",\"param\":null,\"code\":null}}");
-    sendJson(fd, status, w);
-    w.release();
+func answerOf(shape: int, client: Client, doc: JsonDoc, number: int, inside: bool, tools: bool, calls: ToolCalls): Answer {
+    if (shape == MESSAGES) {
+        return MessagesAnswer(client, doc, number, inside, tools, calls);
+    }
+    return OpenAiAnswer(client, doc, number, shape == CHAT, inside, tools, calls);
 }

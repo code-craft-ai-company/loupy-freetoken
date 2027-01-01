@@ -1,0 +1,211 @@
+@mode(host.native)
+
+# Answers in the shape of OpenAI's chat completions and completions.
+# Upstream: python/freetoken/server/openai_api.py.
+
+import platform.sys as sys;
+import system.time as clock;
+from engine.engine import (ClientGone, Engine);
+from server.answer import (Answer);
+from server.http import (beginEvents, sendJson);
+from server.tool_calls import (ToolCalls, E_ARGUMENTS, E_CALL, E_END);
+from utils.client import (Client);
+from utils.json import (JsonDoc);
+from utils.writer import (Writer);
+
+pub class OpenAiAnswer : Answer {
+    let chat: bool;
+    let wantsUsage: bool;
+    let created: int;
+
+    new(client: Client, doc: JsonDoc, number: int, chat: bool, inside: bool, tools: bool, calls: ToolCalls) {
+        super(client, doc, number, not chat, inside, tools, calls);
+        this.chat = chat;
+        this.wantsUsage = doc.boolMember(doc.member(0, "stream_options"), "include_usage", false);
+        this.created = clock.realtimeNs() / 1000000000;
+    }
+
+    pub modifier func begin(engine: Engine): void {
+        if (not this.stream) {
+            return;
+        }
+        if (not beginEvents(this.client.fd)) {
+            throw ClientGone("");
+        }
+        if (this.chat) {
+            this.open();
+            this.out.text("{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"}");
+            this.closeChoice("");
+            this.sendEvent();
+        }
+    }
+
+    ## Everything of a body or event before its choices.
+    func open(): void {
+        let w = this.out;
+        w.clear();
+        if (this.stream) {
+            w.text("data: ");
+        }
+        w.text(if (this.chat) { "{\"id\":\"chatcmpl-" } else { "{\"id\":\"cmpl-" });
+        w.number(this.number);
+        w.text(if (this.chat) { "\",\"object\":\"chat.completion" } else { "\",\"object\":\"text_completion" });
+        w.text(if (this.stream) { ".chunk\",\"created\":" } else { "\",\"created\":" });
+        w.number(this.created);
+        w.text(",\"model\":");
+        w.quote(this.model);
+        w.text(",\"choices\":[");
+    }
+
+    ## `reason`: "" while the answer goes on.
+    func closeChoice(reason: string): void {
+        let w = this.out;
+        w.text(if (this.chat) { ",\"finish_reason\":" } else { ",\"logprobs\":null,\"finish_reason\":" });
+        if (reason == "") {
+            w.text("null");
+        } else {
+            w.quote(reason);
+        }
+        w.text("}]");
+    }
+
+    func sendEvent(): void {
+        this.out.text("}\n\n");
+        this.send();
+    }
+
+    pub modifier func call(kind: int, text: string): void {
+        if (this.stream) {
+            this.callEvent(kind, text);
+        } else if (kind == E_CALL) {
+            if (this.begun > 0) {
+                this.made.text(",");
+            }
+            this.callHead(this.made, text);
+        } else if (kind == E_ARGUMENTS) {
+            this.made.escape(text);
+        } else {
+            this.made.text("\"}}");
+        }
+    }
+
+    func callEvent(kind: int, text: string): void {
+        if (kind == E_END) {
+            return;
+        }
+        let w = this.out;
+        this.open();
+        w.text("{\"index\":0,\"delta\":{\"tool_calls\":[");
+        if (kind == E_CALL) {
+            this.callHead(w, text);
+        } else {
+            w.text("{\"index\":");
+            w.number(this.begun - 1);
+            w.text(",\"function\":{\"arguments\":\"");
+            w.escape(text);
+        }
+        w.text("\"}}]}");
+        this.closeChoice("");
+        this.sendEvent();
+    }
+
+    ## A call up to the opening quote of its arguments.
+    func callHead(w: Writer, name: string): void {
+        w.text("{\"index\":");
+        w.number(this.begun);
+        w.text(",\"id\":\"call_");
+        w.escape(name.slice(0, 24).split("_").join("-"));
+        w.text("_");
+        w.number(this.begun);
+        w.text("_");
+        w.number(sys.randomInt() & 4294967295);
+        w.text("\",\"type\":\"function\",\"function\":{\"name\":");
+        w.quote(name);
+        w.text(",\"arguments\":\"");
+    }
+
+    pub modifier func put(reasoning: string, content: string): void {
+        if (not this.stream) {
+            this.reasoning.push(reasoning);
+            this.content.push(content);
+            return;
+        }
+        if (reasoning != "") {
+            this.delta("{\"index\":0,\"delta\":{\"reasoning_content\":", reasoning, "}");
+        }
+        if (content != "" and this.chat) {
+            this.delta("{\"index\":0,\"delta\":{\"content\":", content, "}");
+        } else if (content != "") {
+            this.delta("{\"index\":0,\"text\":", content, "");
+        }
+    }
+
+    func delta(before: string, text: string, after: string): void {
+        this.open();
+        this.out.text(before);
+        this.out.quote(text);
+        this.out.text(after);
+        this.closeChoice("");
+        this.sendEvent();
+    }
+
+    func usage(engine: Engine): void {
+        let w = this.out;
+        w.text(",\"usage\":{\"prompt_tokens\":");
+        w.number(engine.promptTokens);
+        w.text(",\"completion_tokens\":");
+        w.number(engine.producedTokens());
+        w.text(",\"total_tokens\":");
+        w.number(engine.promptTokens + engine.producedTokens());
+        if (engine.cachedTokens > 0) {
+            w.text(",\"prompt_tokens_details\":{\"cached_tokens\":");
+            w.number(engine.cachedTokens);
+            w.text("}");
+        }
+        w.text("}");
+    }
+
+    pub modifier func finish(reason: string, stop: string, engine: Engine): void {
+        let w = this.out;
+        this.open();
+        if (this.stream) {
+            w.text(if (this.chat) { "{\"index\":0,\"delta\":{}" } else { "{\"index\":0,\"text\":\"\"" });
+            this.closeChoice(reason);
+            this.sendEvent();
+            if (this.wantsUsage) {
+                this.open();
+                w.text("]");
+                this.usage(engine);
+                this.sendEvent();
+            }
+            w.clear();
+            w.text("data: [DONE]\n\n");
+            this.send();
+            return;
+        }
+        let reasoning: string = this.reasoning.join("");
+        let content: string = this.content.join("");
+        if (not this.chat) {
+            w.text("{\"index\":0,\"text\":");
+            w.quote(content);
+        } else {
+            w.text("{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
+            # as upstream's one-shot parsers
+            w.quote(if (reasoning == "" and this.begun == 0) { content } else { content.trim() });
+            if (reasoning != "") {
+                w.text(",\"reasoning_content\":");
+                w.quote(reasoning.trim());
+            }
+            if (this.begun > 0) {
+                w.text(",\"tool_calls\":[");
+                w.bytes(this.made.bytesAt(), this.made.size());
+                w.text("]");
+            }
+            w.text("}");
+        }
+        this.closeChoice(reason);
+        this.usage(engine);
+        w.text("}");
+        sendJson(this.client.fd, 200, w);
+    }
+}

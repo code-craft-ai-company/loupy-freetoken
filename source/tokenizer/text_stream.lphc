@@ -16,6 +16,8 @@ pub class TextStream {
     var sent: int = 0;
     ## Whether a stop string appeared; the text ends before it.
     pub var stopped: bool = false;
+    ## Which one.
+    pub var stop: string = "";
 
     new(tokenizer: Tokenizer, stops: list[string]) {
         this.tokenizer = tokenizer;
@@ -70,12 +72,13 @@ pub class TextStream {
     }
 
     ## Where the first stop string begins, or -1. Text that was sent cannot be part of one: `certainEnd` held it back.
-    func stopAt(): int {
+    modifier func stopAt(): int {
         var i = this.sent;
         while (i < this.size) {
             for (s in this.stops) {
                 let n = s.byteLength();
                 if (n <= this.size - i and sys.bytesEqualString(this.data + i, n, s)) {
+                    this.stop = s;
                     return i;
                 }
             }

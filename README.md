@@ -12,7 +12,8 @@ request at a time.** FreeToken's GPU backends and its other model families are n
 - Quantised weights: FP8 and NVFP4 checkpoints, and GGUF files from Q4 to Q8.
 - An expert cache of a fixed size over the checkpoint on disk; the least recently used expert leaves.
 - The KV pages of earlier requests are reused when a prompt begins the same way.
-- An OpenAI-compatible server: `/v1/chat/completions` and `/v1/completions`, streamed or not, and `/v1/models`.
+- A server for OpenAI's protocol (`/v1/chat/completions`, `/v1/completions`, `/v1/models`) and for Anthropic's
+  (`/v1/messages`), streamed or not, with tool calls. Claude Code runs on it.
 - What is not supported is refused with a message, not ignored.
 
 ## Building
@@ -97,6 +98,35 @@ curl http://127.0.0.1:1919/v1/chat/completions -d '{"messages": [{"role": "user"
 
 With `"stream": true` in the request the answer arrives piece by piece. The server has no authentication, so put
 something in front of it before you let it listen on another address with `--host`.
+
+Anthropic's Messages API is there as well, for clients with the base URL `http://127.0.0.1:1919`:
+
+```bash
+curl http://127.0.0.1:1919/v1/messages -d '{"max_tokens": 200, "messages": [{"role": "user", "content": "Hello"}]}'
+```
+
+### Use it with Claude Code
+
+Start the server with room for long conversations:
+
+```bash
+build/ft serve --model models/qwen3-coder-30b.gguf --max-seq-len-override 32768 --amx
+```
+
+Then, in the directory to work in:
+
+```bash
+export ANTHROPIC_BASE_URL=http://127.0.0.1:1919 ANTHROPIC_AUTH_TOKEN=local ANTHROPIC_MODEL=local ANTHROPIC_SMALL_FAST_MODEL=local
+export CLAUDE_CODE_MAX_CONTEXT_TOKENS=32768 CLAUDE_CODE_MAX_OUTPUT_TOKENS=4096 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+claude --tools Read,Edit,Write,Bash
+```
+
+The token and the model's name can be anything. `CLAUDE_CODE_MAX_CONTEXT_TOKENS` has to be what the server was started
+with. Claude Code summarises the conversation well before that is full; without the lower `CLAUDE_CODE_MAX_OUTPUT_TOKENS`
+it keeps so much room for answers that it does so after every step. Few tools keep the prompt short: with these four it begins with some
+4,000 tokens, with all of them 12,000, which can take minutes to read. On the machine described under [Speed](#speed),
+Claude Code 2.1.358 and the 30B model found and corrected two faults in a small Python file and ran its test in 5 1/2
+minutes: 35 s until the first token, and 5 to 13 s in each of the later steps.
 
 ### Options worth knowing
 
@@ -242,6 +272,12 @@ This one needs `pydantic`, `partial-json-parser` and a checkout of FreeToken:
 
 ```bash
 python3 tests/parity/tools.py FREETOKEN_CHECKOUT
+```
+
+So does this one, but for `partial-json-parser`:
+
+```bash
+python3 tests/parity/messages.py FREETOKEN_CHECKOUT
 ```
 
 ## License
