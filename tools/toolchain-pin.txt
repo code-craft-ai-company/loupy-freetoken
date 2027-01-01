@@ -1,4 +1,2 @@
 # The Loup toolchains this project is built and tested with. tools/env.sh refuses others.
-version: 1.36.1
-# not released for x86-64 yet; its name is also that of a build of Loup's main (README.md, Building)
-version: 1.36.2
+version: 1.36.3

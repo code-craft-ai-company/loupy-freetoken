@@ -57,7 +57,7 @@ of 4,500 and of 13,000 tokens it found three planted functions, at the start, in
 ## Not ported
 
 - **GPU**: the CUDA, ROCm and Triton kernels, attention backends, more than one GPU, hybrid CPU and GPU placement.
-  Loup 1.36.1 has no GPU target.
+  Loup 1.36.3 has no GPU target.
 - **Other quantised weights**: W4A16, and in GGUF files Q2_K, Q3_K, the IQ types and files that need
   `prism.hadamard` tensors.
 - **Other models**: DeepSeek, GLM, gpt-oss, MiniMax, Gemma, Llama, Mistral, Qwen2, Qwen3.5, the vision models and the

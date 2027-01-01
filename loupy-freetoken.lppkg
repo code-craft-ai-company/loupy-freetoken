@@ -1,6 +1,6 @@
 name = "loupy-freetoken"
 version = "0.1.0"
-loup = "1.36.1"
+loup = "1.36.3"
 authors = []
 
 # The CLI binary, upstream `ft` (python/freetoken/cli.py).
