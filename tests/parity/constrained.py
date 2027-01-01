@@ -265,7 +265,7 @@ def expression(depth=0):
         if r < 0.45 or depth > 2:
             one = random.choice(["a", "b", "<", "/", "é", "\\n", "\\.", "\"", "\\\\", "\\x61", "\\u00e9"])
         elif r < 0.6:
-            one = random.choice(["[ab]", "[^a]", "[^\\na-c]", "[a-cé-ü]", "[\\d_-]", "[\\]^]", "[^\\W]", "[世-界]", "[\\u0100-\\uffff]"])
+            one = random.choice(["[ab]", "[^a]", "[^\\na-c]", "[a-cé-ü]", "[\\d_-]", "[\\]^]", "[^\\W]", "[^\\s]", "[\\sa]", "[世-界]", "[\\u0100-\\uffff]"])
         elif r < 0.75:
             one = random.choice([".", "\\d", "\\w", "\\S", "\\D", "\\W", "\\s"])
         elif r < 0.8:
@@ -415,6 +415,14 @@ for form in (JSON, XML):
             if name not in tools or kind == "named" and name != only or not fits(tools[name], json.loads(arguments)):
                 report("call does not fit", tools.get(name), name, arguments, got["answer"])
     print(f"{'XML' if form else 'JSON'} calls: {len(todo)} requests, {ended} answers from noise ended, {made} calls")
+
+# a closing tag inside a string of JSON does not end the parameter
+held = {"k": ["a</parameter>\"</function>", "\\", "</tool_call>"]}
+got = probe([dict(request={"tools": [{"type": "function", "function": {"name": "f", "strict": True, "parameters": {
+    "type": "object", "properties": {"a": {"const": held}}, "required": ["a"]}}}], "tool_choice": "required", "parallel_tool_calls": False},
+    format=XML, tools=True, texts=[], most=400, favour=ENDS)])[0]
+if "error" in got or [(n, json.loads(a)) for n, a in calls_of(got["events"])[1]] != [("f", {"a": held})]:
+    report("tags in JSON", got)
 
 print("failed" if failures else "all passed")
 sys.exit(1 if failures else 0)

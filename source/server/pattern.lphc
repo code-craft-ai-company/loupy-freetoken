@@ -29,8 +29,10 @@ const E_CHARACTER: int = 3;
 const TAG: string = "</parameter>";
 
 ## Sets of characters are lists of a first and a last one for each range, in order and apart.
-const SPACES: list[int] = [9, 13, 32, 32, 160, 160, 5760, 5760, 8192, 8202, 8232, 8233, 8239, 8239, 8287, 8287, 12288, 12288,
+## Every space that some reader of expressions knows, and those that all do. A \s is only written as one of the latter.
+const SPACES: list[int] = [9, 13, 28, 32, 160, 160, 5760, 5760, 8192, 8202, 8232, 8233, 8239, 8239, 8287, 8287, 12288, 12288,
     65279, 65279];
+const PLAIN_SPACES: list[int] = [9, 13, 32, 32];
 const DIGITS: list[int] = [48, 57];
 const WORDS: list[int] = [48, 57, 65, 90, 95, 95, 97, 122];
 
@@ -40,6 +42,8 @@ class Automaton {
     let writable: list[int];
     var at: int = 0;
     var depth: int = 0;
+    ## Whether a [^ is open.
+    var negated: bool = false;
     # of each state its first edge; of each edge what it needs, where it goes, its set, the next one
     var firsts: list[int] = [];
     let edges: Table = Table();
@@ -305,6 +309,7 @@ class Automaton {
         if (negated) {
             this.at = this.at + 1;
         }
+        this.negated = negated;
         var all: list[int] = [];
         while (this.peek(0) != 93) {
             let low: list[int] = this.member();
@@ -320,6 +325,7 @@ class Automaton {
             }
         }
         this.at = this.at + 1;
+        this.negated = false;
         let set: list[int] = ordered(all);
         return if (negated) { outside(set) } else { set };
     }
@@ -345,7 +351,7 @@ class Automaton {
             return outside(WORDS);
         }
         if (c == 115) {
-            return SPACES;
+            return if (this.negated) { SPACES } else { PLAIN_SPACES };
         }
         if (c == 83) {
             return outside(SPACES);
