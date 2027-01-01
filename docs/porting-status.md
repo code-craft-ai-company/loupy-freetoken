@@ -97,7 +97,8 @@ Upstream has no constrained decoding: it ignores `required` and `strict` and ref
   read as `anyOf`, and `format` is taken as a note.
 - A `pattern` is a regular expression of ECMAScript, and as JSON Schema has it, it may match anywhere in the string unless
   it has `^` and `$`. Not supported: looking ahead or behind, references to groups, `\b`, `\p`, and flags such as `(?i)`.
-  For `\s` only the spaces of ASCII are written.
+  For `\s` only the spaces of ASCII are written. A pattern with many nested repetitions and a `maxLength` can be too large,
+  and is then refused.
 - A number with a bound is written without an exponent, and a bound may have up to 40 digits.
 - Others, such as `multipleOf` and `uniqueItems`, are refused when the schema is `strict`, as those of
   `output_config.format` always are. In other schemas they are passed over, so the answer may break them.

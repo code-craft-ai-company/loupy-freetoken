@@ -308,8 +308,12 @@ for i in range(cases // 2):
     todo.append(dict(request=request, format=XML if raw else JSON, tools=raw, texts=tried, most=80, states=random.choice([20, 16384]),
                      favour=ENDS + ["a", "b", "é", "</", "parameter", ">", "function", "tool", "_call", "<"]))
     kept.append((s, texts, want))
-ended = none = 0
+ended = none = large = 0
 for case, (s, texts, want), got in zip(todo, kept, probe(todo), strict=True):
+    if "too large" in got.get("error", ""):
+        # a limit that keeps requests from using up the server; few patterns may come near it
+        large += 1
+        continue
     if "error" in got:
         none += 1
         if any(want) or "no string matches" not in got["error"]:
@@ -327,7 +331,9 @@ for case, (s, texts, want), got in zip(todo, kept, probe(todo), strict=True):
             continue
         if not matches(s["pattern"], s["minLength"], s.get("maxLength"), text):
             report("does not match", s, text)
-print(f"patterns: {len(todo)}, {none} that nothing matches, {ended} answers from noise ended, {sum(map(sum, (k[2] for k in kept)))} of "
+if large > len(todo) / 100:
+    report("too many patterns are too large", large)
+print(f"patterns: {len(todo)}, {none} that nothing matches, {large} too large, {ended} answers from noise ended, {sum(map(sum, (k[2] for k in kept)))} of "
       f"{sum(len(k[1]) for k in kept)} strings match")
 
 todo, kept = [], []
