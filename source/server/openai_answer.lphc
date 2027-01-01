@@ -18,8 +18,8 @@ pub class OpenAiAnswer : Answer {
     let wantsUsage: bool;
     let created: int;
 
-    new(client: Client, doc: JsonDoc, number: int, chat: bool, inside: bool, tools: bool, calls: ToolCalls) {
-        super(client, doc, number, not chat, inside, tools, calls);
+    new(client: Client, doc: JsonDoc, number: int, chat: bool, inside: bool, tools: bool, calls: ToolCalls, strict: bool) {
+        super(client, doc, number, not chat, inside, tools, calls, strict);
         this.chat = chat;
         this.wantsUsage = doc.boolMember(doc.member(0, "stream_options"), "include_usage", false);
         this.created = clock.realtimeNs() / 1000000000;

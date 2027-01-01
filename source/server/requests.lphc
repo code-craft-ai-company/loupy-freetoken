@@ -60,10 +60,6 @@ pub func refuseUnported(doc: JsonDoc, r: int): void {
             throw RequestError(name + " is not supported");
         }
     }
-    let format = doc.member(r, "response_format");
-    if (doc.kindOf(format) != JSON_NULL and doc.textMember(format, "type", "text") != "text") {
-        throw RequestError("response_format json_object/json_schema is not supported (no constrained decoding)");
-    }
 }
 
 ## Whether the answer to a chat request may have tool calls. Refuses `tools` and `tool_choice` of a wrong shape.

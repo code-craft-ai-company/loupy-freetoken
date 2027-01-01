@@ -1,0 +1,186 @@
+@mode(host.native)
+
+# JSON schemas as the grammar of an answer needs them, and what a parameter of a call in XML is, which the parser of
+# calls has to see in the same way.
+
+from engine.engine import (RequestError);
+from utils.json import (JsonDoc, JSON_ARRAY, JSON_FALSE, JSON_NULL, JSON_NUMBER, JSON_OBJECT, JSON_STRING, JSON_TRUE);
+
+const MAX_REFERENCES: int = 64;
+
+## The schema that `schema` stands for: behind $ref, and in an allOf of one. `root`: where "#" is.
+pub func resolved(doc: JsonDoc, root: int, schema: int): int {
+    var s = schema;
+    var steps = 0;
+    while (steps < MAX_REFERENCES) {
+        let all = doc.member(s, "allOf");
+        if (doc.kindOf(doc.member(s, "$ref")) == JSON_STRING) {
+            s = referenced(doc, root, doc.textMember(s, "$ref", ""));
+        } else if (doc.kindOf(all) == JSON_ARRAY and doc.sizeOf(all) == 1 and not describes(doc, s)) {
+            s = doc.firstOf(all);
+        } else {
+            return s;
+        }
+        steps = steps + 1;
+    }
+    throw RequestError("a $ref in a schema leads back to itself");
+}
+
+func describes(doc: JsonDoc, schema: int): bool {
+    return doc.member(schema, "properties") >= 0 or doc.member(schema, "type") >= 0;
+}
+
+func referenced(doc: JsonDoc, root: int, path: string): int {
+    var at = root;
+    if (path != "#") {
+        if (not path.startsWith("#/")) {
+            throw RequestError("the $ref '" + path + "' in a schema is not supported; it must begin with #/");
+        }
+        for (part in path.slice(2).split("/")) {
+            let name = part.replace("~1", "/").replace("~0", "~");
+            if (doc.kindOf(at) == JSON_ARRAY) {
+                var i = name.toInt();
+                at = doc.firstOf(at);
+                while (i > 0 and at >= 0) {
+                    at = doc.nextOf(at);
+                    i = i - 1;
+                }
+            } else {
+                at = doc.member(at, name);
+            }
+        }
+    }
+    if (at < 0) {
+        throw RequestError("there is no '" + path + "' in the schema");
+    }
+    return at;
+}
+
+## The types that a schema allows, as its keywords say when it has no `type`. None: any.
+pub func typesOf(doc: JsonDoc, schema: int): list[string] {
+    let given = doc.member(schema, "type");
+    var out: list[string] = [];
+    if (doc.kindOf(given) == JSON_STRING) {
+        out.push(typeNamed(doc.textOf(given)));
+    } else if (doc.kindOf(given) == JSON_ARRAY) {
+        var one = doc.firstOf(given);
+        while (one >= 0) {
+            out.push(typeNamed(doc.textOf(one)));
+            one = doc.nextOf(one);
+        }
+    } else if (hasAny(doc, schema, ["properties", "required", "additionalProperties"])) {
+        out.push("object");
+    } else if (hasAny(doc, schema, ["items", "prefixItems", "minItems", "maxItems"])) {
+        out.push("array");
+    } else if (hasAny(doc, schema, ["minLength", "maxLength"])) {
+        out.push("string");
+    }
+    if (out.len() > 0 and doc.boolMember(schema, "nullable", false)) {
+        out.push("null");
+    }
+    return out;
+}
+
+## As in schemaType of tool_calls.lphc: some clients write the types of Python.
+func typeNamed(given: string): string {
+    let kind = given.trim().toLowerCase();
+    if (kind == "str" or kind == "enum") {
+        return "string";
+    }
+    if (kind == "float" or kind == "double") {
+        return "number";
+    }
+    if (kind == "bool") {
+        return "boolean";
+    }
+    return if (kind.startsWith("int")) { "integer" } else { kind };
+}
+
+pub func hasAny(doc: JsonDoc, schema: int, names: list[string]): bool {
+    for (name in names) {
+        if (doc.member(schema, name) >= 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub func alternativesOf(doc: JsonDoc, schema: int): int {
+    let any = doc.member(schema, "anyOf");
+    let found = if (any >= 0) { any } else { doc.member(schema, "oneOf") };
+    return if (doc.kindOf(found) == JSON_ARRAY) { found } else { -1 };
+}
+
+## Whether `value`, one of an enum, has one of `types`.
+pub func hasType(doc: JsonDoc, value: int, types: list[string]): bool {
+    let kind = doc.kindOf(value);
+    return types.len() == 0 or types.contains(typeOfKind(kind))
+        or kind == JSON_NUMBER and types.contains("integer") and doc.isWhole(value);
+}
+
+func typeOfKind(kind: int): string {
+    if (kind == JSON_STRING) {
+        return "string";
+    }
+    if (kind == JSON_NUMBER) {
+        return "number";
+    }
+    if (kind == JSON_TRUE or kind == JSON_FALSE) {
+        return "boolean";
+    }
+    return if (kind == JSON_OBJECT) { "object" } else if (kind == JSON_ARRAY) { "array" } else { "null" };
+}
+
+# --- the parameters of a call in XML ---
+
+## The schema of the arguments of a function, or -1 when it does not say what object they are.
+pub func argumentsOf(doc: JsonDoc, given: int): int {
+    if (doc.kindOf(given) != JSON_OBJECT) {
+        return -1;
+    }
+    let s = resolved(doc, given, given);
+    let types = typesOf(doc, s);
+    return if (types.len() == 1 and types[0] == "object") { s } else { -1 };
+}
+
+## The schema of a parameter; -1 when everything is allowed. `root`: the schema given for the arguments.
+pub func parameterSchema(doc: JsonDoc, root: int, name: string): int {
+    let s = argumentsOf(doc, root);
+    let known = doc.member(doc.member(s, "properties"), name);
+    let other = doc.member(s, "additionalProperties");
+    return if (known >= 0) { known } else if (doc.kindOf(other) == JSON_OBJECT) { other } else { -1 };
+}
+
+## Whether a parameter is written as it is, and not as JSON: whenever it may be a string, since the format cannot tell
+## the string 5 from the number.
+pub func isRaw(doc: JsonDoc, root: int, schema: int): bool {
+    if (doc.kindOf(schema) != JSON_OBJECT) {
+        return true;
+    }
+    let s = resolved(doc, root, schema);
+    let types = typesOf(doc, s);
+    if (doc.member(s, "const") >= 0) {
+        return doc.kindOf(doc.member(s, "const")) == JSON_STRING;
+    }
+    if (doc.kindOf(doc.member(s, "enum")) == JSON_ARRAY) {
+        var one = doc.firstOf(doc.member(s, "enum"));
+        while (one >= 0) {
+            if (doc.kindOf(one) == JSON_STRING and hasType(doc, one, types)) {
+                return true;
+            }
+            one = doc.nextOf(one);
+        }
+        return false;
+    }
+    if (alternativesOf(doc, s) >= 0 and not describes(doc, s)) {
+        var one = doc.firstOf(alternativesOf(doc, s));
+        while (one >= 0) {
+            if (isRaw(doc, root, one)) {
+                return true;
+            }
+            one = doc.nextOf(one);
+        }
+        return false;
+    }
+    return types.len() == 0 or types.contains("string");
+}

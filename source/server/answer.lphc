@@ -30,15 +30,15 @@ pub abstract class Answer {
     pub var reasoning: list[string] = [];
     pub var content: list[string] = [];
 
-    ## `inside`: the prompt opened the <think> block.
-    new(client: Client, doc: JsonDoc, number: int, plain: bool, inside: bool, tools: bool, calls: ToolCalls) {
+    ## `inside`: the prompt opened the <think> block. `strict`: the answer is kept to a grammar.
+    new(client: Client, doc: JsonDoc, number: int, plain: bool, inside: bool, tools: bool, calls: ToolCalls, strict: bool) {
         this.client = client;
         this.number = number;
         this.stream = doc.boolMember(0, "stream", false);
         this.model = doc.textMember(0, "model", "");
         this.plain = plain;
         this.tools = tools;
-        this.split = ReasoningSplit(inside, tools);
+        this.split = ReasoningSplit(inside, tools, strict);
         this.calls = calls;
         this.out = Writer();
         this.made = Writer();

@@ -19,13 +19,10 @@ pub func writeChatRequest(doc: JsonDoc, out: Writer, counting: bool): void {
     if (doc.kindOf(0) != JSON_OBJECT) {
         throw RequestError("the request body must be a JSON object");
     }
-    for (name in ["mcp_servers", "container", "output_format"]) {
+    for (name in ["mcp_servers", "container"]) {
         if (doc.hasValue(0, name) and (doc.kindOf(doc.member(0, name)) != JSON_ARRAY or doc.sizeOf(doc.member(0, name)) > 0)) {
             throw RequestError(name + " is not supported");
         }
-    }
-    if (doc.hasValue(doc.member(0, "output_config"), "format")) {
-        throw RequestError("output_config.format is not supported (no constrained decoding)");
     }
     out.text("{\"model\":");
     out.quote(doc.textMember(0, "model", ""));
@@ -50,6 +47,7 @@ pub func writeChatRequest(doc: JsonDoc, out: Writer, counting: bool): void {
     }
     writeTools(doc, out);
     writeChoice(doc, out);
+    writeFormat(doc, out);
     let m = Messages(doc, out);
     safe {
         m.write();
@@ -89,6 +87,7 @@ func writeTools(doc: JsonDoc, out: Writer): void {
         out.text(if (first) { "{\"type\":\"function\",\"function\":{\"name\":" } else { ",{\"type\":\"function\",\"function\":{\"name\":" });
         out.quote(doc.textMember(tool, "name", ""));
         copyMember(doc, tool, "description", "description", out);
+        copyMember(doc, tool, "strict", "strict", out);
         out.text(",\"parameters\":");
         if (doc.member(schema, "type") >= 0) {
             writeJson(doc, schema, out);
@@ -130,6 +129,24 @@ func writeChoice(doc: JsonDoc, out: Writer): void {
     } else {
         throw RequestError("tool_choice.type must be auto, any, tool or none");
     }
+    if (doc.boolMember(choice, "disable_parallel_tool_use", false)) {
+        out.text(",\"parallel_tool_calls\":false");
+    }
+}
+
+## `output_config.format`, which was `output_format` before.
+func writeFormat(doc: JsonDoc, out: Writer): void {
+    let newer = doc.member(doc.member(0, "output_config"), "format");
+    let format = if (doc.kindOf(newer) != JSON_NULL) { newer } else { doc.member(0, "output_format") };
+    if (doc.kindOf(format) == JSON_NULL) {
+        return;
+    }
+    if (doc.textMember(format, "type", "") != "json_schema" or doc.kindOf(doc.member(format, "schema")) != JSON_OBJECT) {
+        throw RequestError("output_config.format must be of the type json_schema, with a schema");
+    }
+    out.text(",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"strict\":true,\"schema\":");
+    writeJson(doc, doc.member(format, "schema"), out);
+    out.text("}}");
 }
 
 class Messages {

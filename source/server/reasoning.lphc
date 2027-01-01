@@ -15,13 +15,16 @@ pub class ReasoningSplit {
     ## Whether a tool call also ends the block: models at times leave </think> out before one.
     let tools: bool;
     var opened: bool = false;
+    ## Whether <think> only counts at the beginning. An answer that has to be JSON may quote it.
+    let strict: bool;
     var held: string = "";
     ## What the last `push` or `flush` found.
     pub var reasoning: string = "";
     pub var content: string = "";
 
     ## `inside`: the prompt opened the block already.
-    new(inside: bool, tools: bool) {
+    new(inside: bool, tools: bool, strict: bool) {
+        this.strict = strict;
         this.tools = tools;
         this.inside = inside;
     }
@@ -31,11 +34,26 @@ pub class ReasoningSplit {
         this.content = "";
         var now = this.held + text;
         this.held = "";
+        let begun = now.trimStart();
+        if (this.strict and not this.inside and begun != "" and not begun.startsWith(THINK) and not THINK.startsWith(begun)) {
+            this.opened = true;
+        }
         if (not this.opened and now.contains(THINK)) {
             let at = now.indexOf(THINK);
             now = now.slice(0, at) + now.slice(at + THINK.len());
             this.opened = true;
             this.inside = true;
+        }
+        let watch = this.tools and this.inside;
+        if (watch and this.strict and now.contains(TOOL)
+            and not (now.contains(END_THINK) and now.indexOf(END_THINK) < now.indexOf(TOOL))) {
+            # the grammar has taken it for a call
+            let at = now.indexOf(TOOL);
+            this.reasoning = now.slice(0, at);
+            this.content = now.slice(at);
+            this.inside = false;
+            this.opened = true;
+            return;
         }
         if (this.inside and now.contains(END_THINK)) {
             let at = now.indexOf(END_THINK);
@@ -44,7 +62,6 @@ pub class ReasoningSplit {
             this.inside = false;
             return;
         }
-        let watch = this.tools and this.inside;
         if (watch and now.contains(TOOL)) {
             let at = now.indexOf(TOOL);
             this.reasoning = now.slice(0, at);

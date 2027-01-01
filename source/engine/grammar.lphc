@@ -1,0 +1,239 @@
+@mode(host.native)
+
+# What an answer may be, byte by byte: a graph of nodes, which server/constraint.lphc makes from a request.
+#
+# A node reads a byte or passes on without one. N_CALL enters a part of the graph that N_RETURN leaves again, so that
+# values can nest. Each part that was entered has a number of its own, `seen`: the members that an object has so far, a
+# bit each, or the length of an array or string.
+# Upstream has no such thing.
+
+from utils.table import (Table);
+
+pub class GrammarError : Exception {}
+
+## Read byte `a`, go to `b`.
+pub const N_BYTE: int = 0;
+## Read a byte of the set `a`, go to `b`.
+pub const N_SET: int = 1;
+## Go to `a` and to `b`.
+pub const N_FORK: int = 2;
+pub const N_JUMP: int = 3;
+## Enter `a`; its N_RETURN goes to `b`.
+pub const N_CALL: int = 4;
+pub const N_RETURN: int = 5;
+## Go to the members that are not seen yet. `a`: the first N_MEMBER.
+pub const N_PICK: int = 6;
+## Not entered by itself. `a`: the next one or -1; `b`: where the member begins; `c`: its bit, or 0 for one not tracked.
+pub const N_MEMBER: int = 7;
+## Go to `b` if all bits of `a` are seen.
+pub const N_REQUIRE: int = 8;
+## Go to `b` if not all bits of `a` are seen.
+pub const N_LEFT: int = 9;
+## Count `a`, go to `b`.
+pub const N_ADD: int = 10;
+## Go to `b` if the count is at least, or at most, `a`.
+pub const N_LEAST: int = 11;
+pub const N_MOST: int = 12;
+## Go to the item for the count. `a`: the first N_MEMBER, whose `c` is the place, or -1 for all further ones.
+pub const N_ITEM: int = 13;
+
+const FIELDS: int = 4;
+const SET_WORDS: int = 8;
+const MAX_NODES: int = 400000;
+
+pub class Grammar {
+    let nodes: Table = Table();
+    let sets: Table = Table();
+    let root: Table = Table();
+
+    pub func release(): void {
+        this.nodes.release();
+        this.sets.release();
+        this.root.release();
+    }
+
+    pub func begin(n: int): void {
+        this.root.push(n);
+    }
+
+    pub func start(): int {
+        return this.root.get(0);
+    }
+
+    pub func kind(n: int): int {
+        return this.nodes.get(FIELDS * n);
+    }
+
+    pub func a(n: int): int {
+        return this.nodes.get(FIELDS * n + 1);
+    }
+
+    pub func b(n: int): int {
+        return this.nodes.get(FIELDS * n + 2);
+    }
+
+    pub func c(n: int): int {
+        return this.nodes.get(FIELDS * n + 3);
+    }
+
+    pub func holds(set: int, byte: int): bool {
+        return (this.sets.get(SET_WORDS * set + byte / 32) >> (byte % 32)) % 2 == 1;
+    }
+
+    # --- building: a node is made after the one that it goes to ---
+
+    pub func node(kind: int, a: int, b: int, c: int): int {
+        let n = this.nodes.size() / FIELDS;
+        if (n >= MAX_NODES) {
+            throw GrammarError("the schemas are too large");
+        }
+        this.nodes.push(kind);
+        this.nodes.push(a);
+        this.nodes.push(b);
+        this.nodes.push(c);
+        return n;
+    }
+
+    ## A node whose way on is given later, with `aim`.
+    pub func open(): int {
+        return this.node(N_JUMP, -1, 0, 0);
+    }
+
+    pub func aim(n: int, to: int): void {
+        this.nodes.put(FIELDS * n + 1, to);
+    }
+
+    pub func fork(a: int, b: int): int {
+        return this.node(N_FORK, a, b, 0);
+    }
+
+    pub func call(part: int, next: int): int {
+        return this.node(N_CALL, part, next, 0);
+    }
+
+    pub func back(): int {
+        return this.node(N_RETURN, 0, 0, 0);
+    }
+
+    pub func byte(c: int, next: int): int {
+        return this.node(N_BYTE, c, next, 0);
+    }
+
+    ## The bytes of `text`, one after another.
+    pub func literal(text: string, next: int): int {
+        var n = next;
+        var i = text.byteLength() - 1;
+        while (i >= 0) {
+            n = this.byte(text.byteAt(i) as int, n);
+            i = i - 1;
+        }
+        return n;
+    }
+
+    ## One byte from `ranges`, each a first and a last one, but none of `but`.
+    pub func oneOf(ranges: list[int], but: list[int], next: int): int {
+        let set = this.sets.size() / SET_WORDS;
+        var word = 0;
+        while (word < SET_WORDS) {
+            var bits = 0;
+            var i = 0;
+            while (i < 32) {
+                let c = 32 * word + i;
+                var r = 0;
+                var some = false;
+                while (r < ranges.len()) {
+                    some = some or c >= ranges[r] and c <= ranges[r + 1];
+                    r = r + 2;
+                }
+                if (some and not but.contains(c)) {
+                    bits = bits | (1 << i);
+                }
+                i = i + 1;
+            }
+            this.sets.push(bits);
+            word = word + 1;
+        }
+        return this.node(N_SET, set, next, 0);
+    }
+
+    ## A character that is not ASCII, in well-formed UTF-8.
+    pub func wide(next: int): int {
+        let none: list[int] = [];
+        let one = this.oneOf([128, 191], none, next);
+        let two = this.oneOf([128, 191], none, one);
+        let three = this.oneOf([128, 191], none, two);
+        var n = this.oneOf([194, 223], none, one);
+        n = this.fork(n, this.byte(224, this.oneOf([160, 191], none, one)));
+        n = this.fork(n, this.oneOf([225, 236, 238, 239], none, two));
+        n = this.fork(n, this.byte(237, this.oneOf([128, 159], none, one)));
+        n = this.fork(n, this.byte(240, this.oneOf([144, 191], none, two)));
+        n = this.fork(n, this.oneOf([241, 243], none, three));
+        return this.fork(n, this.byte(244, this.oneOf([128, 143], none, two)));
+    }
+
+    ## Any text up to the first of `tags`, which are ASCII; behind tag i it goes on at ends[i]. `also`: where to go from
+    ## every place in the text, or -1. `most` >= 0: count the characters before the tag, and allow only so many;
+    ## those who ask for at least some say so in `least` and check the count in `ends`.
+    pub func until(tags: list[string], ends: list[int], also: int, least: int, most: int): int {
+        # how much of a tag may have been read
+        var heads: list[string] = [""];
+        var bytes: list[int] = [];
+        for (tag in tags) {
+            var k = 1;
+            while (k <= tag.len()) {
+                if (k < tag.len() and not heads.contains(tag.slice(0, k))) {
+                    heads.push(tag.slice(0, k));
+                }
+                let c = tag.byteAt(k - 1) as int;
+                if (not bytes.contains(c)) {
+                    bytes.push(c);
+                }
+                k = k + 1;
+            }
+        }
+        var places: list[int] = [];
+        for (head in heads) {
+            places.push(this.open());
+        }
+        var i = 0;
+        while (i < heads.len()) {
+            # a character that belongs to no tag: it and what looked like a tag are text
+            let plain = this.counted(heads[i].len() + 1, most, places[0]);
+            # one of several bytes is counted before the first, or it might begin and not be allowed to end
+            let wide = this.counted(heads[i].len() + 1, most, this.wide(places[0]));
+            var n = this.fork(this.oneOf([9, 10, 13, 13, 32, 126], bytes, plain), wide);
+            for (c in bytes) {
+                let now = heads[i] + asciiText(c);
+                var cut = 0;
+                var to = -1;
+                while (to < 0) {
+                    let rest = now.slice(cut);
+                    if (tags.contains(rest)) {
+                        to = ends[tags.indexOf(rest)];
+                    } else if (heads.contains(rest)) {
+                        to = places[heads.indexOf(rest)];
+                        if (least > 0 and rest != "") {
+                            # only as far into a tag as it may end, or can still turn out to be text
+                            to = this.fork(this.node(N_LEAST, least, to, 0), this.node(N_MOST, most - rest.len() - 1, to, 0));
+                        }
+                    } else {
+                        cut = cut + 1;
+                    }
+                }
+                n = this.fork(n, this.byte(c, this.counted(cut, most, to)));
+            }
+            this.aim(places[i], if (also >= 0) { this.fork(n, also) } else { n });
+            i = i + 1;
+        }
+        return places[0];
+    }
+
+    func counted(count: int, most: int, next: int): int {
+        return if (count == 0 or most < 0) { next } else { this.node(N_ADD, count, this.node(N_MOST, most, next, 0), 0) };
+    }
+}
+
+func asciiText(c: int): string {
+    let all = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+    return if (c == 10) { "\n" } else { all.slice(c - 32, c - 31) };
+}

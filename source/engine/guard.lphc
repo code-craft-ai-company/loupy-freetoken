@@ -1,0 +1,250 @@
+@mode(host.native)
+
+# Keeps an answer within a Grammar: says which tokens may come next.
+#
+# The sampler first chooses as if there were no grammar, and asks about that one token. Only when it is not allowed are
+# all others tried, and the choice made again among those that are. That is as if it had always chosen among those: a
+# token that is allowed is taken with its probability, and what the others had is shared out in proportion.
+
+import platform.sys as sys;
+from engine.grammar import (Grammar);
+from engine.matcher import (Matcher, DEAD);
+from tokenizer.bpe import (Tokenizer);
+
+## A logit that leaves no probability.
+const NEVER: float = -1e30;
+
+## The tokens in the order of their bytes, so that those that begin alike are tried together.
+pub class TokenOrder {
+    pub let tokenizer: Tokenizer;
+    let vocab: int;
+    # ids in order, and how many bytes each shares with the one before; 4 bytes each
+    let ids: int;
+    let alikes: int;
+    var count: int = 0;
+    pub var longest: int = 0;
+
+    ## `vocab`: how many logits there are, which can be more than there are tokens.
+    new(tokenizer: Tokenizer, vocab: int) {
+        this.tokenizer = tokenizer;
+        this.vocab = vocab;
+        this.ids = sys.pagesAlloc(4 * vocab);
+        this.alikes = sys.pagesAlloc(4 * vocab);
+    }
+
+    ## Sort; takes a moment, so it waits until there is a grammar.
+    pub modifier func prepare(): void {
+        if (this.count > 0) {
+            return;
+        }
+        var id = 0;
+        while (id < this.vocab) {
+            if (this.isText(id)) {
+                sys.putU32(this.ids + 4 * this.count, id);
+                this.count = this.count + 1;
+                if (this.tokenizer.tokenLength(id) > this.longest) {
+                    this.longest = this.tokenizer.tokenLength(id);
+                }
+            }
+            id = id + 1;
+        }
+        # merge sort, from one array into the other and back
+        let spare = sys.pagesAlloc(4 * this.vocab);
+        var source = this.ids;
+        var to = spare;
+        var run = 1;
+        while (run < this.count) {
+            var at = 0;
+            while (at < this.count) {
+                this.merge(source, to, at, least(at + run, this.count), least(at + 2 * run, this.count));
+                at = at + 2 * run;
+            }
+            let other = source;
+            source = to;
+            to = other;
+            run = 2 * run;
+        }
+        if (source != this.ids) {
+            sys.bytesCopy(this.ids, source, 4 * this.count);
+        }
+        sys.pagesFree(spare, 4 * this.vocab);
+        var i = 1;
+        while (i < this.count) {
+            sys.putU32(this.alikes + 4 * i, this.alike(this.idAt(i - 1), this.idAt(i)));
+            i = i + 1;
+        }
+    }
+
+    ## Whether a token can be part of an answer: not the special ones, which are left out of it.
+    pub func isText(id: int): bool {
+        return this.tokenizer.tokenLength(id) > 0 and not this.tokenizer.isSpecial(id);
+    }
+
+    pub func idAt(i: int): int {
+        return sys.getU32(this.ids + 4 * i);
+    }
+
+    func merge(source: int, to: int, start: int, middle: int, end: int): void {
+        var a = start;
+        var b = middle;
+        var i = start;
+        while (i < end) {
+            let first = a < middle and (b >= end or not this.before(sys.getU32(source + 4 * b), sys.getU32(source + 4 * a)));
+            sys.putU32(to + 4 * i, sys.getU32(source + 4 * (if (first) { a } else { b })));
+            if (first) {
+                a = a + 1;
+            } else {
+                b = b + 1;
+            }
+            i = i + 1;
+        }
+    }
+
+    ## How many bytes at the beginning are the same.
+    func alike(a: int, b: int): int {
+        let most = least(this.tokenizer.tokenLength(a), this.tokenizer.tokenLength(b));
+        let x = this.tokenizer.tokenBytes(a);
+        let y = this.tokenizer.tokenBytes(b);
+        var i = 0;
+        while (i < most and sys.getU8(x + i) == sys.getU8(y + i)) {
+            i = i + 1;
+        }
+        return i;
+    }
+
+    func before(a: int, b: int): bool {
+        let n = this.alike(a, b);
+        if (n == this.tokenizer.tokenLength(b)) {
+            return false;
+        }
+        return n == this.tokenizer.tokenLength(a)
+            or sys.getU8(this.tokenizer.tokenBytes(a) + n) < sys.getU8(this.tokenizer.tokenBytes(b) + n);
+    }
+
+    ## Make the logits of all tokens that cannot follow in `m` so small that none is chosen.
+    pub func mask(m: Matcher, logits: int): void {
+        let matcher: Matcher = m;
+        # the states behind each byte of the last token
+        let path = sys.pagesAlloc(8 * (this.longest + 1));
+        sys.putI64(path, matcher.now);
+        var id = 0;
+        while (id < this.vocab) {
+            if (not this.isText(id)) {
+                sys.putF32(logits + 4 * id, NEVER);
+            }
+            id = id + 1;
+        }
+        # how many bytes of the last token were allowed
+        var good = 0;
+        var i = 0;
+        while (i < this.count) {
+            let same = sys.getU32(this.alikes + 4 * i);
+            id = this.idAt(i);
+            var allowed = false;
+            if (same <= good) {
+                good = same;
+                let bytes = this.tokenizer.tokenBytes(id);
+                let n = this.tokenizer.tokenLength(id);
+                var state = sys.getI64(path + 8 * good);
+                while (good < n and state != DEAD) {
+                    safe {
+                        state = matcher.step(state, sys.getU8(bytes + good));
+                    }
+                    if (state != DEAD) {
+                        good = good + 1;
+                        sys.putI64(path + 8 * good, state);
+                    }
+                }
+                allowed = good == n;
+            }
+            if (not allowed) {
+                sys.putF32(logits + 4 * id, NEVER);
+            }
+            i = i + 1;
+        }
+        sys.pagesFree(path, 8 * (this.longest + 1));
+    }
+}
+
+pub class Guard {
+    let order: TokenOrder;
+    let grammar: Grammar;
+    let matcher: Matcher;
+    let stops: list[int];
+
+    ## `stops`: the tokens that end an answer. `most`: as Matcher's.
+    new(order: TokenOrder, grammar: Grammar, stops: list[int], most: int) {
+        this.order = order;
+        this.grammar = grammar;
+        this.stops = stops;
+        this.matcher = Matcher(grammar, most);
+    }
+
+    pub modifier func begin(): void {
+        safe {
+            this.order.prepare();
+            this.matcher.begin();
+        }
+    }
+
+    ## Give back the memory, that of the grammar too.
+    pub func release(): void {
+        this.matcher.release();
+        this.grammar.release();
+    }
+
+    ## Whether the answer is complete and nothing can follow.
+    pub func complete(): bool {
+        return this.matcher.mustEnd(this.matcher.now);
+    }
+
+    pub modifier func allows(token: int): bool {
+        if (this.stops.contains(token)) {
+            return this.matcher.mayEnd(this.matcher.now);
+        }
+        return this.order.isText(token) and this.behind(token) != DEAD;
+    }
+
+    modifier func behind(token: int): int {
+        let bytes = this.order.tokenizer.tokenBytes(token);
+        let n = this.order.tokenizer.tokenLength(token);
+        var state = this.matcher.now;
+        var i = 0;
+        while (i < n and state != DEAD) {
+            safe {
+                state = this.matcher.step(state, sys.getU8(bytes + i));
+            }
+            i = i + 1;
+        }
+        return state;
+    }
+
+    pub func mask(logits: int): void {
+        var kept: list[float] = [];
+        for (id in this.stops) {
+            kept.push(sys.getF32(logits + 4 * id));
+        }
+        this.order.mask(this.matcher, logits);
+        if (this.matcher.mayEnd(this.matcher.now)) {
+            var i = 0;
+            while (i < kept.len()) {
+                sys.putF32(logits + 4 * this.stops[i], kept[i]);
+                i = i + 1;
+            }
+        }
+    }
+
+    ## The answer goes on with a token.
+    pub modifier func take(token: int): void {
+        if (not this.stops.contains(token)) {
+            let state = this.behind(token);
+            safe {
+                this.matcher.enter(state);
+            }
+        }
+    }
+}
+
+func least(a: int, b: int): int {
+    return if (a < b) { a } else { b };
+}

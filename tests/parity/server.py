@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Drive `ft serve` over HTTP: tests/parity/server.py QWEN3_DIR (needs `tools/build.sh` first; no packages)."""
+"""Drive `ft serve` over HTTP: tests/parity/server.py QWEN3_DIR [constrained] (needs `tools/build.sh` first; no packages)."""
 
 import http.client
 import json
@@ -292,7 +292,6 @@ def run(pid: int) -> None:
         "tool_choice of an unknown function": dict(messages=ask, tools=tools, tool_choice=other),
         "functions": dict(messages=ask, functions=[{"name": "f"}]),
         "n": dict(messages=ask, n=2),
-        "json format": dict(messages=ask, response_format={"type": "json_object"}),
         "no messages": dict(messages=[]),
         "messages of a wrong type": dict(messages=[1]),
         "tool calls of a wrong shape": dict(messages=[{"role": "assistant", "tool_calls": {"id": ""}}]),
@@ -362,6 +361,130 @@ def run(pid: int) -> None:
     check("memory stays level over 320 requests", grown < 400, f"{grown} KiB")
 
 
+def run_constrained(pid: int) -> None:
+    """Calls that must be made, and answers that must be JSON."""
+    chat, path = "/v1/chat/completions", "/v1/messages"
+    calm, off = {"chat_template_kwargs": {"enable_thinking": False}}, {"thinking": {"type": "disabled"}}
+    hello = [{"role": "user", "content": "Hello! Who are you?"}]
+    weather = {"type": "object", "properties": {"city": {"type": "string"}, "unit": {"enum": ["C", "F"]}, "days": {"type": "integer"}},
+               "required": ["city", "unit", "days"], "additionalProperties": False}
+    tools = [{"type": "function", "function": {"name": "get_weather", "parameters": weather}},
+             {"type": "function", "function": {"name": "note", "parameters": {"type": "object", "properties": {"text": {"type": "string"}},
+                                                                              "required": ["text"]}}}]
+
+    def made(a):
+        return [(c["function"]["name"], json.loads(c["function"]["arguments"])) for c in a["choices"][0]["message"].get("tool_calls", [])]
+
+    def is_weather(v):
+        return set(v) == {"city", "unit", "days"} and v["unit"] in "CF" and type(v["days"]) is int and type(v["city"]) is str
+
+    one = {"type": "function", "function": {"name": "get_weather"}}
+    for name, more in (("", calm), (" after thinking", {"max_tokens": 700})):
+        body = {"messages": hello, "tools": tools, "max_tokens": 120, **more}
+        a = post(chat, **body, tool_choice="auto")[1]
+        check("nobody asks for a call" + name, not made(a), a)
+        s, a = post(chat, **body, tool_choice="required")
+        check("required" + name, s == 200 and made(a) and a["choices"][0]["finish_reason"] == "tool_calls"
+              and a["choices"][0]["message"]["content"] == "" and bool(a["choices"][0]["message"].get("reasoning_content")) == bool(name), a)
+        s, a = post(chat, **body, tool_choice=one)
+        check("a function by its name" + name, len(made(a)) == 1 and is_weather(made(a)[0][1]), a)
+        parts = events(chat, **body, tool_choice=one)
+        pieces = [c["function"].get("arguments", "") for p in parts[:-1] for c in p["choices"][0]["delta"].get("tool_calls", [])]
+        check("the same in a stream" + name, "".join(pieces) == a["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"], parts)
+    good = [made(post(chat, messages=hello, tools=tools, tool_choice=one, temperature=1.5, seed=i, max_tokens=300, **calm)[1]) for i in range(12)]
+    check("calls fit the schema at a high temperature", all(len(c) == 1 and is_weather(c[0][1]) for c in good), good)
+    two = [{"role": "user", "content": "What is the weather in Paris and in Rome, in C, for 1 day? Call get_weather for each of the two cities."}]
+    both, single = [post(chat, messages=two, tools=tools, tool_choice="required", max_tokens=200, parallel_tool_calls=p, **calm)[1] for p in (True, False)]
+    check("parallel_tool_calls", len(made(both)) == 2 and len(made(single)) == 1, (both, single))
+    strict = [{**t, "function": {**t["function"], "strict": True}} for t in tools]
+    a = post(chat, messages=two, tools=strict, max_tokens=200, **calm)[1]
+    check("strict functions", made(a) and all(is_weather(v) for _, v in made(a)), a)
+    a = post(chat, messages=hello, tools=strict, max_tokens=60, **calm)[1]
+    check("strict functions leave text alone", not made(a) and len(a["choices"][0]["message"]["content"]) > 20, a)
+
+    person = {"type": "object", "properties": {"name": {"type": "string"}, "age": {"type": "integer"}, "tags": {
+        "type": "array", "items": {"type": "string", "maxLength": 12}, "minItems": 2, "maxItems": 3}}, "required": ["name", "age", "tags"]}
+    ask = [{"role": "user", "content": "Describe Ada Lovelace, aged 36, as JSON with name, age and tags."}]
+
+    def is_person(text):
+        v = json.loads(text)
+        return v["name"] and type(v["age"]) is int and 2 <= len(v["tags"]) <= 3 and all(len(t) <= 12 for t in v["tags"]) and len(v) == 3
+
+    form = {"type": "json_schema", "json_schema": {"name": "person", "strict": True, "schema": person}}
+    for name, more in (("", calm), (" after thinking", {"max_tokens": 900})):
+        body = {"messages": ask, "max_tokens": 120, **more}
+        s, a = post(chat, **body, response_format=form)
+        check("json_schema" + name, s == 200 and is_person(a["choices"][0]["message"]["content"]) and a["choices"][0]["finish_reason"] == "stop", a)
+        text = "".join(p["choices"][0]["delta"].get("content") or "" for p in events(chat, **body, response_format=form)[:-1])
+        check("the same JSON in a stream" + name, json.loads(text) == json.loads(a["choices"][0]["message"]["content"]), text)
+    a = post(chat, messages=ask, max_tokens=200, response_format={"type": "json_object"}, **calm)[1]
+    check("json_object", type(json.loads(a["choices"][0]["message"]["content"])) is dict, a)
+    a = post(chat, messages=[{"role": "user", "content": "Repeat: <think>x</think>"}], max_tokens=60, **calm, response_format={
+        "type": "json_schema", "json_schema": {"schema": {"const": {"a": "<think>x</think> <tool_call>"}}}})[1]
+    check("tags in JSON stay", json.loads(a["choices"][0]["message"]["content"]) == {"a": "<think>x</think> <tool_call>"}, a)
+    a = post(chat, messages=ask, max_tokens=120, ignore_eos=True, response_format=form, **calm)[1]
+    check("JSON ends without an end token", is_person(a["choices"][0]["message"]["content"]), a)
+    a = post("/v1/completions", prompt="Ada Lovelace as JSON:", max_tokens=120, response_format=form)[1]
+    check("completion with a schema", is_person(a["choices"][0]["text"]), a)
+    a = post(chat, messages=ask, tools=strict, max_tokens=150, response_format=form, **calm)[1]
+    check("JSON or calls", made(a) or is_person(a["choices"][0]["message"]["content"]), a)
+
+    mine = [{"name": "get_weather", "input_schema": weather}, {"name": "note", "input_schema": {"type": "object"}}]
+    body = dict(messages=hello, tools=mine, max_tokens=120, **off)
+    s, a = post(path, **body, tool_choice={"type": "any", "disable_parallel_tool_use": True})
+    check("message: any", s == 200 and [b["type"] for b in a["content"]] == ["tool_use"] and a["stop_reason"] == "tool_use", a)
+    s, a = post(path, **body, tool_choice={"type": "tool", "name": "get_weather"})
+    check("message: tool", [b["type"] for b in a["content"]] == ["tool_use"] and is_weather(a["content"][0]["input"])
+          and same_message(a, message_events(**body, tool_choice={"type": "tool", "name": "get_weather"})), a)
+    for name, more in (("output_config", {"output_config": {"format": {"type": "json_schema", "schema": person}}}),
+                       ("output_format", {"output_format": {"type": "json_schema", "schema": person}})):
+        s, a = post(path, messages=ask, max_tokens=120, **off, **more)
+        check("message: " + name, s == 200 and is_person(a["content"][0]["text"]) and a["stop_reason"] == "end_turn", a)
+
+    def schema(s, strict=True):
+        return {"response_format": {"type": "json_schema", "json_schema": {"strict": strict, "schema": s}}}
+
+    wide = {"type": "object", "properties": {f"p{i}": {"type": "object", "properties": {f"q{j}": {"enum": [f"v{k}" for k in range(60)]}
+            for j in range(40)}} for i in range(40)}, "additionalProperties": False}
+    doubled = {"$defs": {f"d{i}": {"anyOf": [{"$ref": f"#/$defs/d{i + 1}"}] * 2} for i in range(30)}, "$ref": "#/$defs/d0"}
+    doubled["$defs"]["d30"] = {"type": "null"}
+    refused = {
+        "required without tools": dict(tool_choice="required"),
+        "response_format type": dict(response_format={"type": "xml"}),
+        "json_schema without a schema": dict(response_format={"type": "json_schema"}),
+        "pattern in a strict schema": schema({"type": "string", "pattern": "a+"}),
+        "a $ref to itself": schema({"$ref": "#"}),
+        "alternatives that are themselves": schema({"anyOf": [{"$ref": "#"}]}),
+        "a $ref to nothing": schema({"$ref": "#/$defs/x"}),
+        "a $ref elsewhere": schema({"$ref": "http://x/y"}),
+        "a schema of nothing": schema({"type": "array", "items": {"enum": []}, "not": {}}),
+        "alternatives that double": schema(doubled),
+        "a schema of too many parts": schema(wide),
+        "lengths that exclude each other": schema({"type": "string", "minLength": 3, "maxLength": 2}),
+        "a negative length": schema({"type": "string", "maxLength": -2}),
+        "a long name": schema({"type": "object", "properties": {"x" * 5000: {}}, "additionalProperties": True}),
+        "a keyword in a strict function": dict(tools=[{"type": "function", "function": {
+            "name": "f", "strict": True, "parameters": {"type": "object", "properties": {"a": {"type": "integer", "minimum": 3}}}}}]),
+    }
+    for name, body in refused.items():
+        start = time.time()
+        s, a = post(chat, messages=ask, max_tokens=4, **body)
+        check(f"400: {name}", s == 400 and a["error"]["message"] and time.time() - start < 3, (s, a, time.time() - start))
+    for name, body in {"many values": schema({"enum": [f"value {i}" for i in range(20000)]}), "a pattern that is not strict":
+                       schema({"type": "string", "pattern": "a+", "maxLength": 3}, False)}.items():
+        s, a = post(chat, messages=ask, max_tokens=8, **body, **calm)
+        check(f"allowed: {name}", s == 200, a)
+
+    for i in range(30):
+        if i == 6:
+            before = resident(pid)
+        post(chat, messages=hello, tools=tools, tool_choice=one, max_tokens=12, temperature=1, seed=i, **calm)
+        post(chat, messages=ask, response_format=form, max_tokens=12, temperature=1, seed=i, **calm)
+        post(chat, messages=ask, max_tokens=4, **schema({"type": "string", "pattern": "a+"}))
+    grown = resident(pid) - before
+    check("memory stays level over 90 requests with grammars", grown < 1500, f"{grown} KiB")
+
+
 def abandon(body: dict, seconds: float) -> float:
     """Leave after some seconds; how long the server then takes to answer someone else."""
     data = json.dumps({"model": "m", "temperature": 0, **body}).encode()
@@ -420,6 +543,9 @@ def serve(test, *options: str):
         server.wait()
 
 
+serve(run_constrained, "--max-seq-len-override", "2048")
+if sys.argv[2:] == ["constrained"]:
+    sys.exit(1 if failures else 0)
 serve(run, "--max-seq-len-override", "512")
 answers = []
 for PASS in ("4096", "256"):
