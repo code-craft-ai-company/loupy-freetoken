@@ -14,6 +14,7 @@
 
 import platform.sys as sys;
 from server.json_flow import (JsonFlow, isNumber, FLOW_BROKEN, FLOW_DONE, FLOW_OPEN);
+from server.schema import (isRaw, parameterSchema);
 from utils.json import (JsonDoc, JsonError, JSON_ARRAY, JSON_FALSE, JSON_NUMBER, JSON_OBJECT, JSON_STRING, JSON_TRUE);
 from utils.writer import (Writer);
 
@@ -74,6 +75,11 @@ pub class ToolCalls {
     pub var texts: list[string] = [];
     ## How many calls were completed.
     pub var completed: int = 0;
+    ## Whether the answer is kept to the grammar of server/constraint.lphc. It writes parameters by the same rule, which
+    ## knows more of schemas than upstream's.
+    pub var strict: bool = false;
+    ## The schema of the arguments of the current function.
+    var root: int = -1;
 
     ## `tools`: the list of tools in the request `doc`.
     new(format: int, doc: JsonDoc, tools: int) {
@@ -448,6 +454,7 @@ pub class ToolCalls {
         this.pending.dropFirst(name.0);
         this.some = false;
         this.schemas = schemasOf(this.doc, this.tools, name.1);
+        this.root = this.doc.member(this.doc.member(toolNamed(this.doc, this.tools, name.1), "function"), "parameters");
         this.state = CALL;
         return true;
     }
@@ -487,7 +494,7 @@ pub class ToolCalls {
         this.pending.dropFirst(name.0);
         this.parameter = name.1;
         this.begun = false;
-        if (schemaType(this.doc, this.schemas, name.1) == "string") {
+        if (this.isText(name.1)) {
             this.key();
             this.out.byte(34);
             this.sendArguments();
@@ -496,6 +503,13 @@ pub class ToolCalls {
             this.state = TYPED;
         }
         return true;
+    }
+
+    func isText(name: string): bool {
+        if (this.strict) {
+            return isRaw(this.doc, this.root, parameterSchema(this.doc, this.root, name));
+        }
+        return schemaType(this.doc, this.schemas, name) == "string";
     }
 
     ## </tool_call> or another function may follow, or text if <tool_call> was left out.
@@ -577,7 +591,8 @@ pub class ToolCalls {
             to = to - 1;
         }
         this.key();
-        writeTyped(schemaType(this.doc, this.schemas, this.parameter), this.pending.bytesAt() + start, to - start, this.out);
+        let kind = if (this.strict) { "json" } else { schemaType(this.doc, this.schemas, this.parameter) };
+        writeTyped(kind, this.pending.bytesAt() + start, to - start, this.out);
         this.pending.dropFirst(end + END_PARAMETER.byteLength());
         this.sendArguments();
         this.state = CALL;

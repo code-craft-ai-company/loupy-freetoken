@@ -1,0 +1,887 @@
+@mode(host.native)
+
+# The grammar of the answer to a request that asks for more than free text: a tool call that must be made, tools whose
+# arguments must fit their schemas, or JSON.
+#
+# Upstream refuses such requests or ignores the wish (`required`, `strict`). What is allowed here is at times less than
+# what a schema allows, never more, except for keywords that are not known: in a strict schema they are refused, in
+# others passed over.
+
+from engine.engine import (RequestError);
+from engine.grammar import (Grammar, N_ADD, N_ITEM, N_LEAST, N_LEFT, N_MEMBER, N_MOST, N_PICK, N_REQUIRE);
+from server.schema import (alternativesOf, argumentsOf, hasType, isRaw, resolved, typesOf);
+from server.tool_calls import (writeJson, TOOL_FORMAT_XML);
+from utils.json import (JsonDoc, JSON_ARRAY, JSON_FALSE, JSON_NULL, JSON_OBJECT, JSON_STRING);
+from utils.writer import (Writer);
+import platform.sys as sys;
+
+# what is done with an answer
+const FREE: int = 0;
+## Text, in which each call must be right.
+const WATCHED: int = 1;
+## Calls only.
+const CALLS: int = 2;
+
+## The members of an object that can be told apart, one a bit.
+const MAX_TRACKED: int = 60;
+const MAX_ALTERNATIVES: int = 24;
+## The longest name beside which an object may have others.
+const MAX_NAME: int = 256;
+## No schema: everything is allowed.
+const ANYTHING: int = -1;
+
+pub class Wish {
+    pub var calls: int = FREE;
+    ## Whether the answer, unless it is calls, is JSON, and its schema.
+    pub var json: bool = false;
+    pub var schema: int = -1;
+    pub var strict: bool = false;
+    ## At most one call.
+    pub var single: bool = false;
+    ## The only function that may be called, or "".
+    pub var only: string = "";
+
+    pub func some(): bool {
+        return this.calls != FREE or this.json;
+    }
+}
+
+## What a request asks for. `tools`: whether it has tools that may be used.
+pub func readWish(doc: JsonDoc, tools: bool): Wish {
+    let w = Wish();
+    let choice = doc.member(0, "tool_choice");
+    let required = doc.kindOf(choice) == JSON_STRING and doc.textOf(choice) == "required";
+    let only = doc.textMember(doc.member(choice, "function"), "name", "");
+    let single = not doc.boolMember(0, "parallel_tool_calls", true);
+    var strict = false;
+    var tool = doc.firstOf(doc.member(0, "tools"));
+    while (tool >= 0) {
+        strict = strict or doc.boolMember(doc.member(tool, "function"), "strict", false);
+        tool = doc.nextOf(tool);
+    }
+    if (required and not tools) {
+        throw RequestError("tool_choice asks for a call, but there are no tools");
+    }
+    let format = doc.member(0, "response_format");
+    let kind = if (doc.kindOf(format) == JSON_NULL) { "text" } else { doc.textMember(format, "type", "text") };
+    let inner = doc.member(format, "json_schema");
+    if (kind != "text" and kind != "json_object" and kind != "json_schema") {
+        throw RequestError("response_format must be of the type text, json_object or json_schema");
+    }
+    if (kind == "json_schema" and doc.kindOf(doc.member(inner, "schema")) != JSON_OBJECT) {
+        throw RequestError("response_format.json_schema must have a schema, which is an object");
+    }
+    safe {
+        if (tools and (required or only != "")) {
+            w.calls = CALLS;
+        } else if (tools and (strict or single)) {
+            w.calls = WATCHED;
+        }
+        w.only = only;
+        w.single = single or only != "";
+        w.json = kind != "text" and w.calls != CALLS;
+        w.schema = if (kind == "json_schema") { doc.member(inner, "schema") } else { ANYTHING };
+        w.strict = doc.boolMember(inner, "strict", false);
+    }
+    return w;
+}
+
+## The grammar for a wish. `format`: of tool calls; `inside`: the answer begins in a <think> block; `thinks`: it may
+## begin with one.
+pub func grammarFor(doc: JsonDoc, wish: Wish, tools: bool, format: int, inside: bool, thinks: bool): Grammar {
+    let g = Grammar();
+    var good = false;
+    try {
+        let c = Constraint(g, doc, format == TOOL_FORMAT_XML);
+        safe {
+            g.begin(c.answer(wish, tools, inside, thinks));
+        }
+        good = true;
+    } finally {
+        if (not good) {
+            g.release();
+        }
+    }
+    return g;
+}
+
+class Constraint {
+    let g: Grammar;
+    let doc: JsonDoc;
+    let xml: bool;
+    # of the schema that is being read: where "#" is, and whether what is not known is refused
+    var root: int = -1;
+    var strict: bool = false;
+    # the schemas that have a part of the grammar, and those parts; some are still to be made
+    var known: list[int] = [];
+    var parts: list[int] = [];
+    var made: int = 0;
+    # parts that every schema shares
+    var back: int = 0;
+    var space: int = 0;
+    var text: int = 0;
+    var anything: int = 0;
+    # where each call ends; what follows is known later
+    var callEnds: list[int] = [];
+    # the same calls without a block around them, from behind "<function="
+    var bare: int = -1;
+    var bareEnds: list[int] = [];
+
+    new(g: Grammar, doc: JsonDoc, xml: bool) {
+        this.g = g;
+        this.doc = doc;
+        this.xml = xml;
+    }
+
+    modifier func prepare(): void {
+        let g = this.g;
+        this.back = g.back();
+        # between the parts of a value: nothing, a space, or a line break and an indentation
+        var n = this.back;
+        var i = 0;
+        while (i < 20) {
+            n = g.fork(this.back, g.oneOf([32, 32, 9, 9], [], n));
+            i = i + 1;
+        }
+        this.space = g.fork(this.back, g.fork(g.byte(32, this.back), g.byte(10, n)));
+        this.text = this.stringOf(0, -1);
+        this.anything = g.open();
+        let array = this.arrayOf([], this.anything, 0, -1);
+        let object = this.objectOf([], [], [], this.anything);
+        g.aim(this.anything, this.either([this.text, this.number(true), this.word("true"), this.word("false"), this.word("null"),
+            array, object]));
+    }
+
+    pub modifier func answer(wish: Wish, tools: bool, inside: bool, thinks: bool): int {
+        this.prepare();
+        let g = this.g;
+        let opened = if (wish.calls != FREE or wish.json and tools) { this.behindOpen(wish) } else { -1 };
+        let free = g.open();
+        # further calls, each in a block of its own
+        let more = g.fork(this.back, g.literal("\n<tool_call>", opened));
+        let after = if (wish.single) { this.back } else if (wish.calls == WATCHED and not wish.json) { free } else { more };
+        for (call in this.callEnds) {
+            g.aim(call, after);
+        }
+        if (wish.calls == WATCHED and not wish.json) {
+            # everything else is free, the block of reasoning too
+            var tags = ["<tool_call>"];
+            var ends = [opened];
+            if (this.xml) {
+                # Qwen3-Coder at times leaves <tool_call> out
+                tags.push("<function=");
+                ends.push(this.bare);
+                for (call in this.bareEnds) {
+                    g.aim(call, if (wish.single) { this.back } else { free });
+                }
+            }
+            g.aim(free, g.until(tags, ends, this.back, 0, -1));
+            return free;
+        }
+        var body = if (opened >= 0) { g.literal("<tool_call>", opened) } else { -1 };
+        if (wish.json) {
+            this.root = wish.schema;
+            this.strict = wish.strict;
+            let value = g.call(if (wish.schema < 0) { this.objectOf([], [], [], this.anything) } else { this.partOf(wish.schema) }, this.back);
+            this.complete();
+            body = if (body < 0) { value } else { g.fork(value, body) };
+        }
+        if (not inside and not thinks) {
+            return body;
+        }
+        # a call also ends the block, see server/reasoning.lphc
+        let lead = g.fork(body, g.byte(10, g.fork(body, g.byte(10, body))));
+        let thought = if (opened >= 0) {
+            g.until(["</think>", "<tool_call>"], [lead, opened], -1, 0, -1)
+        } else {
+            g.until(["</think>"], [lead], -1, 0, -1)
+        };
+        return if (inside) { thought } else { g.fork(body, g.literal("<think>", thought)) };
+    }
+
+    # --- tool calls ---
+
+    ## What follows <tool_call>, for every tool that may be called.
+    modifier func behindOpen(wish: Wish): int {
+        let g = this.g;
+        let doc = this.doc;
+        var all = -1;
+        var tool = doc.firstOf(doc.member(0, "tools"));
+        while (tool >= 0) {
+            let f = doc.member(tool, "function");
+            let name = doc.textMember(f, "name", "");
+            if (wish.only == "" or wish.only == name) {
+                let given = doc.member(f, "parameters");
+                this.root = given;
+                this.strict = doc.boolMember(f, "strict", false);
+                let end = g.open();
+                this.callEnds.push(end);
+                if (this.xml) {
+                    if (not isTagName(name)) {
+                        throw RequestError("the function name '" + name + "' cannot be written in a call of this model");
+                    }
+                    let body = this.parameters(given);
+                    let head = name + ">\n";
+                    all = this.orElse(all, g.literal(head, g.call(body, g.literal("\n</tool_call>", end))));
+                    if (wish.calls == WATCHED) {
+                        let alone = g.open();
+                        this.bareEnds.push(alone);
+                        this.bare = this.orElse(this.bare, g.literal(head, g.call(body, alone)));
+                    }
+                } else {
+                    let s = argumentsOf(doc, given);
+                    if (s < 0) {
+                        this.refuse("the parameters of a function must be an object", this.strict and doc.kindOf(given) != JSON_NULL);
+                    }
+                    let part = if (s < 0) { this.objectOf([], [], [], this.anything) } else { this.partOf(given) };
+                    let head = "\n{\"name\": " + quoted(name) + ", \"arguments\": ";
+                    all = this.orElse(all, g.literal(head, g.call(part, g.literal("}\n</tool_call>", end))));
+                }
+                this.complete();
+            }
+            tool = doc.nextOf(tool);
+        }
+        return if (this.xml) { g.literal("\n<function=", all) } else { all };
+    }
+
+    func orElse(a: int, b: int): int {
+        return if (a < 0) { b } else { this.g.fork(b, a) };
+    }
+
+    ## The part from the first <parameter= to </function>.
+    modifier func parameters(given: int): int {
+        let g = this.g;
+        let doc = this.doc;
+        let s = argumentsOf(doc, given);
+        if (s < 0) {
+            this.refuse("the parameters of a function must be an object", this.strict and doc.kindOf(given) != JSON_NULL);
+        } else {
+            this.check(s);
+        }
+        let again = g.open();
+        let names: list[string] = this.membersOf(s);
+        var starts: list[int] = [];
+        for (name in names) {
+            if (not isTagName(name)) {
+                throw RequestError("the parameter name '" + name + "' cannot be written in a call of this model");
+            }
+            let value = this.parameter(doc.member(doc.member(s, "properties"), name));
+            starts.push(g.literal("<parameter=" + name + ">\n", g.call(value, g.byte(10, again))));
+        }
+        let other = this.othersOf(s);
+        var more = -1;
+        if (other.0) {
+            let value = g.call(this.parameter(other.1), g.byte(10, again));
+            more = g.literal("<parameter=", this.otherName(names, 0, g.literal(">\n", value)));
+        }
+        let required: list[string] = this.requiredOf(s);
+        let picked = this.pick(names, starts, required, more);
+        let end = g.node(N_REQUIRE, picked.1, g.literal("</function>", this.back), 0);
+        g.aim(again, if (picked.0 < 0) { end } else { g.fork(end, picked.0) });
+        return again;
+    }
+
+    ## The part of one parameter, from behind its tag to </parameter>.
+    modifier func parameter(schema: int): int {
+        let g = this.g;
+        if (schema >= 0 and not isRaw(this.doc, this.root, schema)) {
+            return g.call(this.partOf(schema), g.literal("\n</parameter>", this.back));
+        }
+        var ways: list[int] = [];
+        this.rawWays(schema, edits: ways, 0);
+        if (ways.len() == 0) {
+            throw RequestError("a parameter has no value that can be written in a call of this model");
+        }
+        return this.either(ways);
+    }
+
+    ## The strings that a schema allows, as they are.
+    modifier func rawWays(given: int, edits ways: list[int], depth: int): void {
+        let g = this.g;
+        let doc = this.doc;
+        if (doc.kindOf(given) != JSON_OBJECT) {
+            ways.push(this.rawText(0, -1));
+            return;
+        }
+        let s = resolved(doc, this.root, given);
+        let types = typesOf(doc, s);
+        this.check(s);
+        let all = this.valuesOf(s);
+        if (all.len() > 0) {
+            for (v in all) {
+                if (doc.kindOf(v) == JSON_STRING and hasType(doc, v, types) and not doc.textOf(v).contains("</parameter>")) {
+                    ways.push(g.literal(doc.textOf(v) + "\n</parameter>", this.back));
+                }
+            }
+        } else if (alternativesOf(doc, s) >= 0 and types.len() == 0) {
+            if (depth > MAX_ALTERNATIVES) {
+                throw RequestError("the alternatives in a schema are nested too deeply");
+            }
+            var one = doc.firstOf(alternativesOf(doc, s));
+            while (one >= 0) {
+                if (isRaw(doc, this.root, one)) {
+                    this.rawWays(one, edits: ways, depth + 1);
+                }
+                one = doc.nextOf(one);
+            }
+        } else if (types.len() == 0 or types.contains("string")) {
+            ways.push(this.rawText(this.bound(s, "minLength", 0), this.bound(s, "maxLength", -1)));
+        }
+    }
+
+    func rawText(least: int, most: int): int {
+        let g = this.g;
+        let counting = if (least > 0 and most < 0) { 1099511627776 } else { most };
+        let end = if (least > 0) { g.node(N_LEAST, least, this.back, 0) } else { this.back };
+        return g.until(["\n</parameter>", "</parameter>"], [end, end], -1, least, counting);
+    }
+
+    # --- schemas ---
+
+    ## The part for a schema. It is made later, by `complete`, since schemas may contain themselves.
+    modifier func partOf(schema: int): int {
+        if (this.known.contains(schema)) {
+            return this.parts[this.known.indexOf(schema)];
+        }
+        let n = this.g.open();
+        this.known.push(schema);
+        this.parts.push(n);
+        return n;
+    }
+
+    modifier func complete(): void {
+        while (this.made < this.known.len()) {
+            let n = this.made;
+            this.made = n + 1;
+            this.g.aim(this.parts[n], this.valueOf(this.known[n], 0));
+        }
+    }
+
+    modifier func valueOf(given: int, depth: int): int {
+        let g = this.g;
+        let doc = this.doc;
+        if (doc.kindOf(given) == JSON_FALSE) {
+            throw RequestError("a schema that allows nothing is not supported");
+        }
+        if (doc.kindOf(given) != JSON_OBJECT) {
+            return this.anything;
+        }
+        if (depth > MAX_ALTERNATIVES) {
+            throw RequestError("the alternatives in a schema are nested too deeply");
+        }
+        let s = resolved(doc, this.root, given);
+        if (s != given) {
+            this.checkAlone(given);
+        }
+        this.check(s);
+        let types = typesOf(doc, s);
+        let values = this.valuesOf(s);
+        var ways: list[int] = [];
+        if (values.len() > 0) {
+            for (v in values) {
+                if (hasType(doc, v, types)) {
+                    ways.push(this.exactly(v));
+                }
+            }
+            if (ways.len() == 0) {
+                throw RequestError("no value of an enum in a schema has the type that the schema asks for");
+            }
+            return this.either(ways);
+        }
+        if (alternativesOf(doc, s) >= 0 and types.len() == 0) {
+            var one = doc.firstOf(alternativesOf(doc, s));
+            while (one >= 0) {
+                ways.push(this.valueOf(one, depth + 1));
+                one = doc.nextOf(one);
+            }
+            if (ways.len() == 0) {
+                throw RequestError("anyOf in a schema must not be empty");
+            }
+            return this.either(ways);
+        }
+        for (kind in types) {
+            if (kind == "string") {
+                ways.push(this.stringOf(this.bound(s, "minLength", 0), this.bound(s, "maxLength", -1)));
+            } else if (kind == "integer" or kind == "number") {
+                ways.push(this.number(kind == "number"));
+            } else if (kind == "boolean") {
+                ways.push(this.word("true"));
+                ways.push(this.word("false"));
+            } else if (kind == "null") {
+                ways.push(this.word("null"));
+            } else if (kind == "array") {
+                ways.push(this.array(s));
+            } else if (kind == "object") {
+                ways.push(this.object(s));
+            } else {
+                this.refuse("the type '" + kind + "' is not known", this.strict);
+                return this.anything;
+            }
+        }
+        return if (ways.len() == 0) { this.anything } else { this.either(ways) };
+    }
+
+    ## The values that `const` or `enum` lists.
+    func valuesOf(s: int): list[int] {
+        let doc = this.doc;
+        var out: list[int] = [];
+        let only = doc.member(s, "const");
+        if (only >= 0) {
+            out.push(only);
+        } else if (doc.kindOf(doc.member(s, "enum")) == JSON_ARRAY) {
+            var one = doc.firstOf(doc.member(s, "enum"));
+            while (one >= 0) {
+                out.push(one);
+                one = doc.nextOf(one);
+            }
+        }
+        return out;
+    }
+
+    ## The part for one value. Its members may come in any order.
+    func exactly(v: int): int {
+        let doc = this.doc;
+        let kind = doc.kindOf(v);
+        var parts: list[int] = [];
+        var one = doc.firstOf(v);
+        if (kind == JSON_ARRAY) {
+            while (one >= 0) {
+                parts.push(this.exactly(one));
+                one = doc.nextOf(one);
+            }
+            return this.arrayOf(parts, this.anything, parts.len(), parts.len());
+        }
+        if (kind == JSON_OBJECT and doc.sizeOf(v) <= MAX_TRACKED) {
+            var names: list[string] = [];
+            while (one >= 0) {
+                names.push(doc.textOf(one));
+                one = doc.nextOf(one);
+                parts.push(this.exactly(one));
+                one = doc.nextOf(one);
+            }
+            return this.objectOf(names, parts, names, -1);
+        }
+        return this.word(jsonText(doc, v));
+    }
+
+    func bound(s: int, name: string, otherwise: int): int {
+        let n = this.doc.intMember(s, name, otherwise);
+        if (this.doc.hasValue(s, name) and n < 0) {
+            throw RequestError(name + " in a schema must not be negative");
+        }
+        return n;
+    }
+
+    func refuse(why: string, really: bool): void {
+        if (really) {
+            throw RequestError("strict schema: " + why);
+        }
+    }
+
+    ## Refuse keywords of a strict schema that would be passed over.
+    func check(s: int): void {
+        if (not this.strict) {
+            return;
+        }
+        let doc = this.doc;
+        var key = doc.firstOf(s);
+        while (key >= 0) {
+            let name = doc.textOf(key);
+            let known = ["type", "enum", "const", "properties", "required", "additionalProperties", "items", "prefixItems",
+                "minItems", "maxItems", "minLength", "maxLength", "anyOf", "oneOf", "nullable"];
+            if (not known.contains(name) and not isNote(name)) {
+                throw RequestError("strict schema: the keyword '" + name + "' is not supported");
+            }
+            key = doc.nextOf(doc.nextOf(key));
+        }
+        if (alternativesOf(doc, s) >= 0 and (typesOf(doc, s).len() > 0 or this.valuesOf(s).len() > 0)) {
+            throw RequestError("strict schema: anyOf beside other keywords is not supported");
+        }
+    }
+
+    ## Beside $ref or an allOf of one.
+    func checkAlone(s: int): void {
+        let doc = this.doc;
+        var key = doc.firstOf(s);
+        while (key >= 0 and this.strict) {
+            let name = doc.textOf(key);
+            if (name != "$ref" and name != "allOf" and not isNote(name)) {
+                throw RequestError("strict schema: the keyword '" + name + "' beside $ref or allOf is not supported");
+            }
+            key = doc.nextOf(doc.nextOf(key));
+        }
+    }
+
+    func either(ways: list[int]): int {
+        var n = ways[0];
+        var i = 1;
+        while (i < ways.len()) {
+            # the long way is the second one, which the matcher follows without a call
+            n = this.g.fork(ways[i], n);
+            i = i + 1;
+        }
+        return n;
+    }
+
+    func word(text: string): int {
+        return this.g.literal(text, this.back);
+    }
+
+    func number(fraction: bool): int {
+        let g = this.g;
+        var end = this.back;
+        if (fraction) {
+            # two digits keep the exponent, and 17 a fraction, within what a double holds
+            let power = g.oneOf([48, 57], [], g.fork(this.back, g.oneOf([48, 57], [], this.back)));
+            let exponent = g.oneOf([69, 69, 101, 101], [], g.fork(power, g.oneOf([43, 43, 45, 45], [], power)));
+            var digits = g.fork(this.back, exponent);
+            var i = 0;
+            while (i < 16) {
+                digits = g.fork(g.fork(this.back, exponent), g.oneOf([48, 57], [], digits));
+                i = i + 1;
+            }
+            end = g.fork(g.fork(this.back, exponent), g.byte(46, g.oneOf([48, 57], [], digits)));
+        }
+        let more = g.open();
+        g.aim(more, g.fork(end, g.oneOf([48, 57], [], more)));
+        let whole = g.fork(g.byte(48, end), g.oneOf([49, 57], [], more));
+        return g.fork(whole, g.byte(45, whole));
+    }
+
+    ## A string of so many characters; `most` < 0: of any length.
+    func stringOf(least: int, most: int): int {
+        let g = this.g;
+        if (most >= 0 and least > most) {
+            throw RequestError("minLength in a schema is more than maxLength");
+        }
+        let again = g.open();
+        let counting = least > 0 or most >= 0;
+        let next = if (counting) { g.node(N_ADD, 1, again, 0) } else { again };
+        let hex = [48, 57, 65, 70, 97, 102];
+        let two = g.oneOf(hex, [], g.oneOf(hex, [], next));
+        # half of a pair needs the other half
+        let low = g.literal("\\u", g.oneOf([68, 68, 100, 100], [], g.oneOf([67, 70, 99, 102], [], two)));
+        let high = g.oneOf([56, 57, 65, 66, 97, 98], [], g.oneOf(hex, [], g.oneOf(hex, [], low)));
+        let d = g.oneOf([68, 68, 100, 100], [], g.fork(g.oneOf([48, 55], [], two), high));
+        let code = g.byte(117, g.fork(d, g.oneOf([48, 57, 65, 67, 69, 70, 97, 99, 101, 102], [], g.oneOf(hex, [], two))));
+        let escape = g.byte(92, g.fork(code, g.oneOf([34, 34, 47, 47, 92, 92, 98, 98, 102, 102, 110, 110, 114, 114, 116, 116], [], next)));
+        var one = g.fork(g.fork(g.oneOf([32, 127], [34, 92], next), g.wide(next)), escape);
+        if (most >= 0) {
+            one = g.node(N_MOST, most - 1, one, 0);
+        }
+        var end = g.byte(34, this.back);
+        if (least > 0) {
+            end = g.node(N_LEAST, least, end, 0);
+        }
+        g.aim(again, g.fork(end, one));
+        return g.byte(34, again);
+    }
+
+    modifier func array(s: int): int {
+        let doc = this.doc;
+        var first: list[int] = [];
+        var rest = this.anything;
+        var most = this.bound(s, "maxItems", -1);
+        let items = doc.member(s, "items");
+        let listed = if (doc.kindOf(items) == JSON_ARRAY) { items } else { doc.member(s, "prefixItems") };
+        if (doc.kindOf(listed) == JSON_ARRAY) {
+            var one = doc.firstOf(listed);
+            while (one >= 0) {
+                first.push(this.partOf(one));
+                one = doc.nextOf(one);
+            }
+        }
+        if (doc.kindOf(items) == JSON_OBJECT) {
+            rest = this.partOf(items);
+        } else if (doc.kindOf(items) == JSON_FALSE and (most < 0 or most > first.len())) {
+            most = first.len();
+        }
+        return this.arrayOf(first, rest, this.bound(s, "minItems", 0), most);
+    }
+
+    func arrayOf(first: list[int], rest: int, least: int, most: int): int {
+        let g = this.g;
+        if (most >= 0 and least > most) {
+            throw RequestError("minItems in a schema is more than an array can have");
+        }
+        let close = g.byte(93, this.back);
+        let end = if (least > 0) { g.node(N_LEAST, least, close, 0) } else { close };
+        if (most == 0) {
+            return g.byte(91, end);
+        }
+        let after = g.open();
+        let counting = least > 0 or most >= 0 or first.len() > 0;
+        let next = if (counting) { g.node(N_ADD, 1, after, 0) } else { after };
+        var item = g.call(rest, next);
+        if (first.len() > 0) {
+            var m = g.node(N_MEMBER, -1, item, -1);
+            var i = first.len() - 1;
+            while (i >= 0) {
+                m = g.node(N_MEMBER, m, g.call(first[i], next), i);
+                i = i - 1;
+            }
+            item = g.node(N_ITEM, m, 0, 0);
+        }
+        var comma = g.byte(44, g.call(this.space, item));
+        if (most >= 0) {
+            comma = g.node(N_MOST, most - 1, comma, 0);
+        }
+        # no space before an end that cannot come yet: nothing could follow it
+        let last = g.call(this.space, close);
+        g.aim(after, g.fork(comma, if (least > 0) { g.node(N_LEAST, least, last, 0) } else { last }));
+        return g.byte(91, g.call(this.space, g.fork(end, item)));
+    }
+
+    modifier func object(s: int): int {
+        let doc = this.doc;
+        let names: list[string] = this.membersOf(s);
+        var values: list[int] = [];
+        for (name in names) {
+            let v = doc.member(doc.member(s, "properties"), name);
+            values.push(if (v < 0) { this.anything } else { this.partOf(v) });
+        }
+        let other = this.othersOf(s);
+        let rest = if (not other.0) { -1 } else if (other.1 < 0) { this.anything } else { this.partOf(other.1) };
+        let required: list[string] = this.requiredOf(s);
+        return this.objectOf(names, values, required, rest);
+    }
+
+    ## The members that a schema names, those that must be there first.
+    func membersOf(s: int): list[string] {
+        let doc = this.doc;
+        var names: list[string] = this.requiredOf(s);
+        let all = doc.member(s, "properties");
+        for (name in names) {
+            if (doc.member(all, name) < 0) {
+                this.refuse("'" + name + "' is required but not in properties", this.strict);
+            }
+        }
+        var key = if (doc.kindOf(all) == JSON_OBJECT) { doc.firstOf(all) } else { -1 };
+        while (key >= 0) {
+            let v = doc.nextOf(key);
+            if (not names.contains(doc.textOf(key)) and doc.kindOf(v) != JSON_FALSE) {
+                names.push(doc.textOf(key));
+            }
+            key = doc.nextOf(v);
+        }
+        return names;
+    }
+
+    func requiredOf(s: int): list[string] {
+        let doc = this.doc;
+        var out: list[string] = [];
+        let given = doc.member(s, "required");
+        var one = if (doc.kindOf(given) == JSON_ARRAY) { doc.firstOf(given) } else { -1 };
+        while (one >= 0) {
+            if (not out.contains(doc.textOf(one))) {
+                out.push(doc.textOf(one));
+            }
+            one = doc.nextOf(one);
+        }
+        if (out.len() > MAX_TRACKED) {
+            throw RequestError(i"a schema may require at most {$ MAX_TRACKED $} members");
+        }
+        return out;
+    }
+
+    ## Whether an object may have members that `properties` does not name, and their schema or -1. Without a word about
+    ## them they are allowed only when none are named: models invent them otherwise.
+    func othersOf(s: int): (bool, int) {
+        let doc = this.doc;
+        let given = doc.member(s, "additionalProperties");
+        if (given < 0) {
+            return (doc.member(s, "properties") < 0, -1);
+        }
+        return (doc.kindOf(given) != JSON_FALSE, if (doc.kindOf(given) == JSON_OBJECT) { given } else { -1 });
+    }
+
+    ## Where each member not seen yet can begin, or -1 if there are none; and the bits of those required.
+    func pick(names: list[string], starts: list[int], required: list[string], more: int): (int, int) {
+        let g = this.g;
+        var first = -1;
+        var needed = 0;
+        var i = names.len() - 1;
+        while (i >= 0) {
+            # required ones come first, so those without a bit may be left out; they could only be there twice
+            let bit = if (i < MAX_TRACKED) { 1 << i } else { 0 };
+            first = g.node(N_MEMBER, first, starts[i], bit);
+            if (required.contains(names[i])) {
+                needed = needed | bit;
+            }
+            i = i - 1;
+        }
+        let all = if (first >= 0) { g.node(N_PICK, first, 0, 0) } else { -1 };
+        return (if (more < 0) { all } else { this.orElse(all, more) }, needed);
+    }
+
+    ## `rest`: the part for the values of other members, or -1 when there may be none.
+    func objectOf(names: list[string], values: list[int], required: list[string], rest: int): int {
+        let g = this.g;
+        let after = g.open();
+        var starts: list[int] = [];
+        var i = 0;
+        while (i < names.len()) {
+            starts.push(g.literal(quoted(names[i]), this.behindName(values[i], after)));
+            i = i + 1;
+        }
+        var more = -1;
+        if (rest >= 0) {
+            more = g.byte(34, this.otherKey(quotedEach(names), 1, this.behindName(rest, after)));
+        }
+        let picked = this.pick(names, starts, required, more);
+        let end = g.node(N_REQUIRE, picked.1, g.byte(125, this.back), 0);
+        if (picked.0 < 0) {
+            return g.byte(123, g.call(this.space, end));
+        }
+        var comma = g.byte(44, g.call(this.space, picked.0));
+        if (rest < 0 and names.len() <= MAX_TRACKED) {
+            comma = g.node(N_LEFT, (1 << names.len()) - 1, comma, 0);
+        }
+        let last = g.node(N_REQUIRE, picked.1, g.call(this.space, g.byte(125, this.back)), 0);
+        g.aim(after, g.fork(comma, last));
+        return g.byte(123, g.call(this.space, g.fork(end, picked.0)));
+    }
+
+    func behindName(value: int, after: int): int {
+        let g = this.g;
+        let v = g.call(value, after);
+        return g.byte(58, g.fork(v, g.byte(32, v)));
+    }
+
+    ## The rest of a key, its closing quote too, that is none of `names`. Those are written as JSON and have the first
+    ## `depth` bytes in common with what was read. Keys are only written in that one way, or a name could hide.
+    func otherKey(names: list[string], depth: int, next: int): int {
+        let g = this.g;
+        if (depth > MAX_NAME) {
+            throw RequestError("a name in a schema is too long");
+        }
+        let again = g.open();
+        let escape = g.byte(92, g.oneOf([34, 34, 92, 92, 98, 98, 102, 102, 110, 110, 114, 114, 116, 116], [], again));
+        g.aim(again, g.fork(g.byte(34, next), g.fork(escape, g.fork(g.oneOf([32, 127], [34, 92], again), g.wide(again)))));
+        let taken = bytesAt(names, depth);
+        if (taken.len() == 0) {
+            return again;
+        }
+        var n = g.oneOf([32, 127], joined(taken, [34, 92]), again);
+        if (not taken.contains(34)) {
+            n = g.fork(n, g.byte(34, next));
+        }
+        if (not taken.contains(92)) {
+            n = g.fork(n, escape);
+        }
+        if (not isWide(taken)) {
+            n = g.fork(n, g.wide(again));
+        }
+        for (c in taken) {
+            # behind the quote that ends a name there is no other key
+            if (c != 34) {
+                n = g.fork(n, g.byte(c, this.otherKey(those(names, depth, c), depth + 1, next)));
+            }
+        }
+        return n;
+    }
+
+    ## The rest of a parameter's name that is none of `names`.
+    func otherName(names: list[string], depth: int, next: int): int {
+        let g = this.g;
+        if (depth > MAX_NAME) {
+            throw RequestError("a name in a schema is too long");
+        }
+        let letters = [45, 46, 48, 57, 65, 90, 95, 95, 97, 122];
+        let again = g.open();
+        let more = g.oneOf(letters, [], again);
+        g.aim(again, g.fork(next, more));
+        let taken = bytesAt(names, depth);
+        var n = g.oneOf(letters, taken, again);
+        var ended = depth == 0;
+        for (name in names) {
+            ended = ended or name.byteLength() == depth;
+        }
+        if (not ended) {
+            n = g.fork(n, next);
+        }
+        for (c in taken) {
+            n = g.fork(n, g.byte(c, this.otherName(those(names, depth, c), depth + 1, next)));
+        }
+        return n;
+    }
+}
+
+# --- text ---
+
+## Whether a keyword only describes; so does `format`, as JSON Schema has it.
+func isNote(name: string): bool {
+    return name.startsWith("x-") or ["title", "description", "default", "example", "examples", "deprecated", "readOnly",
+        "writeOnly", "format", "strict", "$schema", "$id", "$comment", "$defs", "definitions"].contains(name);
+}
+
+## Whether the tags of XML calls can hold a name.
+func isTagName(name: string): bool {
+    return name == name.trim() and name != "" and not name.contains(">") and not name.contains("\n");
+}
+
+func jsonText(doc: JsonDoc, v: int): string {
+    let w = Writer();
+    writeJson(doc, v, w);
+    let text = sys.stringLoad(w.bytesAt(), w.size());
+    w.release();
+    return text;
+}
+
+func quoted(text: string): string {
+    let w = Writer();
+    w.quote(text);
+    let out = sys.stringLoad(w.bytesAt(), w.size());
+    w.release();
+    return out;
+}
+
+func quotedEach(names: list[string]): list[string] {
+    var out: list[string] = [];
+    for (name in names) {
+        out.push(quoted(name));
+    }
+    return out;
+}
+
+## The bytes that `names` have at a place.
+func bytesAt(names: list[string], at: int): list[int] {
+    var out: list[int] = [];
+    for (name in names) {
+        if (at < name.byteLength() and not out.contains(name.byteAt(at) as int)) {
+            out.push(name.byteAt(at) as int);
+        }
+    }
+    return out;
+}
+
+## Those of `names` that go on behind the byte `c` at a place.
+func those(names: list[string], at: int, c: int): list[string] {
+    var out: list[string] = [];
+    for (name in names) {
+        if (at < name.byteLength() and (name.byteAt(at) as int) == c) {
+            out.push(name);
+        }
+    }
+    return out;
+}
+
+func joined(a: list[int], b: list[int]): list[int] {
+    var out: list[int] = [];
+    for (v in a) {
+        out.push(v);
+    }
+    for (v in b) {
+        out.push(v);
+    }
+    return out;
+}
+
+func isWide(bytes: list[int]): bool {
+    for (c in bytes) {
+        if (c > 127) {
+            return true;
+        }
+    }
+    return false;
+}

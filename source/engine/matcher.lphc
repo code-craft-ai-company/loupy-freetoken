@@ -1,0 +1,330 @@
+@mode(host.native)
+
+# Follows an answer through a Grammar. A state is the set of all places where the answer may be; where a byte leads from
+# a state is found out once and then looked up, so that trying the whole vocabulary costs little more than reading it.
+
+import platform.sys as sys;
+from engine.grammar import (Grammar, GrammarError, N_ADD, N_BYTE, N_CALL, N_FORK, N_ITEM, N_JUMP, N_LEAST, N_LEFT,
+    N_MOST, N_PICK, N_REQUIRE, N_RETURN, N_SET);
+from utils.table import (Table);
+
+## The state that no byte leads out of: what was read is not allowed.
+pub const DEAD: int = 0;
+
+const SLOTS: int = 65536;
+# of a place: its node, its `seen`, its frame
+const PLACE: int = 3;
+# of a frame: where its N_RETURN goes, the `seen` there, the frame there, the next one in its slot
+const FRAME: int = 4;
+# of a state: its first place, how many, whether the answer may end, its `bytes` block, the next one in its slot
+const STATE: int = 5;
+# the states that `bytes` are known from, 1024 bytes each, come in blocks of so many
+const BLOCK: int = 256;
+## So many steps without a byte mean a grammar that explodes.
+const MAX_STEPS: int = 200000;
+
+pub class Matcher {
+    let grammar: Grammar;
+    ## Forget what was looked up when there are more states than this.
+    let most: int;
+    let places: Table = Table();
+    let frames: Table = Table();
+    let states: Table = Table();
+    let blocks: Table = Table();
+    let frameSlots: int;
+    let stateSlots: int;
+    # the state that is being made
+    let fresh: Table = Table();
+    var ends: bool = false;
+    var steps: int = 0;
+    ## Where the answer is.
+    pub var now: int = 0;
+
+    new(grammar: Grammar, most: int) {
+        this.grammar = grammar;
+        this.most = most;
+        this.frameSlots = sys.pagesAlloc(8 * SLOTS);
+        this.stateSlots = sys.pagesAlloc(8 * SLOTS);
+    }
+
+    pub modifier func begin(): void {
+        # the state without places, DEAD
+        this.intern();
+        this.visit(this.grammar.start(), 0, -1);
+        this.now = this.intern();
+    }
+
+    pub func release(): void {
+        this.places.release();
+        this.frames.release();
+        this.states.release();
+        this.dropBlocks();
+        this.blocks.release();
+        this.fresh.release();
+        sys.pagesFree(this.frameSlots, 8 * SLOTS);
+        sys.pagesFree(this.stateSlots, 8 * SLOTS);
+    }
+
+    func dropBlocks(): void {
+        var i = 0;
+        while (i < this.blocks.size()) {
+            sys.pagesFree(this.blocks.get(i), 1024 * BLOCK);
+            i = i + 1;
+        }
+        this.blocks.cut(0);
+    }
+
+    ## Whether the answer may end in a state.
+    pub func mayEnd(state: int): bool {
+        return this.states.get(STATE * state + 2) == 1;
+    }
+
+    ## Whether it must, since nothing can follow.
+    pub func mustEnd(state: int): bool {
+        return this.states.get(STATE * state + 1) == 0;
+    }
+
+    ## The state behind one more byte.
+    pub modifier func step(state: int, byte: int): int {
+        let at = this.states.get(STATE * state + 3) + 4 * byte;
+        let known = sys.getU32(at);
+        if (known > 0) {
+            return known - 1;
+        }
+        let first = this.states.get(STATE * state);
+        let end = first + PLACE * this.states.get(STATE * state + 1);
+        let g = this.grammar;
+        var p = first;
+        while (p < end) {
+            let node = this.places.get(p);
+            if (if (g.kind(node) == N_BYTE) { g.a(node) == byte } else { g.holds(g.a(node), byte) }) {
+                this.visit(g.b(node), this.places.get(p + 1), this.places.get(p + 2));
+            }
+            p = p + PLACE;
+        }
+        let to = this.intern();
+        sys.putU32(at, to + 1);
+        return to;
+    }
+
+
+    ## Go on to a state, which becomes the present one.
+    pub modifier func enter(state: int): void {
+        this.now = state;
+        if (this.states.size() / STATE > this.most) {
+            this.forget();
+        }
+    }
+
+    ## Keep the present state only.
+    modifier func forget(): void {
+        let first = this.states.get(STATE * this.now);
+        let count = this.states.get(STATE * this.now + 1);
+        let ends = this.mayEnd(this.now);
+        let kept = Table();
+        let old = Table();
+        var i = 0;
+        while (i < PLACE * count) {
+            kept.push(this.places.get(first + i));
+            i = i + 1;
+        }
+        i = 0;
+        while (i < this.frames.size()) {
+            old.push(this.frames.get(i));
+            i = i + 1;
+        }
+        this.places.cut(0);
+        this.frames.cut(0);
+        this.states.cut(0);
+        this.dropBlocks();
+        sys.bytesZero(this.frameSlots, 8 * SLOTS);
+        sys.bytesZero(this.stateSlots, 8 * SLOTS);
+        this.intern();
+        i = 0;
+        while (i < PLACE * count) {
+            this.fresh.push(kept.get(i));
+            this.fresh.push(kept.get(i + 1));
+            this.fresh.push(this.copied(old, kept.get(i + 2)));
+            i = i + PLACE;
+        }
+        this.ends = ends;
+        this.now = this.intern();
+        kept.release();
+        old.release();
+    }
+
+    ## A frame of before, and those around it, among the new ones.
+    func copied(old: Table, frame: int): int {
+        # from the outermost one in: frames may nest deeper than calls should
+        var chain: list[int] = [];
+        var f = frame;
+        while (f >= 0) {
+            chain.push(f);
+            f = old.get(FRAME * f + 2);
+        }
+        var made = -1;
+        var i = chain.len() - 1;
+        while (i >= 0) {
+            made = this.frame(old.get(FRAME * chain[i]), old.get(FRAME * chain[i] + 1), made);
+            i = i - 1;
+        }
+        return made;
+    }
+
+    ## The frame with these fields. Equal ones are the same, so that equal places can be told.
+    func frame(next: int, seen: int, outer: int): int {
+        let slot = this.frameSlots + 8 * (mixed(mixed(next, seen), outer) % SLOTS);
+        var f = sys.getI64(slot) - 1;
+        while (f >= 0) {
+            let at = FRAME * f;
+            if (this.frames.get(at) == next and this.frames.get(at + 1) == seen and this.frames.get(at + 2) == outer) {
+                return f;
+            }
+            f = this.frames.get(at + 3) - 1;
+        }
+        f = this.frames.size() / FRAME;
+        this.frames.push(next);
+        this.frames.push(seen);
+        this.frames.push(outer);
+        this.frames.push(sys.getI64(slot));
+        sys.putI64(slot, f + 1);
+        return f;
+    }
+
+    ## Add to `fresh` every node that reads a byte and is reached from `node` without one.
+    modifier func visit(start: int, had: int, around: int): void {
+        let g = this.grammar;
+        var node = start;
+        var seen = had;
+        var frame = around;
+        while (true) {
+            this.steps = this.steps + 1;
+            if (this.steps > MAX_STEPS) {
+                throw GrammarError("the schemas allow too many ways to read an answer");
+            }
+            let kind = g.kind(node);
+            if (kind == N_BYTE or kind == N_SET) {
+                this.add(node, seen, frame);
+                return;
+            }
+            if (kind == N_FORK) {
+                this.visit(g.a(node), seen, frame);
+                node = g.b(node);
+            } else if (kind == N_JUMP) {
+                node = g.a(node);
+            } else if (kind == N_CALL) {
+                frame = this.frame(g.b(node), seen, frame);
+                seen = 0;
+                node = g.a(node);
+            } else if (kind == N_RETURN) {
+                if (frame < 0) {
+                    this.ends = true;
+                    return;
+                }
+                let at = FRAME * frame;
+                node = this.frames.get(at);
+                seen = this.frames.get(at + 1);
+                frame = this.frames.get(at + 2);
+            } else if (kind == N_PICK) {
+                var m = g.a(node);
+                while (m >= 0) {
+                    if ((seen & g.c(m)) == 0) {
+                        this.visit(g.b(m), seen | g.c(m), frame);
+                    }
+                    m = g.a(m);
+                }
+                return;
+            } else if (kind == N_ITEM) {
+                var m = g.a(node);
+                while (m >= 0 and g.c(m) != seen and g.c(m) >= 0) {
+                    m = g.a(m);
+                }
+                if (m < 0) {
+                    return;
+                }
+                node = g.b(m);
+            } else {
+                let n = g.a(node);
+                if (kind == N_REQUIRE and (seen & n) != n or kind == N_LEFT and (seen & n) == n
+                    or kind == N_LEAST and seen < n or kind == N_MOST and seen > n) {
+                    return;
+                }
+                if (kind == N_ADD) {
+                    seen = seen + n;
+                }
+                node = g.b(node);
+            }
+        }
+    }
+
+    func add(node: int, seen: int, frame: int): void {
+        var i = 0;
+        while (i < this.fresh.size()) {
+            if (this.fresh.get(i) == node and this.fresh.get(i + 1) == seen and this.fresh.get(i + 2) == frame) {
+                return;
+            }
+            i = i + PLACE;
+        }
+        this.fresh.push(node);
+        this.fresh.push(seen);
+        this.fresh.push(frame);
+    }
+
+    ## The state of the places in `fresh`, which is empty afterwards.
+    modifier func intern(): int {
+        let n = this.fresh.size();
+        let ends = if (this.ends) { 1 } else { 0 };
+        var hash = ends;
+        var i = 0;
+        while (i < n) {
+            hash = mixed(hash, this.fresh.get(i));
+            i = i + 1;
+        }
+        let slot = this.stateSlots + 8 * (hash % SLOTS);
+        var s = sys.getI64(slot) - 1;
+        while (s >= 0 and not this.isFresh(s, n, ends)) {
+            s = this.states.get(STATE * s + 4) - 1;
+        }
+        if (s < 0) {
+            s = this.states.size() / STATE;
+            if (s % BLOCK == 0) {
+                this.blocks.push(sys.pagesAlloc(1024 * BLOCK));
+            }
+            this.states.push(this.places.size());
+            this.states.push(n / PLACE);
+            this.states.push(ends);
+            this.states.push(this.blocks.get(s / BLOCK) + 1024 * (s % BLOCK));
+            this.states.push(sys.getI64(slot));
+            sys.putI64(slot, s + 1);
+            i = 0;
+            while (i < n) {
+                this.places.push(this.fresh.get(i));
+                i = i + 1;
+            }
+        }
+        this.fresh.cut(0);
+        this.ends = false;
+        this.steps = 0;
+        return s;
+    }
+
+    func isFresh(s: int, n: int, ends: int): bool {
+        if (this.states.get(STATE * s + 1) != n / PLACE or this.states.get(STATE * s + 2) != ends) {
+            return false;
+        }
+        let first = this.states.get(STATE * s);
+        var i = 0;
+        while (i < n) {
+            if (this.places.get(first + i) != this.fresh.get(i)) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+}
+
+func mixed(hash: int, v: int): int {
+    # the remainders keep the products within 64 bits
+    return (hash * 1000003 + (v & 4294967295) * 31 + ((v >> 32) & 2147483647)) % 1000000000039;
+}

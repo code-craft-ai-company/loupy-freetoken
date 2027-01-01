@@ -7,9 +7,12 @@
 import platform.sys as sys;
 import system.time as clock;
 from engine.engine import (ClientGone, Engine, RequestError);
+from engine.grammar import (Grammar, GrammarError);
+from engine.guard import (Guard, TokenOrder);
 from engine.sample import (SamplingParams);
 from models.model_files import (ModelFiles);
 from server.answer import (Answer);
+from server.constraint import (Wish, grammarFor, readWish);
 from server.http import (HttpError, HttpRequest, sendBytes, sendJson);
 from server.messages_answer import (MessagesAnswer);
 from server.messages_request import (writeChatRequest);
@@ -26,6 +29,9 @@ from utils.writer import (Writer);
 ## Seconds that a client may stay silent, or not read its answer.
 const CLIENT_SECONDS: int = 10;
 
+## The states of a grammar that are kept, 1 KiB each and more.
+const MAX_STATES: int = 16384;
+
 # the shapes of an answer
 const COMPLETION: int = 0;
 const CHAT: int = 1;
@@ -38,6 +44,7 @@ pub class ApiServer {
     let directory: string;
     let chatTemplate: ChatTemplate;
     let defaults: SamplingDefaults;
+    let order: TokenOrder;
     var served: int = 0;
     ## Whether the running request is one of Anthropic's, and whether its events have begun: errors differ.
     var messages: bool = false;
@@ -46,6 +53,7 @@ pub class ApiServer {
     new(engine: Engine, tokenizer: Tokenizer, chat: ChatTemplate, files: ModelFiles, name: string) {
         this.engine = engine;
         this.tokenizer = tokenizer;
+        this.order = TokenOrder(tokenizer, engine.config.vocab);
         this.directory = files.path;
         this.name = name;
         this.chatTemplate = chat;
@@ -85,6 +93,8 @@ pub class ApiServer {
         } catch (JsonError as e) {
             this.fail(fd, 400, e.message);
         } catch (RequestError as e) {
+            this.fail(fd, 400, e.message);
+        } catch (GrammarError as e) {
             this.fail(fd, 400, e.message);
         } catch (ChatError as e) {
             this.fail(fd, 400, e.message);
@@ -223,12 +233,30 @@ pub class ApiServer {
         let format = if (this.chatTemplate.callsInXml()) { TOOL_FORMAT_XML } else { TOOL_FORMAT_JSON };
         let calls = ToolCalls(format, doc, doc.member(0, "tools"));
         let inside = shape != COMPLETION and prompt.trimEnd().endsWith("<think>");
+        let wish: Wish = readWish(doc, tools);
+        # a model that reasons may begin with that, unless the prompt has a block that is closed
+        let thinks = shape != COMPLETION and not prompt.trimEnd().endsWith("</think>") and this.chatTemplate.usesThinking();
+        var guards: list[Guard] = [];
+        if (wish.some()) {
+            let grammar: Grammar = grammarFor(doc, wish, tools, format, inside, thinks);
+            guards.push(Guard(this.order, grammar, this.engine.config.stopTokens, MAX_STATES));
+            safe {
+                calls.strict = true;
+            }
+        }
         let client = Client(fd);
-        let answer: Answer = answerOf(shape, client, doc, this.served, inside, tools, calls);
+        let answer: Answer = answerOf(shape, client, doc, this.served, inside, tools, calls, wish.some());
         var reason = "stop";
         try {
             safe {
+                for (one in guards) {
+                    let guard: Guard = one;
+                    guard.begin();
+                }
                 this.engine.start(ids, params, client);
+                for (guard in guards) {
+                    this.engine.restrict(guard);
+                }
                 this.streaming = answer.stream;
                 answer.begin(this.engine);
                 while (not text.stopped) {
@@ -244,6 +272,9 @@ pub class ApiServer {
             }
         } finally {
             safe {
+                for (guard in guards) {
+                    guard.release();
+                }
                 text.release();
                 answer.release();
             }
@@ -301,9 +332,10 @@ func seconds(): int {
     return clock.realtimeNs() / 1000000000;
 }
 
-func answerOf(shape: int, client: Client, doc: JsonDoc, number: int, inside: bool, tools: bool, calls: ToolCalls): Answer {
+func answerOf(shape: int, client: Client, doc: JsonDoc, number: int, inside: bool, tools: bool, calls: ToolCalls,
+    strict: bool): Answer {
     if (shape == MESSAGES) {
-        return MessagesAnswer(client, doc, number, inside, tools, calls);
+        return MessagesAnswer(client, doc, number, inside, tools, calls, strict);
     }
-    return OpenAiAnswer(client, doc, number, shape == CHAT, inside, tools, calls);
+    return OpenAiAnswer(client, doc, number, shape == CHAT, inside, tools, calls, strict);
 }

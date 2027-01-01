@@ -14,6 +14,7 @@ request at a time.** FreeToken's GPU backends and its other model families are n
 - The KV pages of earlier requests are reused when a prompt begins the same way.
 - A server for OpenAI's protocol (`/v1/chat/completions`, `/v1/completions`, `/v1/models`) and for Anthropic's
   (`/v1/messages`), streamed or not, with tool calls. Claude Code runs on it.
+- Tool calls that must be made, and answers that must be JSON of a schema: the model cannot write anything else.
 - What is not supported is refused with a message, not ignored.
 
 ## Building
@@ -104,6 +105,22 @@ Anthropic's Messages API is there as well, for clients with the base URL `http:/
 ```bash
 curl http://127.0.0.1:1919/v1/messages -d '{"max_tokens": 200, "messages": [{"role": "user", "content": "Hello"}]}'
 ```
+
+### Calls and JSON that must fit
+
+With `"tool_choice": "required"`, or a function that it names, the answer is a call whose arguments fit the schema of
+the function. Functions with `"strict": true` are held to their schemas whenever they are called. `response_format` asks
+for JSON:
+
+```bash
+curl http://127.0.0.1:1919/v1/chat/completions -d '{"messages": [{"role": "user", "content": "Name a river and its length in km, as JSON."}],
+  "response_format": {"type": "json_schema", "json_schema": {"strict": true, "schema": {"type": "object",
+    "properties": {"name": {"type": "string"}, "km": {"type": "integer"}}, "required": ["name", "km"], "additionalProperties": false}}}}'
+```
+
+In Anthropic's protocol these are `tool_choice` `any` and `tool`, `strict`, and `output_config.format`. The model is not
+told about the schema of an answer, so say in the prompt what you want. An answer that `max_tokens` ends is incomplete.
+[docs/porting-status.md](docs/porting-status.md#answers-that-must-fit) lists the keywords of schemas that are supported.
 
 ### Use it with Claude Code
 
@@ -278,6 +295,12 @@ So does this one, but for `partial-json-parser`:
 
 ```bash
 python3 tests/parity/messages.py FREETOKEN_CHECKOUT
+```
+
+This one needs `jsonschema`, and of the model only its tokenizer. It makes random schemas and lets noise choose the tokens:
+
+```bash
+python3 tests/parity/constrained.py QWEN3_DIR
 ```
 
 ## License

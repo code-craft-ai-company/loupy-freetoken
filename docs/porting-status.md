@@ -46,8 +46,9 @@ objects as arguments, and a loop of six turns in which it read, corrected and te
 of 4,500 and of 13,000 tokens it found three planted functions, at the start, in the middle and at the end, and edited one.
 
 - `tool_choice` may be `none`, `auto`, or a function, which is then the only one that the model is told about.
-  `required` is accepted and works as `auto`, as upstream: nothing forces the model to make a call.
-- The arguments are not checked against the schema. A call of a function that is not in `tools` is passed on.
+  `required` and a function force a call, which upstream does not do: see "Answers that must fit".
+- With `auto`, unless a function is `strict`, the arguments are not checked against the schema, and a call of a function
+  that is not in `tools` is passed on.
 - An answer that `max_tokens` or a stop string ends inside a call still has valid JSON as its arguments, but they may be
   incomplete. After `max_tokens` the `finish_reason` is then `length`.
 - Unlike upstream, streamed and whole answers go through the same parser, a block that is no call is returned as text,
@@ -61,10 +62,10 @@ A request becomes the chat request that says the same, so both protocols share t
 `tests/parity/messages.py` compares that step with upstream's for random conversations.
 
 - Text, thinking, tool calls and their results are understood. `redacted_thinking` is skipped. Images, documents, tools
-  of Anthropic's own such as `web_search`, `mcp_servers` and `output_config.format` are refused; upstream skips some
+  of Anthropic's own such as `web_search` and `mcp_servers` are refused; upstream skips some
   of these without a word.
 - `thinking` may be `enabled` or `disabled`; its budget is not enforced. With any other type the model decides.
-- `tool_choice` `any` works as `auto`, and `disable_parallel_tool_use` has no effect: nothing forces the model.
+- `tool_choice` `any` and `tool`, `disable_parallel_tool_use`, `strict` and `output_config.format` are enforced: see below.
 - `signature` is always empty, and is not checked when it comes back.
 - `usage` counts as Anthropic does: `input_tokens` is what had to be read, and `cache_read_input_tokens` the rest.
   Upstream does so with `--enable-cache-report`. `message_start` has these numbers already, where upstream has zeros.
@@ -74,6 +75,33 @@ A request becomes the chat request that says the same, so both protocols share t
   cannot show them; Qwen's can.
 - Claude Code puts a line for Anthropic's accounting, `x-anthropic-billing-header`, in front of its instructions. It is
   left out of the prompt: it changes with each conversation, so the long prompt behind it would be read again each time.
+
+### Answers that must fit
+
+Upstream has no constrained decoding: it ignores `required` and `strict` and refuses `response_format`. Here
+`server/constraint.lphc` makes a grammar from the request, and only tokens that it allows are chosen.
+`tests/parity/constrained.py` lets noise choose the tokens, for random schemas, and checks each answer with `jsonschema`.
+
+| Request | The answer |
+| --- | --- |
+| `tool_choice` `required` | one or more calls, without text |
+| `tool_choice` of a function | one call of it |
+| a function with `strict`, or `parallel_tool_calls` false | text, in which every call names a function of `tools` and fits its schema |
+| `response_format` `json_schema`, `json_object` | JSON of the schema, or an object; with `tools` it may be calls instead |
+
+- Reasoning stays free, and comes before. The model cannot end the answer while it reasons.
+- The schema is not shown to the model.
+- Supported: `type`, `enum`, `const`, `properties`, `required`, `additionalProperties`, `items`, `prefixItems`,
+  `minItems`, `maxItems`, `minLength`, `maxLength`, `anyOf`, `$ref` within the schema, `allOf` of one schema. `oneOf` is
+  read as `anyOf`, and `format` is taken as a note.
+- Others, such as `pattern`, `minimum` and `uniqueItems`, are refused when the schema is `strict`, as those of
+  `output_config.format` always are. In other schemas they are passed over, so the answer may break them.
+- Members may come in any order. Members that `properties` does not name are allowed only if `additionalProperties` says
+  so, or if there is no `properties`; models invent them otherwise.
+- A fraction has at most 17 digits. Names, and the strings of an `enum`, are written without `\u`.
+- The XML of Qwen3-Coder does not mark strings. A parameter that may be a string is always one there, also when its
+  schema allows a number as well.
+- A `stop` string can still end an answer before it is complete, as `max_tokens` can.
 
 ## Not ported
 
@@ -87,7 +115,7 @@ A request becomes the chat request that says the same, so both protocols share t
   within a layer of the model; what the finished passes read of its prompt stays for the next request.
 - **Tool calls of other models**: upstream's other parsers, `--tool-call-parser`, and the older `functions`.
 - **Protocols**: OpenAI Responses.
-- **Speculative decoding, structured output, log probabilities, several choices.**
+- **Speculative decoding, log probabilities, several choices.**
 - **Tools**: the shell, the daemon and its control command, benchmarks, downloading models.
 
 ## Dependencies

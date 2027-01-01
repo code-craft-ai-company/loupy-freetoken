@@ -7,6 +7,7 @@
 import platform.sys as sys;
 import system.time as clock;
 from core.math import (ceil);
+from engine.guard import (Guard);
 from engine.sample import (Sampler, SamplingParams);
 from kernel.parallel import (Pool);
 from kvcache.page_cache import (PageCache);
@@ -60,6 +61,8 @@ pub class Engine {
     var active: bool = false;
     var params: SamplingParams = SamplingParams();
     var client: Client = Client(-1);
+    ## What the answer has to keep to: one or none.
+    var guards: list[Guard] = [];
     ## Of the running or the last request.
     pub var promptTokens: int = 0;
     pub var cachedTokens: int = 0;
@@ -121,6 +124,7 @@ pub class Engine {
         this.ids = prompt;
         this.params = params;
         this.client = client;
+        this.guards = [];
         this.produced = 0;
         this.promptTokens = prompt.len();
         this.finishReason = "";
@@ -144,6 +148,11 @@ pub class Engine {
         this.active = true;
     }
 
+    ## Keep the answer of the request that has just begun to a grammar.
+    pub modifier func restrict(guard: Guard): void {
+        this.guards = [guard];
+    }
+
     ## The next token, or -1 when the answer is complete. A stop token ends the answer and is not returned.
     pub modifier func next(): int {
         if (not this.active) {
@@ -152,11 +161,17 @@ pub class Engine {
         if (this.produced >= this.params.maxTokens or this.ids.len() >= this.context) {
             return this.end("length");
         }
+        for (guard in this.guards) {
+            if (guard.complete()) {
+                # saves the pass that could only give the stop token
+                return this.end("stop");
+            }
+        }
         let start = clock.monotonicNs();
         this.advance();
         var token = 0;
         safe {
-            token = this.sampler.sample(this.model.logits, this.params);
+            token = this.sampler.sample(this.model.logits, this.params, this.guards);
         }
         let spent = clock.monotonicNs() - start;
         if (this.produced == 0) {

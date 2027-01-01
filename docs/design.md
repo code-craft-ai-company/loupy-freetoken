@@ -120,6 +120,23 @@ an error when the template is read; the checkpoint then still serves `/v1/comple
 
 NFC uses the tables of Unicode 10, since that is what Hugging Face's `tokenizers` does and what models were trained on.
 
+## Answers that are kept to a grammar
+
+`engine/grammar.lphc` is a graph that reads bytes and can call parts of itself, so that values nest. Besides the place it
+keeps one number for each open value: the members an object has so far, as bits, or a length. That allows members in any
+order, and limits on length without a copy of the graph for each character.
+
+`engine/matcher.lphc` follows all places where an answer may be at once. Such a set is a state, and where a byte leads
+from it is computed once and then looked up. `engine/guard.lphc` keeps the tokens in the order of their bytes, so that
+those with a common beginning are tried together.
+
+The sampler first chooses freely and asks whether that token is allowed. Only if not are all tokens tried and the choice
+made again. That gives the same probabilities as trying them all each time, but for the edge of top-k and top-p. With
+Qwen3-0.6B a token takes 42 to 43 ms with a grammar and 41 to 44 without.
+
+A grammar must never lead to a place where nothing can follow. That is why no space is read before a bracket that may not
+close yet, and why a tag cannot begin in a string that would then be too short to end and too long to go on.
+
 ## Memory of a long-running server
 
 With Loup 1.36.1 the server grew with every token where it built strings in the holes of `i"..."`. Code that runs for

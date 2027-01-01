@@ -1,0 +1,58 @@
+@mode(host.native)
+
+# A growing row of numbers in raw memory. Like Writer, any holder can use it.
+
+import platform.sys as sys;
+
+const DATA: int = 0;
+const ROOM: int = 8;
+const SIZE: int = 16;
+
+pub class Table {
+    let state: int;
+
+    new() {
+        let state = sys.pagesAlloc(24);
+        sys.putI64(state + DATA, sys.pagesAlloc(4096));
+        sys.putI64(state + ROOM, 512);
+        this.state = state;
+    }
+
+    ## Give the memory back. The table cannot be used afterwards.
+    pub func release(): void {
+        sys.pagesFree(sys.getI64(this.state + DATA), 8 * sys.getI64(this.state + ROOM));
+        sys.pagesFree(this.state, 24);
+    }
+
+    pub func size(): int {
+        return sys.getI64(this.state + SIZE);
+    }
+
+    ## Keep the first `n` numbers.
+    pub func cut(n: int): void {
+        sys.putI64(this.state + SIZE, n);
+    }
+
+    pub func get(i: int): int {
+        return sys.getI64(sys.getI64(this.state + DATA) + 8 * i);
+    }
+
+    pub func put(i: int, v: int): void {
+        sys.putI64(sys.getI64(this.state + DATA) + 8 * i, v);
+    }
+
+    pub func push(v: int): void {
+        let n = this.size();
+        let room = sys.getI64(this.state + ROOM);
+        if (n == room) {
+            let old = sys.getI64(this.state + DATA);
+            let moved = sys.pagesAlloc(16 * room);
+            sys.bytesCopy(moved, old, 8 * n);
+            sys.pagesFree(old, 8 * room);
+            sys.putI64(this.state + DATA, moved);
+            sys.putI64(this.state + ROOM, 2 * room);
+        }
+        this.put(n, v);
+        sys.putI64(this.state + SIZE, n + 1);
+    }
+}

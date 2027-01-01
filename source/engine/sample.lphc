@@ -5,6 +5,8 @@
 # and python/freetoken/core.py (SamplingParams).
 
 import platform.sys as sys;
+from engine.grammar import (GrammarError);
+from engine.guard import (Guard);
 from core.math import (exp);
 
 pub class SamplingParams {
@@ -55,8 +57,8 @@ pub class Sampler {
         return ((z >> 11) as int as float) / 9007199254740992.0;
     }
 
-    ## Choose a token from the logits, which the penalties change in place.
-    pub modifier func sample(logits: int, p: SamplingParams): int {
+    ## Choose a token from the logits, which are changed in place. `guards`: what the token must be allowed by, one or none.
+    pub modifier func sample(logits: int, p: SamplingParams, guards: list[Guard]): int {
         if (p.presencePenalty != 0.0 or p.frequencyPenalty != 0.0) {
             var i = 0;
             while (i < this.vocab) {
@@ -68,9 +70,33 @@ pub class Sampler {
                 i = i + 1;
             }
         }
-        let token = if (p.greedy()) { largest(this.vocab, logits) } else { this.draw(logits, p) };
+        var token = this.choose(logits, p);
+        for (one in guards) {
+            let guard: Guard = one;
+            var good = true;
+            safe {
+                good = guard.allows(token);
+            }
+            if (not good) {
+                guard.mask(logits);
+                token = this.choose(logits, p);
+                safe {
+                    good = guard.allows(token);
+                }
+                if (not good) {
+                    throw GrammarError("nothing can follow what was answered so far");
+                }
+            }
+            safe {
+                guard.take(token);
+            }
+        }
         sys.putU32(this.counts + 4 * token, sys.getU32(this.counts + 4 * token) + 1);
         return token;
+    }
+
+    modifier func choose(logits: int, p: SamplingParams): int {
+        return if (p.greedy()) { largest(this.vocab, logits) } else { this.draw(logits, p) };
     }
 
     modifier func draw(logits: int, p: SamplingParams): int {

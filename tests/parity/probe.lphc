@@ -15,6 +15,8 @@
 from core.math import (exp);
 import platform.sys as sys;
 from engine.engine import (Engine, EngineArgs, RequestError);
+from engine.grammar import (Grammar, GrammarError);
+from engine.guard import (Guard, TokenOrder);
 from engine.sample import (Sampler, SamplingParams);
 from kernel.parallel import (Pool);
 from kernel.quant import (expandRows, ggufRowBytes, isQuantized, F_BF16, F_F32, M_ADDRESS, M_FORMAT, M_INPUTS, M_OUTPUTS, M_WORDS);
@@ -25,10 +27,12 @@ from jinja.renderer import (Renderer);
 from models.packed import (RowReader, packTensor, packedFormat);
 from models.safetensors import (Checkpoint, Tensor, openCheckpoint);
 from models.model_files import (ModelFiles);
+from server.constraint import (Wish, grammarFor, readWish);
 from server.messages_request import (writeChatRequest);
 from server.reasoning import (ReasoningSplit);
 from server.tool_calls import (ToolCalls, writeJson);
 from tokenizer.bpe import (Tokenizer);
+from tokenizer.text_stream import (TextStream);
 from tokenizer.chat import (ChatError, ChatTemplate);
 from utils.json import (JsonDoc, jsonFile);
 from utils.writer import (Writer);
@@ -130,7 +134,7 @@ func reasoning(file: string): void {
     let out = Writer();
     var one = doc.firstOf(0);
     while (one >= 0) {
-        let split = ReasoningSplit(true, true);
+        let split = ReasoningSplit(true, true, false);
         var thought = "";
         var content = "";
         var chunk = doc.firstOf(one);
@@ -547,7 +551,7 @@ func sample(file: string, count: int, temperature: float, topK: int, topP: float
         sampler.reset(1);
         i = 0;
         while (i < count) {
-            let t = sampler.sample(mapped.0, p);
+            let t = sampler.sample(mapped.0, p, []);
             seen[t] = seen[t] + 1;
             i = i + 1;
         }
@@ -583,6 +587,191 @@ func messages(path: string): void {
     }
 }
 
+## Answers that are kept to a grammar, chosen from noise. Each case of the file has a chat `request`, the `format` of calls,
+## whether the answer is `inside` a block of reasoning or `thinks`, the `most` tokens and states, the texts of tokens to
+## `favour`, and `texts` of which is said whether they are allowed from the beginning to the end.
+func constrained(directory: string, file: string): void {
+    let tokenizer = Tokenizer();
+    safe {
+        tokenizer.load(opened(directory));
+    }
+    let vocab = tokenizer.size;
+    let order = TokenOrder(tokenizer, vocab);
+    let sampler = Sampler(vocab);
+    let noise = sys.pagesAlloc(8 * vocab);
+    let logits = sys.pagesAlloc(4 * vocab);
+    let other = sys.pagesAlloc(4 * vocab);
+    let p = SamplingParams();
+    var x = 1;
+    var i = 0;
+    while (i < 2 * vocab) {
+        x = x * 48271 % 2147483647;
+        sys.putF32(noise + 4 * i, (x as float) / 2147483647.0);
+        i = i + 1;
+    }
+    let all = jsonFile(file);
+    var one = all.firstOf(0);
+    while (one >= 0) {
+        let body = Writer();
+        writeJson(all, all.member(one, "request"), body);
+        let doc = JsonDoc(body.bytesAt(), body.size());
+        let out = Writer();
+        safe {
+            doc.parse();
+            try {
+                let tools = all.boolMember(one, "tools", false);
+                let inside = all.boolMember(one, "inside", false);
+                let format = all.intMember(one, "format", 0);
+                let wish: Wish = readWish(doc, tools);
+                let states = all.intMember(one, "states", 16384);
+                let stops = [tokenizer.addedId("<|im_end|>")];
+                out.text("{\"allowed\":[");
+                var text = all.firstOf(all.member(one, "texts"));
+                while (text >= 0) {
+                    let grammar: Grammar = grammarFor(doc, wish, tools, format, inside, all.boolMember(one, "thinks", false));
+                    let guard = Guard(order, grammar, stops, states);
+                    guard.begin();
+                    var good = true;
+                    let ids: list[int] = tokenizer.encode(all.textOf(text));
+                    for (id in ids) {
+                        good = good and guard.allows(id);
+                        if (good) {
+                            guard.take(id);
+                        }
+                    }
+                    good = good and guard.allows(stops[0]);
+                    guard.release();
+                    out.text(if (good) { "true" } else { "false" });
+                    text = all.nextOf(text);
+                    if (text >= 0) {
+                        out.text(",");
+                    }
+                }
+                out.text("],");
+                let grammar: Grammar = grammarFor(doc, wish, tools, format, inside, all.boolMember(one, "thinks", false));
+                let guard = Guard(order, grammar, stops, states);
+                guard.begin();
+                let split = ReasoningSplit(inside, tools, true);
+                let calls = ToolCalls(format, doc, doc.member(0, "tools"));
+                calls.strict = true;
+                let stream = TextStream(tokenizer, []);
+                var answer: list[string] = [];
+                var content: list[string] = [];
+                var kinds: list[int] = [];
+                var texts: list[string] = [];
+                var favoured: list[int] = [];
+                var f = all.firstOf(all.member(one, "favour"));
+                while (f >= 0) {
+                    let ids: list[int] = tokenizer.encode(all.textOf(f));
+                    favoured.push(ids[0]);
+                    f = all.nextOf(f);
+                }
+                var count = 0;
+                var ended = false;
+                var masks = "same";
+                while (not ended and count < all.intMember(one, "most", 100)) {
+                    x = x * 48271 % 2147483647;
+                    sys.bytesCopy(logits, noise + 4 * (x % vocab), 4 * vocab);
+                    for (id in favoured) {
+                        x = x * 48271 % 2147483647;
+                        sys.putF32(logits + 4 * id, 0.5 + (x as float) / 2147483647.0);
+                    }
+                    if (x % 64 == 0) {
+                        # the quick way through all tokens, and one by one
+                        sys.bytesCopy(other, logits, 4 * vocab);
+                        guard.mask(other);
+                        i = 0;
+                        while (i < vocab) {
+                            if (guard.allows(i) != (sys.getF32(other + 4 * i) >= 0.0)) {
+                                masks = "different";
+                            }
+                            i = i + 1;
+                        }
+                    }
+                    ended = guard.complete();
+                    if (not ended) {
+                        let token = sampler.sample(logits, p, [guard]);
+                        ended = token == stops[0];
+                        if (not ended) {
+                            answer.push(stream.push(token));
+                        }
+                    }
+                    count = count + 1;
+                }
+                if (ended) {
+                    answer.push(stream.flush());
+                }
+                answer.push("");
+                i = 0;
+                while (i < answer.len()) {
+                    if (i == answer.len() - 1) {
+                        split.flush();
+                    } else {
+                        split.push(answer[i]);
+                    }
+                    if (not tools) {
+                        content.push(split.content);
+                    } else {
+                        calls.push(split.content);
+                        for (k in calls.kinds) {
+                            kinds.push(k);
+                        }
+                        for (t in calls.texts) {
+                            texts.push(t);
+                        }
+                    }
+                    i = i + 1;
+                }
+                if (tools) {
+                    calls.flush();
+                    for (k in calls.kinds) {
+                        kinds.push(k);
+                    }
+                    for (t in calls.texts) {
+                        texts.push(t);
+                    }
+                }
+                out.text(if (ended) { "\"ended\":true,\"masks\":" } else { "\"ended\":false,\"masks\":" });
+                out.quote(masks);
+                out.text(",\"answer\":");
+                out.quote(answer.join(""));
+                out.text(",\"content\":");
+                out.quote(content.join(""));
+                out.text(",\"events\":[");
+                i = 0;
+                while (i < kinds.len()) {
+                    out.text(if (i > 0) { ",[" } else { "[" });
+                    out.number(kinds[i]);
+                    out.text(",");
+                    out.quote(texts[i]);
+                    out.text("]");
+                    i = i + 1;
+                }
+                out.text("]}");
+                guard.release();
+                calls.release();
+                stream.release();
+            } catch (RequestError as e) {
+                out.clear();
+                out.text("{\"error\":");
+                out.quote(e.message);
+                out.text("}");
+            } catch (GrammarError as e) {
+                out.clear();
+                out.text("{\"error\":");
+                out.quote(e.message);
+                out.text("}");
+            }
+            doc.release();
+        }
+        out.text("\n");
+        out.print(1);
+        out.release();
+        body.release();
+        one = all.nextOf(one);
+    }
+}
+
 func main(): int {
     let a = runtime.args();
     let what = a[0];
@@ -592,6 +781,8 @@ func main(): int {
         chat(a[1], a[2]);
     } else if (what == "calls") {
         calls(a[1].toInt(), a[2]);
+    } else if (what == "constrained") {
+        constrained(a[1], a[2]);
     } else if (what == "messages") {
         messages(a[1]);
     } else if (what == "reasoning") {

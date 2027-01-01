@@ -27,8 +27,8 @@ pub class MessagesAnswer : Answer {
     ## Blanks that wait for text: alone they make no block.
     var blanks: string = "";
 
-    new(client: Client, doc: JsonDoc, number: int, inside: bool, tools: bool, calls: ToolCalls) {
-        super(client, doc, number, false, inside, tools, calls);
+    new(client: Client, doc: JsonDoc, number: int, inside: bool, tools: bool, calls: ToolCalls, strict: bool) {
+        super(client, doc, number, false, inside, tools, calls, strict);
         this.input = Writer();
     }
 
