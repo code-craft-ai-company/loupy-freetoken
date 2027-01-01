@@ -117,12 +117,13 @@ Then, in the directory to work in:
 
 ```bash
 export ANTHROPIC_BASE_URL=http://127.0.0.1:1919 ANTHROPIC_AUTH_TOKEN=local ANTHROPIC_MODEL=local ANTHROPIC_SMALL_FAST_MODEL=local
-export CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+export CLAUDE_CODE_MAX_CONTEXT_TOKENS=32768 CLAUDE_CODE_MAX_OUTPUT_TOKENS=4096 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 claude --tools Read,Edit,Write,Bash
 ```
 
-The token and the model's name can be anything. The second line lets Claude Code use the whole context, and shorten the
-conversation when the server says that it is full. Few tools keep the prompt short: with these four it begins with some
+The token and the model's name can be anything. `CLAUDE_CODE_MAX_CONTEXT_TOKENS` has to be what the server was started
+with. Claude Code summarises the conversation well before that is full; without the lower `CLAUDE_CODE_MAX_OUTPUT_TOKENS`
+it keeps so much room for answers that it does so after every step. Few tools keep the prompt short: with these four it begins with some
 4,000 tokens, with all of them 12,000, which can take minutes to read. On the machine described under [Speed](#speed),
 Claude Code 2.1.358 and the 30B model found and corrected two faults in a small Python file and ran its test in 5 1/2
 minutes: 35 s until the first token, and 5 to 13 s in each of the later steps.
