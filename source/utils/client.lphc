@@ -1,0 +1,51 @@
+@mode(host.native)
+
+# Whoever waits for an answer, at the other end of a socket.
+
+import platform.sys as sys;
+import system.time as clock;
+from utils.writer import (Writer);
+
+## An event stream that is silent for so long gets a ping, if the protocol has one. As upstream's KEEPALIVE_INTERVAL_S.
+const QUIET_NS: int = 15000000000;
+
+pub class Client {
+    ## -1: nobody, who never leaves.
+    pub let fd: int;
+    var ping: string = "";
+    var lastNs: int = 0;
+
+    new(fd: int) {
+        this.fd = fd;
+    }
+
+    ## Send `ping` whenever nothing else was sent for a while.
+    pub modifier func keepWith(ping: string): void {
+        this.ping = ping;
+        this.lastNs = clock.monotonicNs();
+    }
+
+    ## Whether the client is still there. To be asked often, since this also sends the pings.
+    pub modifier func waits(): bool {
+        if (this.fd < 0) {
+            return true;
+        }
+        if (sys.socketGone(this.fd)) {
+            return false;
+        }
+        if (this.ping == "" or clock.monotonicNs() - this.lastNs < QUIET_NS) {
+            return true;
+        }
+        let w = Writer();
+        w.text(this.ping);
+        let sent = this.send(w);
+        w.release();
+        return sent;
+    }
+
+    ## Send all of it; false when the client is gone.
+    pub modifier func send(w: Writer): bool {
+        this.lastNs = clock.monotonicNs();
+        return sys.socketSend(this.fd, w.bytesAt(), w.size());
+    }
+}

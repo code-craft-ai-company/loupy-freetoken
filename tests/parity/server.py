@@ -57,6 +57,143 @@ def resident(pid: int) -> int:
     return int(next(l for l in open(f"/proc/{pid}/status") if l.startswith("VmRSS")).split()[1])
 
 
+def message_events(**body) -> list:
+    """The events of a streamed message; fails unless they have the form and the order of the protocol."""
+    status, data = call("POST", "/v1/messages", {"model": "m", "temperature": 0, "stream": True, **body})
+    out = []
+    for part in data.decode().split("\n\n")[:-1]:
+        name, line = part.split("\n")
+        out.append(json.loads(line.removeprefix("data: ")))
+        assert status == 200 and name == "event: " + out[-1]["type"], part
+    assert out[0]["type"] == "message_start" and [e["type"] for e in out[-2:]] == ["message_delta", "message_stop"], out
+    opened = -1
+    inside = False
+    for e in out[1:-2]:
+        if e["type"] == "content_block_start":
+            opened += 1
+        assert inside == (e["type"] != "content_block_start") and e["index"] == opened, out
+        inside = e["type"] != "content_block_stop"
+    assert not inside, out
+    return out
+
+
+def message_of(events: list) -> tuple:
+    """(content, stop_reason, stop_sequence, output_tokens) as a client puts them together."""
+    content = []
+    for e in events:
+        if e["type"] == "content_block_start":
+            content.append(dict(e["content_block"]))
+            inputs = ""
+        elif e["type"] == "content_block_delta":
+            for key, piece in e["delta"].items():
+                if key == "partial_json":
+                    inputs += piece
+                elif key != "type":
+                    content[-1][key] += piece
+        elif e["type"] == "content_block_stop" and content[-1]["type"] == "tool_use":
+            content[-1]["input"] = json.loads(inputs)
+    end = events[-2]
+    return content, end["delta"]["stop_reason"], end["delta"]["stop_sequence"], end["usage"]["output_tokens"]
+
+
+def same_message(whole: dict, events: list) -> bool:
+    """Whether both kinds of answer say the same, but for the blanks around texts and the random ids."""
+    def plain(content):
+        return [{k: v.strip() if k in ("text", "thinking") else v for k, v in b.items() if k != "id"} for b in content]
+    content, *rest = message_of(events)
+    return plain(content) == plain(whole["content"]) and rest == [
+        whole["stop_reason"], whole["stop_sequence"], whole["usage"]["output_tokens"]]
+
+
+def run_messages() -> None:
+    """Anthropic's protocol."""
+    path, calm = "/v1/messages", {"thinking": {"type": "disabled"}}
+    ask = [{"role": "user", "content": "What is the capital of France? One word."}]
+    s, a = post(path, messages=ask, max_tokens=20, **calm)
+    check("message", s == 200 and a["type"] == "message" and a["role"] == "assistant" and a["model"] == "m"
+          and a["content"] == [{"type": "text", "text": "Paris."}] and a["stop_reason"] == "end_turn"
+          and a["stop_sequence"] is None and a["usage"]["output_tokens"] == 3, a)
+    parts = message_events(messages=ask, max_tokens=20, **calm)
+    check("message stream", same_message(a, parts), parts)
+    chat = post("/v1/chat/completions", messages=ask, max_tokens=20, **calm)[1]
+    s, count = post(path + "/count_tokens", messages=ask, **calm)
+    check("count_tokens", s == 200 and count == {"input_tokens": chat["usage"]["prompt_tokens"]}, count)
+
+    for name, body, reason in (("thinking", dict(max_tokens=300), "end_turn"), ("thinking is cut", dict(max_tokens=24), "max_tokens")):
+        s, a = post(path, messages=ask, **body)
+        parts = message_events(messages=ask, **body)
+        check(f"message: {name}", s == 200 and a["content"][0]["type"] == "thinking" and a["content"][0]["signature"] == ""
+              and a["stop_reason"] == reason and same_message(a, parts), (a, parts[-6:]))
+    body = dict(messages=[{"role": "user", "content": "Count from 1 to 9 with commas."}], max_tokens=40, stop_sequences=["5", "x"], **calm)
+    s, a = post(path, **body)
+    check("message: stop sequence", a["stop_reason"] == "stop_sequence" and a["stop_sequence"] == "5"
+          and "4" in a["content"][0]["text"] and "5" not in a["content"][0]["text"] and same_message(a, message_events(**body)), a)
+
+    tools = [{"name": "get_weather", "description": "Get the current weather of a city",
+              "input_schema": {"properties": {"city": {"type": "string"}}, "required": ["city"]}}]
+    talk = [{"role": "user", "content": [{"type": "text", "text": "What is the weather in Paris?", "cache_control": {"type": "ephemeral"}}]}]
+    s, a = post(path, messages=talk, tools=tools, max_tokens=60, **calm)
+    made = a["content"][-1]
+    check("message: tool use", s == 200 and a["stop_reason"] == "tool_use" and len(a["content"]) == 1 and made["name"] == "get_weather"
+          and made["input"] == {"city": "Paris"} and made["id"].startswith("toolu_")
+          and same_message(a, message_events(messages=talk, tools=tools, max_tokens=60, **calm)), a)
+    s, a = post(path, messages=talk, tools=tools, max_tokens=300)
+    parts = message_events(messages=talk, tools=tools, max_tokens=300)
+    check("message: tool use after thinking", [b["type"] for b in a["content"]] == ["thinking", "tool_use"] and same_message(a, parts), a)
+    back = talk + [{"role": "assistant", "content": a["content"]}, {"role": "system", "content": "Be brief."}, {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": a["content"][-1]["id"], "content": [{"type": "text", "text": "17 degrees, rain"}]}]}]
+    s, b = post(path, messages=back, tools=tools, max_tokens=60, **calm)
+    check("message: answer from the result", s == 200 and "17" in b["content"][-1]["text"] and b["stop_reason"] == "end_turn", b)
+    both = tools + [{"name": "f", "input_schema": {"type": "object"}}]
+    one = post(path, messages=talk, tools=both, tool_choice={"type": "tool", "name": "get_weather"}, max_tokens=60, **calm)[1]
+    check("message: tool_choice", one["stop_reason"] == "tool_use" and one["content"][0]["input"] == {"city": "Paris"}, one)
+    none = [post(path + "/count_tokens", messages=talk, **m)[1] for m in ({}, dict(tools=tools, tool_choice={"type": "none"}))]
+    check("message: tool_choice none", none[0] == none[1], none)
+
+    long = "The quick brown fox jumps over the lazy dog. " * 20
+    seen = []
+    for stamp in ("a", "b"):
+        seen.append(post(path, messages=ask, max_tokens=1, system=[
+            {"type": "text", "text": f"x-anthropic-billing-header: {stamp};"}, {"type": "text", "text": long}])[1]["usage"])
+    check("message: accounting is no part of the prompt", seen[0]["input_tokens"] == seen[1]["input_tokens"]
+          + seen[1]["cache_read_input_tokens"] - seen[0]["cache_read_input_tokens"] and seen[1]["cache_read_input_tokens"] >= 192, seen)
+
+    def user(*blocks):
+        return dict(messages=[{"role": "user", "content": list(blocks)}])
+    for name, body in {
+        "no max_tokens": dict(messages=ask, max_tokens=None),
+        "no messages": dict(messages=[]),
+        "nothing in the messages": user({"type": "text", "text": ""}),
+        "unknown role": dict(messages=[{"role": "tool", "content": "x"}]),
+        "image": user({"type": "image", "source": {"type": "url", "url": "x"}}),
+        "document": user({"type": "document"}),
+        "image in a result": user({"type": "tool_result", "tool_use_id": "1", "content": [{"type": "image"}]}),
+        "tool use by the user": user({"type": "tool_use", "name": "f", "input": {}}),
+        "input of a wrong type": dict(messages=[{"role": "assistant", "content": [{"type": "tool_use", "name": "f", "input": [1]}]}]),
+        "content of a wrong type": dict(messages=[{"role": "user", "content": 3}]),
+        "a block that is no object": user("x"),
+        "a tool of Anthropic's": dict(messages=ask, tools=[{"type": "web_search_20250305", "name": "web_search"}]),
+        "a tool without a schema": dict(messages=ask, tools=[{"name": "f"}]),
+        "a tool without a name": dict(messages=ask, tools=[{"input_schema": {}}]),
+        "tool_choice type": dict(messages=ask, tools=tools, tool_choice={"type": "maybe"}),
+        "tool_choice of an unknown tool": dict(messages=ask, tools=tools, tool_choice={"type": "tool", "name": "g"}),
+        "stop_sequences": dict(messages=ask, stop_sequences="x"),
+        "output format": dict(messages=ask, output_config={"format": {"type": "json_schema"}}),
+        "mcp_servers": dict(messages=ask, mcp_servers=[{}]),
+        "too long": dict(messages=[{"role": "user", "content": "word " * 5000}]),
+        "too long, streamed": dict(messages=[{"role": "user", "content": "word " * 5000}], stream=True),
+    }.items():
+        s, a = post(path, **{"max_tokens": 9, **body})
+        check(f"message, 400: {name}", s == 400 and a["type"] == "error" and a["error"]["type"] == "invalid_request_error"
+              and a["error"]["message"], a)
+    s, a = post(path, messages=[{"role": "user", "content": "word " * 5000}], max_tokens=9)
+    check("message: clients know the words for too long", a["error"]["message"].startswith("prompt is too long: 50"), a)
+    s, data = call("POST", path, raw=b'{"a":')
+    check("message, 400: broken JSON", s == 400 and json.loads(data)["type"] == "error", data)
+    s, data = call("GET", path)
+    check("message, 405", s == 405 and json.loads(data)["type"] == "error", data)
+
+
 def run(pid: int) -> None:
     chat, text = "/v1/chat/completions", "/v1/completions"
     ask = [{"role": "user", "content": "What is the capital of France? One word."}]
@@ -143,6 +280,8 @@ def run(pid: int) -> None:
     alone = post(chat, messages=talk, tools=tools, max_tokens=60, **calm)[1]
     check("tool_choice names a function", s == 200 and a["usage"]["prompt_tokens"] == alone["usage"]["prompt_tokens"], a)
 
+    run_messages()
+
     refused = {
         "tools of a wrong type": dict(messages=ask, tools="f"),
         "tool without a function": dict(messages=ask, tools=[{"type": "function"}]),
@@ -215,8 +354,12 @@ def run(pid: int) -> None:
         events(chat, messages=small, max_tokens=1)
         post(chat, messages=small, tools=tools, max_tokens=1)
         call("POST", chat, raw=b'{"a":')
+        post("/v1/messages", messages=small, tools=[{"name": "f", "input_schema": {}}], max_tokens=1)
+        message_events(messages=small, max_tokens=1)
+        post("/v1/messages/count_tokens", messages=small)
+        call("POST", "/v1/messages", raw=b'{"messages": [3]}')
     grown = resident(pid) - before
-    check("memory stays level over 160 requests", grown < 400, f"{grown} KiB")
+    check("memory stays level over 320 requests", grown < 400, f"{grown} KiB")
 
 
 def abandon(body: dict, seconds: float) -> float:

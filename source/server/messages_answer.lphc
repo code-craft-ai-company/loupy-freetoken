@@ -1,0 +1,291 @@
+@mode(host.native)
+
+# Answers in the shape of Anthropic's Messages API.
+# Upstream: anthropic_full_response and anthropic_event_stream in python/freetoken/server/anthropic_api.py.
+
+import platform.sys as sys;
+from engine.engine import (ClientGone, Engine);
+from server.answer import (Answer);
+from server.http import (beginEvents, sendJson);
+from server.tool_calls import (ToolCalls, E_ARGUMENTS, E_CALL);
+from utils.client import (Client);
+from utils.json import (JsonDoc, JsonError, JSON_OBJECT);
+from utils.writer import (Writer);
+
+# the block that is open in a stream
+const NONE: int = 0;
+const THINKING: int = 1;
+const TEXT: int = 2;
+const TOOL: int = 3;
+
+pub class MessagesAnswer : Answer {
+    ## The input of the call that is being made, of a whole answer.
+    let input: Writer;
+    var block: int = NONE;
+    ## The index of the open or the next block.
+    var index: int = 0;
+    ## Blanks that wait for text: alone they make no block.
+    var blanks: string = "";
+
+    new(client: Client, doc: JsonDoc, number: int, inside: bool, tools: bool, calls: ToolCalls) {
+        super(client, doc, number, false, inside, tools, calls);
+        this.input = Writer();
+    }
+
+    pub override modifier func release(): void {
+        super.release();
+        this.input.release();
+    }
+
+    pub modifier func begin(engine: Engine): void {
+        if (not this.stream) {
+            return;
+        }
+        if (not beginEvents(this.client.fd)) {
+            throw ClientGone("");
+        }
+        safe {
+            this.client.keepWith("event: ping\ndata: {\"type\":\"ping\"}\n\n");
+        }
+        this.event("message_start");
+        this.out.text(",\"message\":");
+        this.head();
+        this.out.text("],\"stop_reason\":null,\"stop_sequence\":null");
+        this.usage(engine, 0);
+        this.out.text("}");
+        this.sendEvent();
+    }
+
+    ## A message up to its content.
+    func head(): void {
+        let w = this.out;
+        w.text("{\"id\":\"msg_");
+        w.number(this.number);
+        w.text("\",\"type\":\"message\",\"role\":\"assistant\",\"model\":");
+        w.quote(this.model);
+        w.text(",\"content\":[");
+    }
+
+    func event(kind: string): void {
+        let w = this.out;
+        w.clear();
+        w.text("event: ");
+        w.text(kind);
+        w.text("\ndata: {\"type\":");
+        w.quote(kind);
+    }
+
+    func sendEvent(): void {
+        this.out.text("}\n\n");
+        this.send();
+    }
+
+    func blockEvent(kind: string): void {
+        this.event(kind);
+        this.out.text(",\"index\":");
+        this.out.number(this.index);
+    }
+
+    modifier func openBlock(block: int, content: string): void {
+        this.closeBlock();
+        this.block = block;
+        this.blockEvent("content_block_start");
+        this.out.text(",\"content_block\":");
+        this.out.text(content);
+        this.sendEvent();
+    }
+
+    modifier func closeBlock(): void {
+        if (this.block == NONE) {
+            return;
+        }
+        if (this.block == THINKING) {
+            # clients expect one; nothing here signs or checks it
+            this.delta("signature_delta", "signature", "");
+        }
+        this.blockEvent("content_block_stop");
+        this.sendEvent();
+        this.block = NONE;
+        this.index = this.index + 1;
+    }
+
+    func delta(kind: string, name: string, text: string): void {
+        this.blockEvent("content_block_delta");
+        this.out.text(",\"delta\":{\"type\":");
+        this.out.quote(kind);
+        this.out.text(",");
+        this.out.quote(name);
+        this.out.text(":");
+        this.out.quote(text);
+        this.out.text("}");
+        this.sendEvent();
+    }
+
+    pub modifier func put(reasoning: string, content: string): void {
+        if (not this.stream) {
+            this.reasoning.push(reasoning);
+            this.content.push(content);
+            return;
+        }
+        if (reasoning != "") {
+            if (this.block != THINKING) {
+                this.openBlock(THINKING, "{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}");
+            }
+            this.delta("thinking_delta", "thinking", reasoning);
+        }
+        if (content == "") {
+            return;
+        }
+        var text = content;
+        if (this.block != TEXT) {
+            text = this.blanks + content;
+            let rest = text.trimStart();
+            if (rest == "") {
+                this.blanks = text;
+                return;
+            }
+            this.blanks = "";
+            if (this.index > 0 or this.block != NONE) {
+                text = rest;
+            }
+            this.openBlock(TEXT, "{\"type\":\"text\",\"text\":\"\"}");
+        }
+        this.delta("text_delta", "text", text);
+    }
+
+    pub modifier func call(kind: int, text: string): void {
+        if (not this.stream) {
+            this.keepCall(kind, text);
+        } else if (kind == E_CALL) {
+            this.blanks = "";
+            let w = Writer();
+            this.callHead(w, text);
+            w.text("{}}");
+            let content = sys.stringLoad(w.bytesAt(), w.size());
+            w.release();
+            this.openBlock(TOOL, content);
+        } else if (kind == E_ARGUMENTS) {
+            this.delta("input_json_delta", "partial_json", text);
+        } else {
+            this.closeBlock();
+        }
+    }
+
+    ## A call up to its input.
+    func callHead(w: Writer, name: string): void {
+        w.text("{\"type\":\"tool_use\",\"id\":\"toolu_");
+        # clients may hold an id to letters, digits, _ and -
+        for (c in name.slice(0, 24)) {
+            w.text(if ("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".contains(c)) { c } else { "-" });
+        }
+        w.text("_");
+        w.number(this.begun);
+        w.text("_");
+        w.number(sys.randomInt() & 4294967295);
+        w.text("\",\"name\":");
+        w.quote(name);
+        w.text(",\"input\":");
+    }
+
+    func keepCall(kind: int, text: string): void {
+        if (kind == E_CALL) {
+            this.input.clear();
+            if (this.begun > 0) {
+                this.made.text(",");
+            }
+            this.callHead(this.made, text);
+        } else if (kind == E_ARGUMENTS) {
+            this.input.text(text);
+        } else {
+            if (this.isObject()) {
+                this.made.bytes(this.input.bytesAt(), this.input.size());
+            } else {
+                this.made.text("{}");
+            }
+            this.made.text("}");
+        }
+    }
+
+    ## Whether the input is what it has to be. Models may also write a list or a string.
+    func isObject(): bool {
+        let doc = JsonDoc(this.input.bytesAt(), this.input.size());
+        var good = false;
+        safe {
+            try {
+                doc.parse();
+                good = doc.kindOf(0) == JSON_OBJECT;
+            } catch (JsonError as e) {
+                good = false;
+            } finally {
+                doc.release();
+            }
+        }
+        return good;
+    }
+
+    ## `input_tokens` are those that had to be read, as in Anthropic's bills.
+    func usage(engine: Engine, produced: int): void {
+        let w = this.out;
+        w.text(",\"usage\":{\"input_tokens\":");
+        w.number(engine.promptTokens - engine.cachedTokens);
+        w.text(",\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":");
+        w.number(engine.cachedTokens);
+        w.text(",\"output_tokens\":");
+        w.number(produced);
+        w.text("}");
+    }
+
+    func ending(reason: string, stop: string): void {
+        let w = this.out;
+        w.text("\"stop_reason\":");
+        if (stop != "") {
+            w.text("\"stop_sequence\",\"stop_sequence\":");
+            w.quote(stop);
+            return;
+        }
+        w.text(if (reason == "length") { "\"max_tokens\"" } else if (reason == "tool_calls") { "\"tool_use\"" } else { "\"end_turn\"" });
+        w.text(",\"stop_sequence\":null");
+    }
+
+    pub modifier func finish(reason: string, stop: string, engine: Engine): void {
+        let w = this.out;
+        if (this.stream) {
+            this.closeBlock();
+            this.event("message_delta");
+            w.text(",\"delta\":{");
+            this.ending(reason, stop);
+            w.text("}");
+            this.usage(engine, engine.producedTokens());
+            this.sendEvent();
+            this.event("message_stop");
+            this.sendEvent();
+            return;
+        }
+        let reasoning: string = this.reasoning.join("").trim();
+        let whole: string = this.content.join("");
+        let content = if (reasoning == "" and this.begun == 0) { whole } else { whole.trim() };
+        w.clear();
+        this.head();
+        if (reasoning != "") {
+            w.text("{\"type\":\"thinking\",\"thinking\":");
+            w.quote(reasoning);
+            w.text(",\"signature\":\"\"}");
+        }
+        if (content != "") {
+            w.text(if (reasoning != "") { ",{\"type\":\"text\",\"text\":" } else { "{\"type\":\"text\",\"text\":" });
+            w.quote(content);
+            w.text("}");
+        }
+        if (this.begun > 0) {
+            if (reasoning != "" or content != "") {
+                w.text(",");
+            }
+            w.bytes(this.made.bytesAt(), this.made.size());
+        }
+        w.text("],");
+        this.ending(reason, stop);
+        this.usage(engine, engine.producedTokens());
+        w.text("}");
+        sendJson(this.client.fd, 200, w);
+    }
+}

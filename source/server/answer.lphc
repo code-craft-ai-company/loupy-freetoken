@@ -1,0 +1,144 @@
+@mode(host.native)
+
+# One answer on its way to the client, whole or in events: what the protocols share.
+# Upstream: generate_events and generate_full in python/freetoken/server/generation.py.
+
+from engine.engine import (ClientGone, Engine);
+from server.reasoning import (ReasoningSplit);
+from server.tool_calls import (ToolCalls, E_CALL, E_TEXT);
+from utils.client import (Client);
+from utils.json import (JsonDoc);
+from utils.writer import (Writer);
+
+pub abstract class Answer {
+    pub let client: Client;
+    pub let number: int;
+    pub let stream: bool;
+    pub let model: string;
+    ## Whether the text is the answer as it is, without reasoning and tool calls.
+    pub let plain: bool;
+    ## Whether tool calls are looked for in the answer.
+    pub let tools: bool;
+    pub let split: ReasoningSplit;
+    pub let calls: ToolCalls;
+    ## The body or event that is being written.
+    pub let out: Writer;
+    ## The tool calls of a whole answer, and how many calls began in either kind.
+    pub let made: Writer;
+    pub var begun: int = 0;
+    ## The text of a whole answer.
+    pub var reasoning: list[string] = [];
+    pub var content: list[string] = [];
+
+    ## `inside`: the prompt opened the <think> block.
+    new(client: Client, doc: JsonDoc, number: int, plain: bool, inside: bool, tools: bool, calls: ToolCalls) {
+        this.client = client;
+        this.number = number;
+        this.stream = doc.boolMember(0, "stream", false);
+        this.model = doc.textMember(0, "model", "");
+        this.plain = plain;
+        this.tools = tools;
+        this.split = ReasoningSplit(inside, tools);
+        this.calls = calls;
+        this.out = Writer();
+        this.made = Writer();
+    }
+
+    ## What a stream starts with. The prompt is known to the engine, but was not read yet.
+    pub abstract modifier func begin(engine: Engine): void;
+    ## Send or keep text, either of which may be "".
+    pub abstract modifier func put(reasoning: string, content: string): void;
+    ## Send or keep E_CALL with the name, E_ARGUMENTS with a piece of them, or E_END. `begun` does not count this call yet.
+    pub abstract modifier func call(kind: int, text: string): void;
+    ## The end. `reason`: "stop", "length" or "tool_calls"; `stop`: the stop string that ended the answer, or "".
+    pub abstract modifier func finish(reason: string, stop: string, engine: Engine): void;
+
+    pub modifier func release(): void {
+        this.out.release();
+        this.made.release();
+        safe {
+            this.calls.release();
+        }
+    }
+
+    pub func send(): void {
+        var sent = false;
+        safe {
+            sent = this.client.send(this.out);
+        }
+        if (not sent) {
+            throw ClientGone("");
+        }
+    }
+
+    ## Text that arrived, possibly none: a good time to notice that the client left.
+    pub modifier func add(text: string): void {
+        var waits = true;
+        safe {
+            waits = this.client.waits();
+        }
+        if (not waits) {
+            throw ClientGone("");
+        }
+        if (text == "") {
+            return;
+        }
+        if (this.plain) {
+            this.put("", text);
+            return;
+        }
+        safe {
+            this.split.push(text);
+        }
+        this.found(this.split.reasoning, this.split.content);
+    }
+
+    ## Reasoning, and content that may have tool calls.
+    modifier func found(reasoning: string, content: string): void {
+        if (not this.tools) {
+            this.put(reasoning, content);
+            return;
+        }
+        this.put(reasoning, "");
+        if (content != "") {
+            safe {
+                this.calls.push(content);
+            }
+            this.putCalls();
+        }
+    }
+
+    ## What the parser of tool calls found last.
+    modifier func putCalls(): void {
+        let kinds: list[int] = this.calls.kinds;
+        let texts: list[string] = this.calls.texts;
+        var i = 0;
+        while (i < kinds.len()) {
+            let kind = kinds[i];
+            if (kind == E_TEXT) {
+                this.put("", texts[i]);
+            } else {
+                this.call(kind, texts[i]);
+            }
+            if (kind == E_CALL) {
+                this.begun = this.begun + 1;
+            }
+            i = i + 1;
+        }
+    }
+
+    ## Everything that was held back, and the end.
+    pub modifier func end(ended: string, stop: string, engine: Engine): void {
+        safe {
+            this.split.flush();
+        }
+        this.found(this.split.reasoning, this.split.content);
+        if (this.tools) {
+            safe {
+                this.calls.flush();
+            }
+            this.putCalls();
+        }
+        this.finish(if (this.begun > 0 and ended != "length") { "tool_calls" } else { ended }, stop, engine);
+    }
+}

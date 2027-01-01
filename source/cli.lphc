@@ -18,6 +18,7 @@ from tokenizer.bpe import (Tokenizer, TokenizerError);
 from tokenizer.chat import (ChatError, ChatTemplate);
 from tokenizer.text_stream import (TextStream);
 from utils.json import (JsonError);
+from utils.client import (Client);
 
 const VERSION: string = "0.1.0";
 
@@ -29,7 +30,7 @@ func usage(): string {
 MODEL is a Qwen3 or Qwen3-MoE checkpoint: a directory in Hugging Face's format, whose weights may be quantised as FP8
 or NVFP4, or a GGUF file, of several the first.
 
-serve: an OpenAI-compatible server
+serve: a server for the protocols of OpenAI and Anthropic
   --host ADDRESS               IPv4 address to listen on (127.0.0.1)
   --port PORT                  (1919)
   --served-model-name NAME     the model's id in /v1/models (MODEL)
@@ -321,7 +322,7 @@ func generate(args: list[string]): void {
     let engine = openEngine(o, files);
     let text = TextStream(tokenizer, []);
     safe {
-        engine.start(tokenizer.encode(prompt), p, -1);
+        engine.start(tokenizer.encode(prompt), p, Client(-1));
         while (true) {
             let token = engine.next();
             if (token < 0) {

@@ -15,6 +15,7 @@ from models.model_files import (ModelFiles);
 from models.qwen3 import (Qwen3Model);
 from models.safetensors import (Checkpoint, openCheckpoint);
 from platform.cpu import (LEVEL_AMX);
+from utils.client import (Client);
 
 pub const PAGE_SIZE: int = 64;
 const DENSE_CHUNK: int = 256;
@@ -58,7 +59,7 @@ pub class Engine {
     var produced: int = 0;
     var active: bool = false;
     var params: SamplingParams = SamplingParams();
-    var client: int = -1;
+    var client: Client = Client(-1);
     ## Of the running or the last request.
     pub var promptTokens: int = 0;
     pub var cachedTokens: int = 0;
@@ -101,16 +102,16 @@ pub class Engine {
         return this.model.loadAhead();
     }
 
-    ## Begin a request. Throws RequestError when the prompt does not fit. `client`: the socket of whoever asked, or -1;
-    ## when the other side closes it, `next` throws ClientGone.
-    pub modifier func start(prompt: list[int], params: SamplingParams, client: int): void {
+    ## Begin a request. Throws RequestError when the prompt does not fit. When `client`
+    ## leaves, `next` throws ClientGone.
+    pub modifier func start(prompt: list[int], params: SamplingParams, client: Client): void {
         this.finish();
         if (prompt.len() == 0) {
             throw RequestError("the prompt is empty");
         }
         if (prompt.len() >= this.context) {
-            throw RequestError(
-                i"the prompt has {$ prompt.len() $} tokens; the context of {$ this.context $} leaves no room for an answer");
+            # Anthropic's words, by which clients know that they have to shorten the conversation
+            throw RequestError(i"prompt is too long: {$ prompt.len() $} tokens > {$ this.context - 1 $} maximum");
         }
         for (id in prompt) {
             if (id < 0 or id >= this.config.vocab) {

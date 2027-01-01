@@ -17,6 +17,7 @@ from models.config import (ModelConfig);
 from models.packed import (PackedMatrix, RowReader, loadVector);
 from models.safetensors import (Checkpoint, Tensor);
 from moe.expert_cache import (ExpertCache, expertPools);
+from utils.client import (Client);
 
 # From how many units for each thread on an expert is run by one thread from start to end.
 const WHOLE_FROM: int = 2;
@@ -251,10 +252,10 @@ pub class Qwen3Model {
 
     ## Run `count` tokens (int words at `ids`) at positions `first`, `first` + 1, ...; `pageTable` holds the KV page of
     ## every `pageSize` positions of the sequence. With `wantLogits` the last token's logits are computed.
-    ## False when the peer of the socket `client` left, which ends the pass; -1 for none. A pass can take a minute, so every
-    ## layer looks.
-    pub func forward(ids: int, count: int, first: int, pageTable: int, wantLogits: bool, client: int): bool {
+    ## False when `client` left, which ends the pass. A pass can take a minute, so every layer looks.
+    pub func forward(ids: int, count: int, first: int, pageTable: int, wantLogits: bool, client: Client): bool {
         let g: ModelConfig = this.config;
+        let asker: Client = client;
         let stride = alignedWidth(g.hidden);
         var t = 0;
         while (t < count) {
@@ -263,7 +264,11 @@ pub class Qwen3Model {
         }
         var i = 0;
         while (i < g.layers) {
-            if (client >= 0 and sys.socketGone(client)) {
+            var waits = true;
+            safe {
+                waits = asker.waits();
+            }
+            if (not waits) {
                 return false;
             }
             let layer: DecoderLayer = this.layers[i];

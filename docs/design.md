@@ -12,7 +12,7 @@
 | `source/engine` | requests, sampling | `engine`, `scheduler` |
 | `source/tokenizer` | BPE, NFC, text of a stream, chat prompts | `tokenizer`, and the package `tokenizers` |
 | `source/jinja` | the template language | the package `jinja2` |
-| `source/server` | HTTP and the OpenAI protocol | `server`, and `fastapi`, `uvicorn` |
+| `source/server` | HTTP, and the protocols of OpenAI and Anthropic | `server`, and `fastapi`, `uvicorn` |
 
 ## Kernels
 

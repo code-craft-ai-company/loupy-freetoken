@@ -1,0 +1,339 @@
+@mode(host.native)
+
+# Requests of Anthropic's Messages API, rewritten as the chat request that says the same, so that there is one way from a
+# request to a prompt.
+# Upstream: convert_anthropic_prompt in python/freetoken/server/anthropic_api.py and anthropic_models.py. What upstream
+# skips without a word, such as documents, is refused here.
+
+from engine.engine import (RequestError);
+from server.tool_calls import (writeJson);
+from utils.json import (JsonDoc, JSON_ARRAY, JSON_NULL, JSON_OBJECT, JSON_STRING);
+from utils.writer import (Writer);
+
+## Claude Code begins its instructions with a block of this, which is for Anthropic's own servers. It differs from one
+## conversation to the next, so that no KV page of the long prompt behind it could be used again.
+const ACCOUNTING: string = "x-anthropic-billing-header:";
+
+## Write the chat request for `doc` to `out`. `counting`: its tokens are only counted, so there is no `max_tokens`.
+pub func writeChatRequest(doc: JsonDoc, out: Writer, counting: bool): void {
+    if (doc.kindOf(0) != JSON_OBJECT) {
+        throw RequestError("the request body must be a JSON object");
+    }
+    for (name in ["mcp_servers", "container", "output_format"]) {
+        if (doc.hasValue(0, name) and (doc.kindOf(doc.member(0, name)) != JSON_ARRAY or doc.sizeOf(doc.member(0, name)) > 0)) {
+            throw RequestError(name + " is not supported");
+        }
+    }
+    if (doc.hasValue(doc.member(0, "output_config"), "format")) {
+        throw RequestError("output_config.format is not supported (no constrained decoding)");
+    }
+    out.text("{\"model\":");
+    out.quote(doc.textMember(0, "model", ""));
+    if (not counting) {
+        if (doc.intMember(0, "max_tokens", 0) < 1) {
+            throw RequestError("max_tokens: a positive number is required");
+        }
+        for (name in ["max_tokens", "stream", "temperature", "top_k", "top_p"]) {
+            copyMember(doc, 0, name, name, out);
+        }
+        if (doc.hasValue(0, "stop_sequences") and doc.kindOf(doc.member(0, "stop_sequences")) != JSON_ARRAY) {
+            throw RequestError("stop_sequences must be a list of strings");
+        }
+        copyMember(doc, 0, "stop_sequences", "stop", out);
+    }
+    # others, such as "adaptive", leave it to the model
+    let kind = doc.textMember(doc.member(0, "thinking"), "type", "");
+    if (kind == "enabled" or kind == "disabled") {
+        out.text(",\"thinking\":{\"type\":");
+        out.quote(kind);
+        out.text("}");
+    }
+    writeTools(doc, out);
+    writeChoice(doc, out);
+    let m = Messages(doc, out);
+    safe {
+        m.write();
+    }
+    out.text("}");
+}
+
+func copyMember(doc: JsonDoc, n: int, name: string, newName: string, out: Writer): void {
+    if (doc.hasValue(n, name)) {
+        out.text(",");
+        out.quote(newName);
+        out.text(":");
+        writeJson(doc, doc.member(n, name), out);
+    }
+}
+
+func writeTools(doc: JsonDoc, out: Writer): void {
+    let all = doc.member(0, "tools");
+    if (doc.kindOf(all) == JSON_NULL) {
+        return;
+    }
+    if (doc.kindOf(all) != JSON_ARRAY) {
+        throw RequestError("tools must be a list");
+    }
+    out.text(",\"tools\":[");
+    var first = true;
+    var tool = doc.firstOf(all);
+    while (tool >= 0) {
+        let kind = doc.textMember(tool, "type", "custom");
+        let schema = doc.member(tool, "input_schema");
+        if (kind != "custom") {
+            throw RequestError("tools of the type '" + kind + "' are not supported; only custom ones with an input_schema are");
+        }
+        if (doc.kindOf(schema) != JSON_OBJECT) {
+            throw RequestError("a tool must have an input_schema, which is an object");
+        }
+        out.text(if (first) { "{\"type\":\"function\",\"function\":{\"name\":" } else { ",{\"type\":\"function\",\"function\":{\"name\":" });
+        out.quote(doc.textMember(tool, "name", ""));
+        copyMember(doc, tool, "description", "description", out);
+        out.text(",\"parameters\":");
+        if (doc.member(schema, "type") >= 0) {
+            writeJson(doc, schema, out);
+        } else {
+            out.text("{");
+            var key = doc.firstOf(schema);
+            while (key >= 0) {
+                let v = doc.nextOf(key);
+                writeJson(doc, key, out);
+                out.text(":");
+                writeJson(doc, v, out);
+                out.text(",");
+                key = doc.nextOf(v);
+            }
+            out.text("\"type\":\"object\"}");
+        }
+        out.text("}}");
+        first = false;
+        tool = doc.nextOf(tool);
+    }
+    out.text("]");
+}
+
+func writeChoice(doc: JsonDoc, out: Writer): void {
+    let choice = doc.member(0, "tool_choice");
+    if (doc.kindOf(choice) == JSON_NULL) {
+        return;
+    }
+    let kind = doc.textMember(choice, "type", "");
+    out.text(",\"tool_choice\":");
+    if (kind == "tool") {
+        out.text("{\"type\":\"function\",\"function\":{\"name\":");
+        out.quote(doc.textMember(choice, "name", ""));
+        out.text("}}");
+    } else if (kind == "auto" or kind == "none") {
+        out.quote(kind);
+    } else if (kind == "any") {
+        out.text("\"required\"");
+    } else {
+        throw RequestError("tool_choice.type must be auto, any, tool or none");
+    }
+}
+
+class Messages {
+    let doc: JsonDoc;
+    let out: Writer;
+    var some: bool = false;
+    ## The instructions before the first message, which become one. Later ones keep their place: moving them to the front
+    ## would change what was already read.
+    var front: list[string] = [];
+    ## Whether the last message made tool calls, whose results come next.
+    var called: bool = false;
+    ## Instructions that arrived between tool calls and their results, which must not be parted.
+    var held: list[string] = [];
+
+    new(doc: JsonDoc, out: Writer) {
+        this.doc = doc;
+        this.out = out;
+    }
+
+    pub modifier func write(): void {
+        let doc = this.doc;
+        let all = doc.member(0, "messages");
+        if (doc.kindOf(all) != JSON_ARRAY or doc.sizeOf(all) == 0) {
+            throw RequestError("messages must be a list with at least one message");
+        }
+        this.out.text(",\"messages\":[");
+        if (doc.hasValue(0, "system")) {
+            addText(edits: this.front, textIn(doc, doc.member(0, "system"), "system"));
+        }
+        var m = doc.firstOf(all);
+        while (m >= 0) {
+            this.message(m);
+            m = doc.nextOf(m);
+        }
+        this.release();
+        this.writeFront();
+        if (not this.some) {
+            throw RequestError("messages have no content");
+        }
+        this.out.text("]");
+    }
+
+    modifier func writeFront(): void {
+        let all: list[string] = this.front;
+        this.front = [];
+        if (all.len() > 0) {
+            this.plain("system", all.join("\n\n"));
+        }
+    }
+
+    modifier func open(role: string): void {
+        this.writeFront();
+        this.out.text(if (this.some) { ",{\"role\":" } else { "{\"role\":" });
+        this.out.quote(role);
+        this.some = true;
+    }
+
+    modifier func plain(role: string, text: string): void {
+        this.open(role);
+        this.out.text(",\"content\":");
+        this.out.quote(text);
+        this.out.text("}");
+    }
+
+    ## Write the instructions that were held back.
+    modifier func release(): void {
+        for (text in this.held) {
+            this.plain("system", text);
+        }
+        this.held = [];
+        this.called = false;
+    }
+
+    modifier func message(m: int): void {
+        let doc = this.doc;
+        let role = doc.textMember(m, "role", "");
+        let content = doc.member(m, "content");
+        if (role == "system") {
+            let text = textIn(doc, content, "a system message");
+            if (not this.some) {
+                addText(edits: this.front, text);
+            } else if (text != "" and this.called) {
+                this.held.push(text);
+            } else if (text != "") {
+                this.plain("system", text);
+            }
+            return;
+        }
+        if (role != "user" and role != "assistant") {
+            throw RequestError("messages with the role '" + role + "' are not supported");
+        }
+        if (doc.kindOf(content) == JSON_STRING) {
+            this.release();
+            this.plain(role, doc.textOf(content));
+            return;
+        }
+        if (doc.kindOf(content) != JSON_ARRAY) {
+            throw RequestError("the content of a message must be a string or a list of blocks");
+        }
+        var texts: list[string] = [];
+        var thoughts: list[string] = [];
+        var calls = 0;
+        var block = doc.firstOf(content);
+        while (block >= 0) {
+            let kind = doc.textMember(block, "type", "");
+            if (kind == "text") {
+                addText(edits: texts, doc.textMember(block, "text", ""));
+            } else if (kind == "thinking" and role == "assistant") {
+                addText(edits: thoughts, doc.textMember(block, "thinking", ""));
+            } else if (kind == "tool_use" and role == "assistant") {
+                calls = calls + 1;
+            } else if (kind == "tool_result" and role == "user") {
+                this.result(block);
+            } else if (kind != "redacted_thinking") {
+                throw RequestError("content blocks of the type '" + kind + "' are not supported in a message of the " + role);
+            }
+            block = doc.nextOf(block);
+        }
+        this.release();
+        if (texts.len() + thoughts.len() + calls == 0) {
+            return;
+        }
+        this.open(role);
+        if (thoughts.len() > 0) {
+            this.out.text(",\"reasoning_content\":");
+            this.out.quote(thoughts.join("\n\n"));
+        }
+        if (calls > 0) {
+            this.calls(content);
+            this.called = true;
+        }
+        if (texts.len() > 0) {
+            this.out.text(",\"content\":");
+            this.out.quote(texts.join(""));
+        }
+        this.out.text("}");
+    }
+
+    modifier func result(block: int): void {
+        let doc = this.doc;
+        this.open("tool");
+        this.out.text(",\"tool_call_id\":");
+        this.out.quote(doc.textMember(block, "tool_use_id", ""));
+        this.out.text(",\"content\":");
+        let given = doc.member(block, "content");
+        this.out.quote(if (doc.kindOf(given) == JSON_NULL) { "" } else { textIn(doc, given, "a tool_result") });
+        this.out.text("}");
+    }
+
+    func calls(content: int): void {
+        let doc = this.doc;
+        var before = ",\"tool_calls\":[{\"type\":\"function\",\"id\":";
+        var block = doc.firstOf(content);
+        while (block >= 0) {
+            if (doc.textMember(block, "type", "") == "tool_use") {
+                let input = doc.member(block, "input");
+                if (doc.kindOf(input) != JSON_NULL and doc.kindOf(input) != JSON_OBJECT) {
+                    throw RequestError("the input of a tool_use must be an object");
+                }
+                this.out.text(before);
+                this.out.quote(doc.textMember(block, "id", ""));
+                this.out.text(",\"function\":{\"name\":");
+                this.out.quote(doc.textMember(block, "name", ""));
+                this.out.text(",\"arguments\":");
+                if (doc.kindOf(input) == JSON_NULL) {
+                    this.out.text("{}");
+                } else {
+                    writeJson(doc, input, this.out);
+                }
+                this.out.text("}}");
+                before = ",{\"type\":\"function\",\"id\":";
+            }
+            block = doc.nextOf(block);
+        }
+        this.out.text("]");
+    }
+}
+
+func addText(edits all: list[string], text: string): void {
+    if (text != "") {
+        all.push(text);
+    }
+}
+
+## A string, or the text of a list of text blocks.
+func textIn(doc: JsonDoc, v: int, place: string): string {
+    if (doc.kindOf(v) == JSON_STRING) {
+        return doc.textOf(v);
+    }
+    if (doc.kindOf(v) != JSON_ARRAY) {
+        throw RequestError("the content of " + place + " must be a string or a list of text blocks");
+    }
+    var parts: list[string] = [];
+    var block = doc.firstOf(v);
+    while (block >= 0) {
+        let kind = doc.textMember(block, "type", "");
+        if (kind != "text") {
+            throw RequestError("content blocks of the type '" + kind + "' are not supported in " + place);
+        }
+        let text = doc.textMember(block, "text", "");
+        if (not text.startsWith(ACCOUNTING)) {
+            parts.push(text);
+        }
+        block = doc.nextOf(block);
+    }
+    return parts.join("");
+}

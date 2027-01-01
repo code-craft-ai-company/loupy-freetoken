@@ -653,7 +653,7 @@ func hasContent(doc: JsonDoc, n: int): bool {
     return doc.sizeOf(n) > 0 or kind == JSON_STRING or kind == JSON_NUMBER or kind == JSON_TRUE;
 }
 
-func writeJson(doc: JsonDoc, n: int, out: Writer): void {
+pub func writeJson(doc: JsonDoc, n: int, out: Writer): void {
     let kind = doc.kindOf(n);
     if (kind == JSON_STRING) {
         out.quoteBytes(doc.bytesAt(n), doc.bytesLength(n));
