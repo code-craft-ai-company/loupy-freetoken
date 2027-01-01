@@ -6,6 +6,7 @@
 from engine.engine import (RequestError);
 from utils.json import (JsonDoc, JSON_ARRAY, JSON_FALSE, JSON_NULL, JSON_NUMBER, JSON_OBJECT, JSON_STRING, JSON_TRUE);
 
+pub const BOUNDS: list[string] = ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"];
 const MAX_REFERENCES: int = 64;
 
 ## The schema that `schema` stands for: behind $ref, and in an allOf of one. `root`: where "#" is.
@@ -72,8 +73,10 @@ pub func typesOf(doc: JsonDoc, schema: int): list[string] {
         out.push("object");
     } else if (hasAny(doc, schema, ["items", "prefixItems", "minItems", "maxItems"])) {
         out.push("array");
-    } else if (hasAny(doc, schema, ["minLength", "maxLength"])) {
+    } else if (hasAny(doc, schema, ["minLength", "maxLength", "pattern"])) {
         out.push("string");
+    } else if (hasAny(doc, schema, BOUNDS)) {
+        out.push("number");
     }
     if (out.len() > 0 and doc.boolMember(schema, "nullable", false)) {
         out.push("null");

@@ -1,0 +1,886 @@
+@mode(host.native)
+
+# The strings that match a regular expression, as a part of a grammar.
+#
+# The expressions are those of ECMAScript, as JSON Schema recommends, without what cannot be told from the characters
+# so far: references to groups, looking ahead or behind, and word boundaries. An expression becomes an automaton of
+# characters. That is then followed together with the length of the string, and with how much of a closing tag may have
+# been read, and ways that cannot come to an end are left out, so that no answer gets stuck on one.
+
+from engine.grammar import (Grammar);
+from utils.table import (Table);
+
+## The expression is not supported, or nothing matches it.
+pub class PatternError : Exception {}
+
+const MAX_STATES: int = 20000;
+const MAX_REPEAT: int = 2000;
+const MAX_DEPTH: int = 60;
+## The most combinations of a state, a length and a part of a tag.
+const MAX_PAIRS: int = 2000000;
+const LAST: int = 1114111;
+
+# what an edge needs
+const E_NOTHING: int = 0;
+const E_BEGIN: int = 1;
+const E_END: int = 2;
+const E_CHARACTER: int = 3;
+
+const TAG: string = "</parameter>";
+
+## Sets of characters are lists of a first and a last one for each range, in order and apart.
+const SPACES: list[int] = [9, 13, 32, 32, 160, 160, 5760, 5760, 8192, 8202, 8232, 8233, 8239, 8239, 8287, 8287, 12288, 12288,
+    65279, 65279];
+const DIGITS: list[int] = [48, 57];
+const WORDS: list[int] = [48, 57, 65, 90, 95, 95, 97, 122];
+
+class Automaton {
+    let text: list[int];
+    ## Only these characters can be written at all.
+    let writable: list[int];
+    var at: int = 0;
+    var depth: int = 0;
+    # of each state its first edge; of each edge what it needs, where it goes, its set, the next one
+    var firsts: list[int] = [];
+    let edges: Table = Table();
+    pub var sets: list[list[int]] = [];
+
+    new(text: list[int], writable: list[int]) {
+        this.text = text;
+        this.writable = writable;
+    }
+
+    pub func release(): void {
+        this.edges.release();
+    }
+
+    pub func states(): int {
+        return this.firsts.len();
+    }
+
+    pub func firstEdge(state: int): int {
+        return this.firsts[state];
+    }
+
+    pub func need(edge: int): int {
+        return this.edges.get(4 * edge);
+    }
+
+    pub func target(edge: int): int {
+        return this.edges.get(4 * edge + 1);
+    }
+
+    pub func setOf(edge: int): int {
+        return this.edges.get(4 * edge + 2);
+    }
+
+    pub func nextEdge(edge: int): int {
+        return this.edges.get(4 * edge + 3);
+    }
+
+    modifier func state(): int {
+        if (this.firsts.len() >= MAX_STATES) {
+            throw PatternError("it is too large");
+        }
+        this.firsts.push(-1);
+        return this.firsts.len() - 1;
+    }
+
+    modifier func edge(a: int, need: int, b: int, set: int): void {
+        let n = this.edges.size() / 4;
+        this.edges.push(need);
+        this.edges.push(b);
+        this.edges.push(set);
+        this.edges.push(this.firsts[a]);
+        this.firsts[a] = n;
+    }
+
+    modifier func reading(a: int, given: list[int], b: int): void {
+        let set: list[int] = common(given, this.writable);
+        if (set.len() > 0) {
+            this.sets.push(set);
+            this.edge(a, E_CHARACTER, b, this.sets.len() - 1);
+        }
+    }
+
+    ## Make all of it; the first and the last state. The match may be anywhere in the string.
+    pub modifier func whole(): (int, int) {
+        let start = this.state();
+        let found = this.choice();
+        if (this.at < this.text.len()) {
+            throw PatternError("a ) has no (");
+        }
+        this.edge(start, E_NOTHING, found.0, 0);
+        this.reading(start, [0, LAST], start);
+        let end = this.state();
+        this.edge(found.1, E_NOTHING, end, 0);
+        this.reading(end, [0, LAST], end);
+        return (start, end);
+    }
+
+    func peek(ahead: int): int {
+        return if (this.at + ahead < this.text.len()) { this.text[this.at + ahead] } else { -1 };
+    }
+
+    modifier func take(): int {
+        let c = this.peek(0);
+        if (c < 0) {
+            throw PatternError("it ends too early");
+        }
+        this.at = this.at + 1;
+        return c;
+    }
+
+    modifier func choice(): (int, int) {
+        this.depth = this.depth + 1;
+        if (this.depth > MAX_DEPTH) {
+            throw PatternError("its groups are nested too deeply");
+        }
+        let start = this.state();
+        let end = this.state();
+        var more = true;
+        while (more) {
+            var last = this.state();
+            this.edge(start, E_NOTHING, last, 0);
+            # until | or )
+            while (this.peek(0) >= 0 and this.peek(0) != 124 and this.peek(0) != 41) {
+                last = this.repeated(last);
+            }
+            this.edge(last, E_NOTHING, end, 0);
+            more = this.peek(0) == 124;
+            if (more) {
+                this.at = this.at + 1;
+            }
+        }
+        this.depth = this.depth - 1;
+        return (start, end);
+    }
+
+    ## An atom and its quantifier, from the state `start` on; the state behind them.
+    modifier func repeated(start: int): int {
+        let begin = this.at;
+        let one = this.atom();
+        let behind = this.at;
+        let times = this.quantifier();
+        let after = this.at;
+        var last = start;
+        var i = 0;
+        # every further copy is read from the text again; the first one is used if any is
+        while (i < times.0 or i < times.1 or i == 0 and times.1 < 0) {
+            # not one variable with a pair: assigned again, Loup 1.36.3 frees it twice in an incremental build
+            var head = one.0;
+            var tail = one.1;
+            if (i > 0) {
+                this.at = begin;
+                let copy = this.atom();
+                head = copy.0;
+                tail = copy.1;
+            }
+            let next = this.state();
+            this.edge(last, E_NOTHING, head, 0);
+            this.edge(tail, E_NOTHING, next, 0);
+            if (i >= times.0) {
+                this.edge(last, E_NOTHING, next, 0);
+            }
+            if (times.1 < 0 and i + 1 >= times.0) {
+                # the last copy may come again
+                this.edge(tail, E_NOTHING, head, 0);
+            }
+            last = next;
+            i = i + 1;
+        }
+        this.at = if (behind > after) { behind } else { after };
+        return last;
+    }
+
+    ## How often: at least, and at most or -1.
+    modifier func quantifier(): (int, int) {
+        let c = this.peek(0);
+        var least = 0;
+        var most = -1;
+        if (c == 43) {
+            least = 1;
+        } else if (c == 63) {
+            most = 1;
+        } else if (c == 123) {
+            let found = this.counts();
+            if (found.0 < 0) {
+                return (1, 1);
+            }
+            least = found.0;
+            most = found.1;
+            this.at = this.at + found.2 - 1;
+        } else if (c != 42) {
+            return (1, 1);
+        }
+        this.at = this.at + 1;
+        # a lazy one matches the same strings
+        if (this.peek(0) == 63) {
+            this.at = this.at + 1;
+        }
+        let next = this.peek(0);
+        if (next == 42 or next == 43 or next == 63) {
+            throw PatternError("a quantifier follows another one");
+        }
+        return (least, most);
+    }
+
+    ## {2}, {2,} or {2,5}: the counts and the length, or -1 when the { stands for itself.
+    func counts(): (int, int, int) {
+        var i = 1;
+        var first = -1;
+        var second = -1;
+        var comma = false;
+        while (this.peek(i) >= 48 and this.peek(i) <= 57 or this.peek(i) == 44 and not comma and first >= 0) {
+            let c = this.peek(i);
+            if (c == 44) {
+                comma = true;
+            } else {
+                let now = if (comma) { second } else { first };
+                let v = 10 * (if (now < 0) { 0 } else { now }) + c - 48;
+                if (v > MAX_REPEAT) {
+                    throw PatternError("it repeats something too often");
+                }
+                if (comma) {
+                    second = v;
+                } else {
+                    first = v;
+                }
+            }
+            i = i + 1;
+        }
+        if (this.peek(i) != 125 or first < 0) {
+            return (-1, -1, 0);
+        }
+        if (second >= 0 and second < first) {
+            throw PatternError("the numbers in {} are out of order");
+        }
+        return (first, if (comma) { second } else { first }, i + 1);
+    }
+
+    modifier func atom(): (int, int) {
+        let c = this.take();
+        if (c == 40) {
+            if (this.peek(0) == 63) {
+                this.at = this.at + 1;
+                let kind = this.take();
+                # (?<name> and, as in Python, (?P<name>
+                let named = kind == 60 and this.peek(0) != 61 and this.peek(0) != 33 or kind == 80 and this.peek(0) == 60;
+                if (kind != 58 and not named) {
+                    throw PatternError("groups with (? are only supported as (?: and with a name");
+                }
+                while (named and this.take() != 62) {
+                }
+            }
+            let inner = this.choice();
+            if (this.take() != 41) {
+                throw PatternError("a group is not closed");
+            }
+            return inner;
+        }
+        if (c == 42 or c == 43 or c == 63) {
+            throw PatternError("a quantifier has nothing to repeat");
+        }
+        let start = this.state();
+        let end = this.state();
+        if (c == 94) {
+            this.edge(start, E_BEGIN, end, 0);
+        } else if (c == 36) {
+            this.edge(start, E_END, end, 0);
+        } else if (c == 46) {
+            this.reading(start, outside([10, 10, 13, 13, 8232, 8233]), end);
+        } else if (c == 91) {
+            this.reading(start, this.bracket(), end);
+        } else if (c == 92) {
+            this.reading(start, this.escape(false), end);
+        } else {
+            this.reading(start, [c, c], end);
+        }
+        return (start, end);
+    }
+
+    ## Behind a [.
+    modifier func bracket(): list[int] {
+        let negated = this.peek(0) == 94;
+        if (negated) {
+            this.at = this.at + 1;
+        }
+        var all: list[int] = [];
+        while (this.peek(0) != 93) {
+            let low: list[int] = this.member();
+            if (this.peek(0) == 45 and this.peek(1) != 93 and this.peek(1) >= 0) {
+                this.at = this.at + 1;
+                let high: list[int] = this.member();
+                if (not isOne(low) or not isOne(high) or low[0] > high[0]) {
+                    throw PatternError("a range in [] is out of order");
+                }
+                add(edits: all, [low[0], high[0]]);
+            } else {
+                add(edits: all, low);
+            }
+        }
+        this.at = this.at + 1;
+        let set: list[int] = ordered(all);
+        return if (negated) { outside(set) } else { set };
+    }
+
+    modifier func member(): list[int] {
+        let c = this.take();
+        return if (c == 92) { this.escape(true) } else { [c, c] };
+    }
+
+    ## Behind a backslash.
+    modifier func escape(bracket: bool): list[int] {
+        let c = this.take();
+        if (c == 100) {
+            return DIGITS;
+        }
+        if (c == 68) {
+            return outside(DIGITS);
+        }
+        if (c == 119) {
+            return WORDS;
+        }
+        if (c == 87) {
+            return outside(WORDS);
+        }
+        if (c == 115) {
+            return SPACES;
+        }
+        if (c == 83) {
+            return outside(SPACES);
+        }
+        if (c == 98 and bracket) {
+            return [8, 8];
+        }
+        let simple = "tnvfr".indexOf(asciiName(c));
+        if (simple >= 0 and asciiName(c) != "") {
+            return [9 + simple, 9 + simple];
+        }
+        if (c == 48 and not (this.peek(0) >= 48 and this.peek(0) <= 57)) {
+            return [0, 0];
+        }
+        if (c == 120) {
+            let v = this.hex(2);
+            return [v, v];
+        }
+        if (c == 117) {
+            var v = 0;
+            if (this.peek(0) == 123) {
+                this.at = this.at + 1;
+                var size = 0;
+                while (this.peek(size) != 125 and size < 7) {
+                    size = size + 1;
+                }
+                v = this.hex(size);
+                if (this.take() != 125 or v > LAST) {
+                    throw PatternError("a \\u is not complete");
+                }
+            } else {
+                v = this.hex(4);
+                if (v >= 55296 and v <= 56319 and this.peek(0) == 92 and this.peek(1) == 117) {
+                    # the two halves of one character
+                    this.at = this.at + 2;
+                    v = 65536 + (v - 55296) * 1024 + this.hex(4) - 56320;
+                }
+            }
+            return [v, v];
+        }
+        if (isLetter(c) or c >= 48 and c <= 57 or c > 127) {
+            throw PatternError("\\" + asciiName(c) + " is not supported");
+        }
+        return [c, c];
+    }
+
+    modifier func hex(size: int): int {
+        var v = 0;
+        var i = 0;
+        while (i < size) {
+            let digit = "0123456789abcdef".indexOf(asciiName(this.take()).toLowerCase());
+            if (digit < 0) {
+                throw PatternError("a hexadecimal number is not complete");
+            }
+            v = 16 * v + digit;
+            i = i + 1;
+        }
+        if (size == 0) {
+            throw PatternError("a hexadecimal number is not complete");
+        }
+        return v;
+    }
+}
+
+func asciiName(c: int): string {
+    let all = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    if (c >= 48 and c <= 57) {
+        return all.slice(c - 48, c - 47);
+    }
+    if (c >= 65 and c <= 90) {
+        return all.slice(c - 55, c - 54);
+    }
+    return if (c >= 97 and c <= 122) { all.slice(c - 61, c - 60) } else { "?" };
+}
+
+func isLetter(c: int): bool {
+    return c >= 65 and c <= 90 or c >= 97 and c <= 122;
+}
+
+# --- sets of characters ---
+
+func add(edits all: list[int], more: list[int]): void {
+    for (v in more) {
+        all.push(v);
+    }
+}
+
+func isOne(set: list[int]): bool {
+    return set.len() == 2 and set[0] == set[1];
+}
+
+func ordered(given: list[int]): list[int] {
+    var out: list[int] = [];
+    var begin = -1;
+    while (true) {
+        # the range that begins next, and everything that touches it
+        var low = -1;
+        var i = 0;
+        while (i < given.len()) {
+            if (given[i + 1] > begin and (low < 0 or given[i] < low)) {
+                low = given[i];
+            }
+            i = i + 2;
+        }
+        if (low < 0) {
+            return out;
+        }
+        low = if (low > begin) { low } else { begin + 1 };
+        var high = low - 1;
+        var grew = true;
+        while (grew) {
+            grew = false;
+            i = 0;
+            while (i < given.len()) {
+                if (given[i] <= high + 1 and given[i + 1] > high) {
+                    high = given[i + 1];
+                    grew = true;
+                }
+                i = i + 2;
+            }
+        }
+        out.push(low);
+        out.push(high);
+        begin = high;
+    }
+}
+
+## All characters that are not in `set`.
+func outside(set: list[int]): list[int] {
+    var out: list[int] = [];
+    var next = 0;
+    var i = 0;
+    while (i < set.len()) {
+        if (set[i] > next) {
+            out.push(next);
+            out.push(set[i] - 1);
+        }
+        next = set[i + 1] + 1;
+        i = i + 2;
+    }
+    if (next <= LAST) {
+        out.push(next);
+        out.push(LAST);
+    }
+    return out;
+}
+
+func common(a: list[int], b: list[int]): list[int] {
+    var out: list[int] = [];
+    var i = 0;
+    while (i < a.len()) {
+        var k = 0;
+        while (k < b.len()) {
+            let low = if (a[i] > b[k]) { a[i] } else { b[k] };
+            let high = if (a[i + 1] < b[k + 1]) { a[i + 1] } else { b[k + 1] };
+            if (low <= high) {
+                out.push(low);
+                out.push(high);
+            }
+            k = k + 2;
+        }
+        i = i + 2;
+    }
+    return out;
+}
+
+# --- characters as bytes ---
+
+## The characters of `set`, then `next`. `quoted`: as in a JSON string, where some are written with a backslash.
+func characters(g: Grammar, set: list[int], quoted: bool, next: int): int {
+    var n = -1;
+    let plain: list[int] = common(set, [0, 127]);
+    let escaped: list[int] = if (quoted) { common(set, [0, 31, 34, 34, 92, 92]) } else { [] };
+    var i = 0;
+    while (i < escaped.len()) {
+        var c = escaped[i];
+        while (c <= escaped[i + 1]) {
+            let short = shortName(c);
+            n = either(g, n, if (short > 0) { g.byte(92, g.byte(short, next)) } else {
+                g.literal("\\u00" + (if (c >= 16) { "1" } else { "0" }), g.byte("0123456789abcdef".byteAt(c % 16) as int, next)) });
+            c = c + 1;
+        }
+        i = i + 2;
+    }
+    let free: list[int] = if (quoted) { common(plain, [32, 33, 35, 91, 93, 127]) } else { plain };
+    if (free.len() > 0) {
+        n = either(g, n, g.oneOf(free, [], next));
+    }
+    # well-formed UTF-8 has no halves of pairs
+    let wide: list[int] = common(set, [128, 2047, 2048, 55295, 57344, 65535, 65536, LAST]);
+    i = 0;
+    while (i < wide.len()) {
+        n = either(g, n, wideRange(g, wide[i], wide[i + 1], next));
+        i = i + 2;
+    }
+    return n;
+}
+
+func shortName(c: int): int {
+    if (c == 34 or c == 92) {
+        return c;
+    }
+    # the letters of b, t, n, f and r
+    return if (c == 8) { 98 } else if (c == 9) { 116 } else if (c == 10) { 110 } else if (c == 12) { 102 } else if (c == 13) { 114 } else { 0 };
+}
+
+func either(g: Grammar, a: int, b: int): int {
+    return if (a < 0) { b } else { g.fork(b, a) };
+}
+
+## Characters whose UTF-8 has the same length: split until each byte has a range of its own.
+func wideRange(g: Grammar, low: int, high: int, next: int): int {
+    let size = if (low < 2048) { 2 } else if (low < 65536) { 3 } else { 4 };
+    var i = 1;
+    while (i < size) {
+        let rest = (1 << (6 * i)) - 1;
+        if (low >> (6 * i) != high >> (6 * i)) {
+            if ((low & rest) != 0) {
+                return g.fork(wideRange(g, low, low | rest, next), wideRange(g, (low | rest) + 1, high, next));
+            }
+            if ((high & rest) != rest) {
+                let middle = (high >> (6 * i)) << (6 * i);
+                return g.fork(wideRange(g, low, middle - 1, next), wideRange(g, middle, high, next));
+            }
+        }
+        i = i + 1;
+    }
+    var n = next;
+    i = 0;
+    while (i < size - 1) {
+        n = g.oneOf([128 + (low >> (6 * i)) % 64, 128 + (high >> (6 * i)) % 64], [], n);
+        i = i + 1;
+    }
+    let lead = if (size == 2) { 192 } else if (size == 3) { 224 } else { 240 };
+    return g.oneOf([lead + (low >> (6 * i)), lead + (high >> (6 * i))], [], n);
+}
+
+# --- the automaton as a part of a grammar ---
+
+func codePoints(text: string): list[int] {
+    var out: list[int] = [];
+    var i = 0;
+    while (i < text.byteLength()) {
+        let c = text.byteAt(i) as int;
+        let size = if (c < 128) { 1 } else if (c < 224) { 2 } else if (c < 240) { 3 } else { 4 };
+        var v = if (size == 1) { c } else if (size == 2) { c % 32 } else if (size == 3) { c % 16 } else { c % 8 };
+        var k = 1;
+        while (k < size) {
+            v = 64 * v + (text.byteAt(i + k) as int) % 64;
+            k = k + 1;
+        }
+        out.push(v);
+        i = i + size;
+    }
+    return out;
+}
+
+## The part for the strings that match `pattern` and have from `least` to `most` characters, `most` < 0: any number. Then
+## comes `end`. `quoted`: inside a JSON string; otherwise as they are, up to a closing tag that they do not contain.
+pub func matching(g: Grammar, pattern: string, least: int, most: int, quoted: bool, end: int): int {
+    let writable: list[int] = if (quoted) { [0, 55295, 57344, LAST] } else { [9, 10, 13, 13, 32, 126, 128, 55295, 57344, LAST] };
+    let a = Automaton(codePoints(pattern), writable);
+    let p = Product(g, a, least, most, quoted);
+    var made = -1;
+    try {
+        safe {
+            made = p.make(end);
+        }
+    } finally {
+        p.release();
+        a.release();
+    }
+    if (made < 0) {
+        throw PatternError("no string matches it");
+    }
+    return made;
+}
+
+class Product {
+    let g: Grammar;
+    let a: Automaton;
+    let least: int;
+    let most: int;
+    let quoted: bool;
+    ## Lengths are counted up to here.
+    let top: int;
+    ## Of a state: where its ways by a character begin in `ways`, how many, whether the string may end there. -1: not known.
+    let known: Table = Table();
+    let ways: Table = Table();
+    ## The number of a pair + 1, by its key; and of each pair its key.
+    let numbers: Table = Table();
+    let keys: Table = Table();
+    ## Between pairs: from, to, the set.
+    let links: Table = Table();
+    let good: Table = Table();
+    var sets: list[list[int]] = [];
+    # the sets cut by what they do to a tag: for a set and a part of the tag, three sets; -1: not known
+    let cuts: Table = Table();
+
+    new(g: Grammar, a: Automaton, least: int, most: int, quoted: bool) {
+        this.g = g;
+        this.a = a;
+        this.least = least;
+        this.most = most;
+        this.quoted = quoted;
+        this.top = if (most >= 0) { most } else { least };
+    }
+
+    pub func release(): void {
+        for (t in [this.known, this.ways, this.numbers, this.keys, this.links, this.good, this.cuts]) {
+            t.release();
+        }
+    }
+
+    func tags(): int {
+        return if (this.quoted) { 1 } else { TAG.len() };
+    }
+
+    pub modifier func make(end: int): int {
+        let g = this.g;
+        let a: Automaton = this.a;
+        var start = 0;
+        var last = 0;
+        safe {
+            let ends = a.whole();
+            start = ends.0;
+            last = ends.1;
+        }
+        for (set in a.sets) {
+            this.sets.push(set);
+        }
+        fill(this.cuts, 3 * this.sets.len() * this.tags(), -1);
+        # one state more stands for the beginning
+        let count = a.states() + 1;
+        if (count * (this.top + 1) * this.tags() > MAX_PAIRS) {
+            throw PatternError("it is too large, together with the lengths");
+        }
+        fill(this.known, 3 * count, -1);
+        fill(this.numbers, count * (this.top + 1) * this.tags(), 0);
+        this.number(this.keyOf(count - 1, 0, 0));
+        var i = 0;
+        while (i < this.keys.size()) {
+            this.follow(i, start, last);
+            i = i + 1;
+        }
+        # which pairs lead to an end
+        i = 0;
+        while (i < this.keys.size()) {
+            this.good.push(if (this.mayEnd(i)) { 1 } else { 0 });
+            i = i + 1;
+        }
+        var changed = true;
+        while (changed) {
+            changed = false;
+            i = this.links.size() - 3;
+            while (i >= 0) {
+                if (this.good.get(this.links.get(i)) == 0 and this.good.get(this.links.get(i + 1)) == 1) {
+                    this.good.put(this.links.get(i), 1);
+                    changed = true;
+                }
+                i = i - 3;
+            }
+        }
+        if (this.good.get(0) == 0) {
+            return -1;
+        }
+        var places: list[int] = [];
+        i = 0;
+        while (i < this.keys.size()) {
+            places.push(if (this.good.get(i) == 1) { g.open() } else { -1 });
+            i = i + 1;
+        }
+        # the links of a pair stand together, in the order of the pairs
+        var link = 0;
+        i = 0;
+        while (i < places.len()) {
+            var n = if (this.mayEnd(i)) { end } else { -1 };
+            while (link < this.links.size() and this.links.get(link) == i) {
+                let to = places[this.links.get(link + 1)];
+                if (to >= 0) {
+                    n = either(g, n, characters(g, this.sets[this.links.get(link + 2)], this.quoted, to));
+                }
+                link = link + 3;
+            }
+            if (places[i] >= 0) {
+                g.aim(places[i], n);
+            }
+            i = i + 1;
+        }
+        return places[0];
+    }
+
+    func keyOf(state: int, length: int, tag: int): int {
+        return (state * (this.top + 1) + length) * this.tags() + tag;
+    }
+
+    func number(key: int): int {
+        if (this.numbers.get(key) == 0) {
+            this.keys.push(key);
+            this.numbers.put(key, this.keys.size());
+        }
+        return this.numbers.get(key) - 1;
+    }
+
+    func stateOf(pair: int): int {
+        return this.keys.get(pair) / this.tags() / (this.top + 1);
+    }
+
+    func lengthOf(pair: int): int {
+        return this.keys.get(pair) / this.tags() % (this.top + 1);
+    }
+
+    func mayEnd(pair: int): bool {
+        return this.known.get(3 * this.stateOf(pair) + 2) == 1 and this.lengthOf(pair) >= this.least;
+    }
+
+    ## Find the links of a pair.
+    modifier func follow(pair: int, start: int, last: int): void {
+        let state = this.stateOf(pair);
+        if (this.known.get(3 * state) < 0) {
+            let first = state == this.a.states();
+            this.explore(state, if (first) { start } else { state }, first, last);
+        }
+        var length = this.lengthOf(pair) + 1;
+        if (length > this.top) {
+            if (this.most >= 0) {
+                return;
+            }
+            length = this.top;
+        }
+        let tag = this.keys.get(pair) % this.tags();
+        let begin = this.known.get(3 * state);
+        var i = begin;
+        while (i < begin + 2 * this.known.get(3 * state + 1)) {
+            let set = this.ways.get(i);
+            let to = this.ways.get(i + 1);
+            if (this.quoted) {
+                this.link(pair, this.keyOf(to, length, 0), set);
+            } else {
+                let cut = 3 * (set * this.tags() + tag);
+                if (this.cuts.get(cut) == -1) {
+                    this.cutUp(set, tag, cut);
+                }
+                # text, the next character of the tag, and a < that begins it again
+                this.linkSome(pair, this.keyOf(to, length, 0), this.cuts.get(cut));
+                if (tag + 1 < this.tags()) {
+                    this.linkSome(pair, this.keyOf(to, length, tag + 1), this.cuts.get(cut + 1));
+                }
+                this.linkSome(pair, this.keyOf(to, length, 1), this.cuts.get(cut + 2));
+            }
+            i = i + 2;
+        }
+    }
+
+    func linkSome(pair: int, key: int, set: int): void {
+        if (set >= 0) {
+            this.link(pair, key, set);
+        }
+    }
+
+    func link(pair: int, key: int, set: int): void {
+        let to = this.number(key);
+        this.links.push(pair);
+        this.links.push(to);
+        this.links.push(set);
+    }
+
+    modifier func cutUp(set: int, tag: int, cut: int): void {
+        let next = TAG.byteAt(tag) as int;
+        let all: list[int] = this.sets[set];
+        let others = if (next == 60) { [0, 59, 61, LAST] } else if (next < 60) { [0, next - 1, next + 1, 59, 61, LAST] } else {
+            [0, 59, 61, next - 1, next + 1, LAST] };
+        this.cuts.put(cut, this.newSet(common(all, others)));
+        this.cuts.put(cut + 1, this.newSet(common(all, [next, next])));
+        this.cuts.put(cut + 2, if (next == 60) { -2 } else { this.newSet(common(all, [60, 60])) });
+    }
+
+    modifier func newSet(set: list[int]): int {
+        if (set.len() == 0) {
+            return -2;
+        }
+        this.sets.push(set);
+        return this.sets.len() - 1;
+    }
+
+    ## What can come behind a state: every way by a character, and whether the string may end.
+    modifier func explore(name: int, state: int, atBegin: bool, last: int): void {
+        let a = this.a;
+        let begin = this.ways.size();
+        var ends = 0;
+        # a state twice: as it is, and behind a $, where only the end can come
+        var seen: list[bool] = [];
+        var i = 0;
+        while (i < 2 * a.states()) {
+            seen.push(false);
+            i = i + 1;
+        }
+        var open = [2 * state];
+        seen[2 * state] = true;
+        i = 0;
+        while (i < open.len()) {
+            let now = open[i] / 2;
+            let over = open[i] % 2;
+            if (now == last) {
+                ends = 1;
+            }
+            var e = a.firstEdge(now);
+            while (e >= 0) {
+                let need = a.need(e);
+                if (need == E_CHARACTER) {
+                    if (over == 0) {
+                        this.ways.push(a.setOf(e));
+                        this.ways.push(a.target(e));
+                    }
+                } else if (need != E_BEGIN or atBegin) {
+                    let next = 2 * a.target(e) + (if (need == E_END) { 1 } else { over });
+                    if (not seen[next]) {
+                        seen[next] = true;
+                        open.push(next);
+                    }
+                }
+                e = a.nextEdge(e);
+            }
+            i = i + 1;
+        }
+        this.known.put(3 * name, begin);
+        this.known.put(3 * name + 1, (this.ways.size() - begin) / 2);
+        this.known.put(3 * name + 2, ends);
+    }
+}
+
+func fill(t: Table, n: int, v: int): void {
+    var i = 0;
+    while (i < n) {
+        t.push(v);
+        i = i + 1;
+    }
+}
