@@ -9,9 +9,11 @@
 
 from engine.engine import (RequestError);
 from engine.grammar import (Grammar, N_ADD, N_ITEM, N_LEAST, N_LEFT, N_MEMBER, N_MOST, N_PICK, N_REQUIRE);
-from server.schema import (alternativesOf, argumentsOf, hasType, isRaw, resolved, typesOf);
+from server.number_range import (Decimal, compared, decimalOf, numbersBetween);
+from server.pattern import (PatternError, matching);
+from server.schema import (alternativesOf, argumentsOf, hasAny, hasType, isRaw, resolved, typesOf, BOUNDS);
 from server.tool_calls import (writeJson, TOOL_FORMAT_XML);
-from utils.json import (JsonDoc, JSON_ARRAY, JSON_FALSE, JSON_NULL, JSON_OBJECT, JSON_STRING);
+from utils.json import (JsonDoc, JSON_ARRAY, JSON_FALSE, JSON_NULL, JSON_NUMBER, JSON_OBJECT, JSON_STRING, JSON_TRUE);
 from utils.writer import (Writer);
 import platform.sys as sys;
 
@@ -325,7 +327,7 @@ class Constraint {
                 one = doc.nextOf(one);
             }
         } else if (types.len() == 0 or types.contains("string")) {
-            ways.push(this.rawText(this.bound(s, "minLength", 0), this.bound(s, "maxLength", -1)));
+            ways.push(this.string(s, false));
         }
     }
 
@@ -401,9 +403,9 @@ class Constraint {
         }
         for (kind in types) {
             if (kind == "string") {
-                ways.push(this.stringOf(this.bound(s, "minLength", 0), this.bound(s, "maxLength", -1)));
+                ways.push(this.string(s, true));
             } else if (kind == "integer" or kind == "number") {
-                ways.push(this.number(kind == "number"));
+                ways.push(this.between(s, kind == "number"));
             } else if (kind == "boolean") {
                 ways.push(this.word("true"));
                 ways.push(this.word("false"));
@@ -488,11 +490,16 @@ class Constraint {
         while (key >= 0) {
             let name = doc.textOf(key);
             let known = ["type", "enum", "const", "properties", "required", "additionalProperties", "items", "prefixItems",
-                "minItems", "maxItems", "minLength", "maxLength", "anyOf", "oneOf", "nullable"];
+                "minItems", "maxItems", "minLength", "maxLength", "pattern", "minimum", "maximum", "exclusiveMinimum",
+                "exclusiveMaximum", "anyOf", "oneOf", "nullable"];
             if (not known.contains(name) and not isNote(name)) {
                 throw RequestError("strict schema: the keyword '" + name + "' is not supported");
             }
             key = doc.nextOf(doc.nextOf(key));
+        }
+        if (this.valuesOf(s).len() > 0 and (hasAny(doc, s, BOUNDS) or hasAny(doc, s, ["pattern", "minLength", "maxLength",
+            "minItems", "maxItems", "items", "prefixItems", "properties", "required", "additionalProperties"]))) {
+            throw RequestError("strict schema: enum or const beside other keywords than type is not supported");
         }
         if (alternativesOf(doc, s) >= 0 and (typesOf(doc, s).len() > 0 or this.valuesOf(s).len() > 0)) {
             throw RequestError("strict schema: anyOf beside other keywords is not supported");
@@ -525,6 +532,75 @@ class Constraint {
 
     func word(text: string): int {
         return this.g.literal(text, this.back);
+    }
+
+    ## The strings of a schema. `quoted`: as JSON, or as a parameter in XML.
+    func string(s: int, quoted: bool): int {
+        let g = this.g;
+        let least = this.bound(s, "minLength", 0);
+        let most = this.bound(s, "maxLength", -1);
+        let pattern = this.doc.member(s, "pattern");
+        if (this.doc.kindOf(pattern) == JSON_STRING) {
+            if (most >= 0 and least > most) {
+                throw RequestError("minLength in a schema is more than maxLength");
+            }
+            let text = this.doc.textOf(pattern);
+            try {
+                if (quoted) {
+                    return g.byte(34, matching(g, text, least, most, true, g.byte(34, this.back)));
+                }
+                return matching(g, text, least, most, false, g.literal("\n</parameter>", this.back));
+            } catch (PatternError as e) {
+                this.refuse("the pattern '" + text + "' is not supported: " + e.message, this.strict);
+            }
+        }
+        return if (quoted) { this.stringOf(least, most) } else { this.rawText(least, most) };
+    }
+
+    ## The numbers of a schema.
+    func between(s: int, fraction: bool): int {
+        let doc = this.doc;
+        if (not hasAny(doc, s, BOUNDS)) {
+            return this.number(fraction);
+        }
+        let low = this.tighter(s, "minimum", "exclusiveMinimum", true);
+        let high = this.tighter(s, "maximum", "exclusiveMaximum", false);
+        let n = numbersBetween(this.g, this.back, low.0, low.1, low.2, high.0, high.1, high.2, fraction);
+        if (n < 0) {
+            throw RequestError("no number lies between the bounds in a schema");
+        }
+        return n;
+    }
+
+    ## Whether there is a bound on one side, the bound, and whether it belongs to the numbers.
+    func tighter(s: int, name: string, without: string, low: bool): (bool, Decimal, bool) {
+        let doc = this.doc;
+        let closed = doc.member(s, name);
+        let open = doc.member(s, without);
+        for (v in [closed, open]) {
+            if (v >= 0 and doc.kindOf(v) != JSON_NUMBER and not (v == open and (doc.kindOf(v) == JSON_TRUE or doc.kindOf(v) == JSON_FALSE))) {
+                throw RequestError("the bounds in a schema must be numbers");
+            }
+        }
+        if (doc.kindOf(open) != JSON_NUMBER) {
+            if (closed < 0) {
+                return (false, Decimal(), true);
+            }
+            # before draft 6 it only said how to read the other one
+            return (true, decimalOf(this.numberText(closed)), doc.kindOf(open) != JSON_TRUE);
+        }
+        let b = decimalOf(this.numberText(open));
+        if (closed < 0) {
+            return (true, b, false);
+        }
+        let a = decimalOf(this.numberText(closed));
+        let order = compared(a, b);
+        # of two equal ones the one without the bound says more
+        return if (if (low) { order > 0 } else { order < 0 }) { (true, a, true) } else { (true, b, false) };
+    }
+
+    func numberText(v: int): string {
+        return sys.stringLoad(this.doc.bytesAt(v), this.doc.bytesLength(v));
     }
 
     func number(fraction: bool): int {

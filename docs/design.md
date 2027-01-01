@@ -134,6 +134,10 @@ The sampler first chooses freely and asks whether that token is allowed. Only if
 made again. That gives the same probabilities as trying them all each time, but for the edge of top-k and top-p. With
 Qwen3-0.6B a token takes 42 to 43 ms with a grammar and 41 to 44 without.
 
+A `pattern` becomes an automaton of characters (`server/pattern.lphc`), which is followed together with the length of the
+string and, in the XML of calls, with the part of a closing tag that was read. Ways that cannot end are left out. Bounds of
+numbers are compared digit by digit as decimals (`server/number_range.lphc`).
+
 A grammar must never lead to a place where nothing can follow. That is why no space is read before a bracket that may not
 close yet, and why a tag cannot begin in a string that would then be too short to end and too long to go on.
 

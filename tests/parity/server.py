@@ -3,6 +3,7 @@
 
 import http.client
 import json
+import re
 import socket
 import subprocess
 import sys
@@ -417,6 +418,21 @@ def run_constrained(pid: int) -> None:
         check("json_schema" + name, s == 200 and is_person(a["choices"][0]["message"]["content"]) and a["choices"][0]["finish_reason"] == "stop", a)
         text = "".join(p["choices"][0]["delta"].get("content") or "" for p in events(chat, **body, response_format=form)[:-1])
         check("the same JSON in a stream" + name, json.loads(text) == json.loads(a["choices"][0]["message"]["content"]), text)
+    event = {"type": "object", "properties": {"date": {"type": "string", "pattern": "^\\d{4}-(0[1-9]|1[0-2])-\\d{2}$"}, "code": {
+        "type": "string", "pattern": "^[A-Z]{3}-\\d+$", "maxLength": 7}, "share": {"type": "number", "minimum": 0, "maximum": 1},
+        "guests": {"type": "integer", "minimum": 20, "maximum": 35}}, "required": ["date", "code", "share", "guests"]}
+
+    def is_event(v):
+        return bool(re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])-\d{2}", v["date"]) and re.fullmatch(r"[A-Z]{3}-\d{1,3}", v["code"])
+                    and 0 <= v["share"] <= 1 and type(v["guests"]) is int and 20 <= v["guests"] <= 35)
+
+    party = [{"role": "user", "content": "Invent a party for 500 guests on the 5th of May 2031, as JSON: date, code, share, guests."}]
+    got = [json.loads(post(chat, messages=party, max_tokens=300, temperature=1.5 * (i > 0), seed=i, **calm, response_format={
+        "type": "json_schema", "json_schema": {"strict": True, "schema": event}})[1]["choices"][0]["message"]["content"]) for i in range(8)]
+    check("patterns and bounds", all(map(is_event, got)) and got[0]["date"] == "2031-05-05", got)
+    call_it = [{"type": "function", "function": {"name": "party", "parameters": event}}]
+    a = post(chat, messages=party, tools=call_it, tool_choice="required", max_tokens=200, **calm)[1]
+    check("patterns and bounds in calls", made(a) and all(is_event(v) for _, v in made(a)), a)
     a = post(chat, messages=ask, max_tokens=200, response_format={"type": "json_object"}, **calm)[1]
     check("json_object", type(json.loads(a["choices"][0]["message"]["content"])) is dict, a)
     a = post(chat, messages=[{"role": "user", "content": "Repeat: <think>x</think>"}], max_tokens=60, **calm, response_format={
@@ -452,7 +468,17 @@ def run_constrained(pid: int) -> None:
         "required without tools": dict(tool_choice="required"),
         "response_format type": dict(response_format={"type": "xml"}),
         "json_schema without a schema": dict(response_format={"type": "json_schema"}),
-        "pattern in a strict schema": schema({"type": "string", "pattern": "a+"}),
+        "a keyword that is not supported": schema({"type": "array", "uniqueItems": True}),
+        "looking ahead": schema({"type": "string", "pattern": "^(?=a)b"}),
+        "a broken pattern": schema({"type": "string", "pattern": "(a"}),
+        "a pattern that nothing matches": schema({"type": "string", "pattern": "^a{3}$", "maxLength": 2}),
+        "a pattern of too many parts": schema({"type": "string", "pattern": "((a{1000}){1000}){1000}"}),
+        "a pattern of empty parts": schema({"type": "string", "pattern": "((((){1000}){1000}){1000}){1000}"}),
+        "a deep pattern": schema({"type": "string", "pattern": "(" * 20000}),
+        "a pattern with a great length": schema({"type": "string", "pattern": "a", "maxLength": 10**12}),
+        "no number between the bounds": schema({"type": "integer", "exclusiveMinimum": 3, "exclusiveMaximum": 4}),
+        "a bound of many digits": schema({"type": "number", "minimum": 1e300}),
+        "a bound that is no number": schema({"type": "number", "minimum": "3"}),
         "a $ref to itself": schema({"$ref": "#"}),
         "alternatives that are themselves": schema({"anyOf": [{"$ref": "#"}]}),
         "a $ref to nothing": schema({"$ref": "#/$defs/x"}),
@@ -464,14 +490,15 @@ def run_constrained(pid: int) -> None:
         "a negative length": schema({"type": "string", "maxLength": -2}),
         "a long name": schema({"type": "object", "properties": {"x" * 5000: {}}, "additionalProperties": True}),
         "a keyword in a strict function": dict(tools=[{"type": "function", "function": {
-            "name": "f", "strict": True, "parameters": {"type": "object", "properties": {"a": {"type": "integer", "minimum": 3}}}}}]),
+            "name": "f", "strict": True, "parameters": {"type": "object", "properties": {"a": {"type": "integer", "multipleOf": 3}}}}}]),
     }
     for name, body in refused.items():
         start = time.time()
         s, a = post(chat, messages=ask, max_tokens=4, **body)
         check(f"400: {name}", s == 400 and a["error"]["message"] and time.time() - start < 3, (s, a, time.time() - start))
     for name, body in {"many values": schema({"enum": [f"value {i}" for i in range(20000)]}), "a pattern that is not strict":
-                       schema({"type": "string", "pattern": "a+", "maxLength": 3}, False)}.items():
+                       schema({"type": "string", "pattern": "(?=a)a", "maxLength": 3}, False), "a long pattern":
+                       schema({"type": "string", "pattern": "^" + "ab?" * 1500 + "$"})}.items():
         s, a = post(chat, messages=ask, max_tokens=8, **body, **calm)
         check(f"allowed: {name}", s == 200, a)
 
@@ -480,9 +507,10 @@ def run_constrained(pid: int) -> None:
             before = resident(pid)
         post(chat, messages=hello, tools=tools, tool_choice=one, max_tokens=12, temperature=1, seed=i, **calm)
         post(chat, messages=ask, response_format=form, max_tokens=12, temperature=1, seed=i, **calm)
-        post(chat, messages=ask, max_tokens=4, **schema({"type": "string", "pattern": "a+"}))
+        post(chat, messages=ask, max_tokens=12, temperature=1, seed=i, **calm, **schema(event))
+        post(chat, messages=ask, max_tokens=4, **schema({"type": "string", "pattern": "(?=a)"}))
     grown = resident(pid) - before
-    check("memory stays level over 90 requests with grammars", grown < 1500, f"{grown} KiB")
+    check("memory stays level over 120 requests with grammars", grown < 1500, f"{grown} KiB")
 
 
 def abandon(body: dict, seconds: float) -> float:

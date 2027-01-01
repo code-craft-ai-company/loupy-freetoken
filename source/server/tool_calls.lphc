@@ -577,8 +577,30 @@ pub class ToolCalls {
         return end >= 0;
     }
 
+    ## The first END_PARAMETER that is not inside a string of the JSON that waits, or -1.
+    func endOfJson(): int {
+        let a = this.pending.bytesAt();
+        let n = this.pending.size();
+        let size = END_PARAMETER.byteLength();
+        var inside = false;
+        var i = 0;
+        while (i < n) {
+            let c = this.byteAt(i);
+            if (c == 34) {
+                inside = not inside;
+            } else if (c == 92 and inside) {
+                i = i + 1;
+            } else if (c == 60 and not inside and i + size <= n and beginsWith(a + i, size, END_PARAMETER)) {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
     modifier func inTypedValue(): bool {
-        let end = this.find(END_PARAMETER);
+        # a grammar makes sure that it is JSON; otherwise the first tag ends it, as for upstream
+        let end = if (this.strict) { this.endOfJson() } else { this.find(END_PARAMETER) };
         if (end < 0) {
             return false;
         }

@@ -1,0 +1,257 @@
+@mode(host.native)
+
+# The numbers between two bounds, as a part of a grammar. They are compared digit by digit, as decimals, so nothing is
+# lost to rounding. Within bounds a number has no exponent.
+
+from engine.grammar import (Grammar);
+from engine.engine import (RequestError);
+
+const MOST_DIGITS: int = 40;
+## So many digits keep a fraction within what a double holds.
+const FRACTION: int = 17;
+
+## A bound without its sign: the digits before and behind the point, without zeros that say nothing.
+pub class Decimal {
+    pub var negative: bool = false;
+    pub var whole: string = "0";
+    pub var fraction: string = "";
+
+    pub func zero(): bool {
+        return this.whole == "0" and this.fraction == "";
+    }
+}
+
+## The number that a JSON document writes as `text`.
+pub func decimalOf(text: string): Decimal {
+    let d = Decimal();
+    let negative = text.startsWith("-");
+    var digits = if (negative) { text.slice(1) } else { text };
+    var power = 0;
+    let lower = digits.toLowerCase();
+    if (lower.contains("e")) {
+        let at = lower.indexOf("e");
+        let given = digits.slice(at + 1);
+        let size = if (given.startsWith("+")) { given.slice(1) } else { given };
+        if (size.len() > 4) {
+            throw RequestError("a bound in a schema has too many digits");
+        }
+        power = size.toInt();
+        digits = digits.slice(0, at);
+    }
+    var point = digits.len();
+    if (digits.contains(".")) {
+        point = digits.indexOf(".");
+        digits = digits.slice(0, point) + digits.slice(point + 1);
+    }
+    point = point + power;
+    if (digits.len() > MOST_DIGITS or point > MOST_DIGITS or point < -MOST_DIGITS) {
+        throw RequestError("a bound in a schema has too many digits");
+    }
+    while (point < 0) {
+        digits = "0" + digits;
+        point = point + 1;
+    }
+    while (digits.len() < point) {
+        digits = digits + "0";
+    }
+    var whole = digits.slice(0, point);
+    var fraction = digits.slice(point);
+    while (whole.len() > 1 and whole.startsWith("0")) {
+        whole = whole.slice(1);
+    }
+    while (fraction.endsWith("0")) {
+        fraction = fraction.slice(0, fraction.len() - 1);
+    }
+    safe {
+        d.whole = if (whole == "") { "0" } else { whole };
+        d.fraction = fraction;
+        d.negative = negative and not d.zero();
+    }
+    return d;
+}
+
+## Less than, equal to or more than 0, as `a` is less than, equal to or more than `b`.
+pub func compared(a: Decimal, b: Decimal): int {
+    if (a.negative != b.negative) {
+        return if (a.negative) { -1 } else { 1 };
+    }
+    var order = a.whole.len() - b.whole.len();
+    let x = a.whole + a.fraction;
+    let y = b.whole + b.fraction;
+    var i = 0;
+    while (order == 0 and (i < x.len() or i < y.len())) {
+        order = digitOf(x, i) - digitOf(y, i);
+        i = i + 1;
+    }
+    return if (a.negative) { -order } else { order };
+}
+
+## Numbers of one sign from `low` to `high`; that is without end if `bounded` is false.
+class Span {
+    let g: Grammar;
+    let back: int;
+    let low: Decimal;
+    let high: Decimal;
+    let bounded: bool;
+    ## Whether the bounds themselves belong to it.
+    let withLow: bool;
+    let withHigh: bool;
+    let fractions: bool;
+    # the nodes of the fraction by place and by what is still equal to a bound, 4 each; -2: not made yet
+    var made: list[int] = [];
+
+    new(g: Grammar, back: int, low: Decimal, withLow: bool, bounded: bool, high: Decimal, withHigh: bool, fractions: bool) {
+        this.g = g;
+        this.back = back;
+        this.low = low;
+        this.high = high;
+        this.bounded = bounded;
+        this.withLow = withLow;
+        this.withHigh = withHigh;
+        this.fractions = fractions;
+        var i = 0;
+        while (i < 4 * (FRACTION + 1)) {
+            this.made.push(-2);
+            i = i + 1;
+        }
+    }
+
+    ## Where such a number begins, or -1 when there is none.
+    pub modifier func start(): int {
+        let g = this.g;
+        let least = this.low.whole.len();
+        var all = -1;
+        if (this.bounded) {
+            var n = least;
+            while (n <= this.high.whole.len()) {
+                all = either(g, all, this.whole(0, n, n == least, n == this.high.whole.len()));
+                n = n + 1;
+            }
+            return all;
+        }
+        all = this.whole(0, least, true, false);
+        # more digits than the bound has
+        let more = g.open();
+        g.aim(more, either(g, this.behind(false, false), g.oneOf([48, 57], [], more)));
+        var longer = more;
+        var i = 1;
+        while (i < least) {
+            longer = g.oneOf([48, 57], [], longer);
+            i = i + 1;
+        }
+        return either(g, all, g.oneOf([49, 57], [], g.oneOf([48, 57], [], longer)));
+    }
+
+    ## Digit `i` of the `n` before the point. `atLow`, `atHigh`: all so far are those of the bound.
+    modifier func whole(i: int, n: int, atLow: bool, atHigh: bool): int {
+        if (i == n) {
+            return this.behind(atLow, atHigh);
+        }
+        let first = if (i == 0 and n > 1) { 49 } else { 48 };
+        let begin = if (atLow) { this.low.whole.byteAt(i) as int } else { first };
+        let to = if (atHigh) { this.high.whole.byteAt(i) as int } else { 57 };
+        return this.digits(if (begin > first) { begin } else { first }, to, atLow, atHigh, begin, i + 1, n);
+    }
+
+    ## A digit from `first` to `last`, and the rest: of the whole part for n >= 0, or of the fraction.
+    modifier func digits(first: int, last: int, atLow: bool, atHigh: bool, low: int, i: int, n: int): int {
+        let g = this.g;
+        var all = -1;
+        var c = first;
+        # those strictly between the bounds have the same rest
+        var inner: list[int] = [];
+        while (c <= last) {
+            let stillLow = atLow and c == low;
+            let stillHigh = atHigh and c == last;
+            if (stillLow or stillHigh) {
+                let rest = if (n >= 0) { this.whole(i, n, stillLow, stillHigh) } else { this.place(i, stillLow, stillHigh) };
+                if (rest >= 0) {
+                    all = either(g, all, g.byte(c, rest));
+                }
+            } else {
+                inner.push(c);
+            }
+            c = c + 1;
+        }
+        if (inner.len() > 0) {
+            let rest = if (n >= 0) { this.whole(i, n, false, false) } else { this.place(i, false, false) };
+            if (rest >= 0) {
+                all = either(g, all, g.oneOf([inner[0], inner[inner.len() - 1]], [], rest));
+            }
+        }
+        return all;
+    }
+
+    ## Behind the whole part: the end, or a fraction.
+    modifier func behind(atLow: bool, atHigh: bool): int {
+        let end = if (this.mayEnd(0, atLow, atHigh)) { this.back } else { -1 };
+        if (not this.fractions) {
+            return end;
+        }
+        let more = this.digitAt(0, atLow, atHigh);
+        return if (more < 0) { end } else { either(this.g, end, this.g.byte(46, more)) };
+    }
+
+    ## Behind `i` digits of the fraction.
+    modifier func place(i: int, atLow: bool, atHigh: bool): int {
+        let slot = 4 * i + (if (atLow) { 2 } else { 0 }) + (if (atHigh) { 1 } else { 0 });
+        if (this.made[slot] == -2) {
+            let end = if (this.mayEnd(i, atLow, atHigh)) { this.back } else { -1 };
+            this.made[slot] = either(this.g, end, this.digitAt(i, atLow, atHigh));
+        }
+        return this.made[slot];
+    }
+
+    modifier func digitAt(i: int, atLow: bool, atHigh: bool): int {
+        if (i == FRACTION) {
+            return -1;
+        }
+        let begin = if (atLow) { digitOf(this.low.fraction, i) } else { 48 };
+        let to = if (atHigh) { digitOf(this.high.fraction, i) } else { 57 };
+        return this.digits(begin, to, atLow, atHigh, begin, i + 1, -1);
+    }
+
+    ## Whether the number may end behind `i` digits of the fraction.
+    func mayEnd(i: int, atLow: bool, atHigh: bool): bool {
+        # a bound that goes on is larger than what was written
+        let isLow = atLow and i >= this.low.fraction.len();
+        let isHigh = atHigh and i >= this.high.fraction.len();
+        return not (atLow and not isLow) and not (isLow and not this.withLow) and not (isHigh and not this.withHigh);
+    }
+}
+
+func digitOf(digits: string, i: int): int {
+    return if (i < digits.len()) { digits.byteAt(i) as int } else { 48 };
+}
+
+func either(g: Grammar, a: int, b: int): int {
+    return if (a < 0) { b } else if (b < 0) { a } else { g.fork(a, b) };
+}
+
+## The part for numbers between two bounds, or -1 if there are none. `hasLow`, `hasHigh`: whether there is such a bound;
+## `withLow`, `withHigh`: whether it belongs to them.
+pub func numbersBetween(g: Grammar, back: int, hasLow: bool, low: Decimal, withLow: bool, hasHigh: bool, high: Decimal,
+    withHigh: bool, fractions: bool): int {
+    let zero = Decimal();
+    var all = -1;
+    if (not (hasHigh and high.negative)) {
+        let under = hasLow and not low.negative;
+        let s = Span(g, back, if (under) { low } else { zero }, not under or withLow, hasHigh, high, withHigh, fractions);
+        safe {
+            all = s.start();
+        }
+    }
+    if (not hasLow or low.negative) {
+        # the same without the sign, so the bounds change places; zero is written without one
+        let over = hasHigh and high.negative;
+        let s = Span(g, back, if (over) { high } else { zero }, over and withHigh, hasLow, low, withLow, fractions);
+        var below = -1;
+        safe {
+            below = s.start();
+        }
+        if (below >= 0) {
+            all = either(g, all, g.byte(45, below));
+        }
+    }
+    return all;
+}
