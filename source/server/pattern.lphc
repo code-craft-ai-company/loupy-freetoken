@@ -171,7 +171,8 @@ class Automaton {
         var i = 0;
         # every further copy is read from the text again; the first one is used if any is
         while (i < times.0 or i < times.1 or i == 0 and times.1 < 0) {
-            # not one variable with a pair: assigned again, Loup 1.36.3 frees it twice in an incremental build
+            # not one variable with a pair: Loup's bootstrap compiler, which INCREMENTAL=1 uses, frees a pair
+            # that is copied in a loop once per pass
             var head = one.0;
             var tail = one.1;
             if (i > 0) {
